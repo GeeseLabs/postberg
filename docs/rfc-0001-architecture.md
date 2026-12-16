@@ -2,7 +2,7 @@
 
 - **Status**: Implemented (with runtime extensions in [RFC-0002](./rfc-0002-runtime-scheduling.md))
 - **Date**: 2026-12-14
-- **Target**: Standalone Apache-2.0 Rust engine (`postberg`)
+- **Target**: Standalone Elastic-2.0 Rust engine (`postberg`)
 
 > **Implementation Alignment Note:** This RFC documents the foundational CDC architecture. Subsequent implementation on `main` evolved three areas:
 > 1. **Primary-Key Index**: `postberg-index` replaces the original `Fjall` (`FjallPkIndex`) proposal with a native, WAL-less SST index (`LsmPkIndex`) and `SpillStore`.
@@ -20,7 +20,7 @@ Analytical engines like DuckDB and GooseDB can now scan hundreds of gigabytes of
 | **Lakehouse-native PG / Extension** | Databricks Lakebase (LTAP), `pg_mooncake` + Moonlink | High (custom PG fork or C/Rust PG extension; blocked on RDS/Aurora/Cloud SQL) | Native columnar + internal DV/merge | Low | Low | Moonlink is **BUSL-1.1** (acquired by Databricks); LTAP proprietary |
 | **Streaming CDC + Equality Deletes** | Debezium + Flink/Kafka, RisingWave, OLake | Low (`wal_level = logical`) | Iceberg v2 **Equality Deletes** | **Severe** (every scan anti-joins PK columns across delete files; deprecated in Iceberg v3) | Medium–High | Apache-2.0 |
 | **Micro-batch Copy-on-Write (CoW)** | Spark Structured Streaming, Airbyte, Meltano | Low | Rewrites full Parquet files on every update | Low | **Catastrophic** write amp & lag | Mixed |
-| **Postberg (This RFC)** | `postberg` | **Zero extension** (`wal_level = logical`, works on RDS / Aurora / Cloud SQL / Neon / self-hosted PG 14+) | **Disk-first `PK -> (file_id, row_pos)` LSM index + Iceberg v3 Puffin Multi-DV blobs** (v2 Position Delete fallback) + lock-free compaction | **Near-zero** (bitmap skip during Parquet/Goose scan, **zero Equality Deletes**) | **1–2 S3 PUTs per commit** regardless of touched file count | **Apache-2.0** |
+| **Postberg (This RFC)** | `postberg` | **Zero extension** (`wal_level = logical`, works on RDS / Aurora / Cloud SQL / Neon / self-hosted PG 14+) | **Disk-first `PK -> (file_id, row_pos)` LSM index + Iceberg v3 Puffin Multi-DV blobs** (v2 Position Delete fallback) + lock-free compaction | **Near-zero** (bitmap skip during Parquet/Goose scan, **zero Equality Deletes**) | **1–2 S3 PUTs per commit** regardless of touched file count | **Elastic-2.0** |
 
 ### Core Design Thesis
 

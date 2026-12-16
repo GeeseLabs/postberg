@@ -1,6 +1,6 @@
 # AGENTS.md — Postberg Engineering Guide
 
-**Postberg** (`https://github.com/GeeseLabs/postberg`, `Apache-2.0`) is a single-binary PostgreSQL-to-Apache-Iceberg logical replication engine targeting sub-2s end-to-end latency with bounded memory/disk and crash-consistent exactly-once commits.
+**Postberg** (`https://github.com/GeeseLabs/postberg`, `Elastic-2.0`) is a single-binary PostgreSQL-to-Apache-Iceberg logical replication engine targeting sub-2s end-to-end latency with bounded memory/disk and crash-consistent exactly-once commits.
 
 ## Architecture & Anti-Drift Rules
 
@@ -19,7 +19,7 @@
 
 ## Engineering Standards
 
-- **License Header**: Every `.rs`, `.toml`, `.yml`, `.yaml`, `.py`, `.sh` file must begin with the 13-line Apache-2.0 header (`Copyright 2026 Postberg Developers`), enforced by `hawkeye check`.
+- **License Header**: Every `.rs`, `.toml`, `.yml`, `.yaml`, `.py`, `.sh` file must begin with the Elastic License 2.0 header (`Copyright 2026 Postberg Developers`), enforced by `hawkeye check`.
 - **Verification Gates**:
   - `hawkeye check`
   - `taplo format --check`
