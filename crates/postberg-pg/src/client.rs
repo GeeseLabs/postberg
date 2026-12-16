@@ -39,6 +39,69 @@ use tokio::time::timeout;
 
 use super::*;
 
+/// Maximum decoded size allowed for a single row during initial binary COPY.
+pub const MAX_BOOTSTRAP_ROW_BYTES: usize = 64 << 20;
+
+/// Incrementally decode PostgreSQL binary `COPY` chunks from an iterator of
+/// wire frames into bounded row batches, enforcing the per-row decoded size
+/// limit and wire frame limit on every chunk.
+pub fn decode_copy_binary_chunks<'a>(
+    rel: &Relation,
+    wire_limit: usize,
+    chunk_max_bytes: usize,
+    chunk_max_rows: usize,
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    mut on_chunk: impl FnMut(Vec<PgTuple>, bool) -> Result<()>,
+) -> Result<()> {
+    let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
+    let mut rows = Vec::new();
+    let mut chunk_bytes = 0usize;
+    let mut header = true;
+    let mut done = false;
+    for chunk in chunks {
+        ensure!(
+            chunk.len() + 4 <= wire_limit,
+            PgError::new("COPY exceeds max_wire_frame_bytes")
+        );
+        let mut r = Reader(chunk);
+        if header {
+            copy_header(&mut r)?;
+            header = false;
+        }
+        while !r.0.is_empty() {
+            ensure!(!done, PgError::new("COPY trailing data"));
+            let before_len = r.0.len();
+            match copy_row(rel, &mut r)? {
+                Some(decoded) => {
+                    let row_wire = before_len.saturating_sub(r.0.len());
+                    ensure!(
+                        row_wire <= MAX_BOOTSTRAP_ROW_BYTES,
+                        PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                    );
+                    let rb = row_wire.saturating_add(overhead);
+                    if !rows.is_empty()
+                        && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
+                            || rows.len() >= chunk_max_rows)
+                    {
+                        on_chunk(std::mem::take(&mut rows), false)?;
+                        chunk_bytes = 0;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(rb);
+                    rows.push(decoded);
+                    if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
+                        on_chunk(std::mem::take(&mut rows), false)?;
+                        chunk_bytes = 0;
+                    }
+                }
+                None => done = true,
+            }
+        }
+    }
+    ensure!(done, PgError::new("truncated COPY"));
+    on_chunk(rows, true)?;
+    Ok(())
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Source {
     pub sslmode: Option<SslMode>,
@@ -1142,16 +1205,21 @@ impl Replication {
         .or_raise(|| PgError::new("negative or overflowing COPY row size"))?;
         let row = largest.saturating_sub(framing);
         ensure!(
+            row <= MAX_BOOTSTRAP_ROW_BYTES,
+            PgError::new("initial COPY row exceeds 64 MiB decoded row limit")
+        );
+        ensure!(
             4 + 19 + row <= self.reader.limit as usize,
             PgError::new("initial COPY exceeds pre-allocation limit (max_wire_frame_bytes)")
         );
+        let worst_chunk = chunk_max_bytes.max(row.saturating_add(overhead));
+        let _chunk_scratch = reserve(worst_chunk.saturating_mul(3).max(1 << 20))?;
         let stream = client
             .copy_out(&*format!("COPY {table} TO STDOUT (FORMAT binary)"))
             .await
             .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
         pin_mut!(stream);
 
-        let _chunk_scratch = reserve(chunk_max_bytes.saturating_mul(2).max(1 << 20))?;
         let mut rows = Vec::new();
         let mut chunk_bytes = 0usize;
         let mut header = true;
@@ -1172,11 +1240,23 @@ impl Replication {
             }
             while !r.0.is_empty() {
                 ensure!(!done, PgError::new("COPY trailing data"));
+                let before_len = r.0.len();
                 match copy_row(&rel, &mut r)? {
                     Some(decoded) => {
-                        chunk_bytes = chunk_bytes
-                            .saturating_add(chunk.len())
-                            .saturating_add(overhead);
+                        let row_wire = before_len.saturating_sub(r.0.len());
+                        ensure!(
+                            row_wire <= MAX_BOOTSTRAP_ROW_BYTES,
+                            PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                        );
+                        let rb = row_wire.saturating_add(overhead);
+                        if !rows.is_empty()
+                            && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
+                                || rows.len() >= chunk_max_rows)
+                        {
+                            on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
+                            chunk_bytes = 0;
+                        }
+                        chunk_bytes = chunk_bytes.saturating_add(rb);
                         rows.push(decoded);
                         if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
                             on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
@@ -1424,6 +1504,85 @@ pub fn copy_binary(rel: &Relation, data: &[u8]) -> Result<Vec<PgTuple>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_copy_binary_exceeds_128_mib_within_bounded_chunk_budget() -> Result<()> {
+        let rel = Relation {
+            id: 1,
+            namespace: "public".into(),
+            name: "wide".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                },
+                Column {
+                    id: 2,
+                    name: "payload".into(),
+                    oid: 17,
+                    typmod: -1,
+                    key: false,
+                },
+            ],
+        };
+        // Build a synthetic binary COPY stream totaling >136 MiB of decoded payload
+        // (past the old 128 MiB full-table COPY cap), delivered in 64 KiB row chunks.
+        let mut header = Vec::new();
+        header.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+        header.extend_from_slice(&0u32.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+
+        let payload_len = 64 * 1024usize;
+        let payload = vec![b'a'; payload_len];
+        let mut row_frame = Vec::with_capacity(2 + 4 + 4 + 4 + payload_len);
+        row_frame.extend_from_slice(&2i16.to_be_bytes());
+        row_frame.extend_from_slice(&4i32.to_be_bytes());
+        row_frame.extend_from_slice(&1i32.to_be_bytes());
+        row_frame.extend_from_slice(&(payload_len as i32).to_be_bytes());
+        row_frame.extend_from_slice(&payload);
+
+        let trailer = (-1i16).to_be_bytes();
+        let row_count = 2_200usize; // 2,200 * 64 KiB = 137.5 MiB > 128 MiB
+        let frames = std::iter::once(header.as_slice())
+            .chain(std::iter::repeat_n(row_frame.as_slice(), row_count))
+            .chain(std::iter::once(trailer.as_slice()));
+
+        let mut total_rows = 0usize;
+        let mut total_bytes = 0usize;
+        let mut chunks_seen = 0usize;
+        let mut max_chunk_rows = 0usize;
+        decode_copy_binary_chunks(
+            &rel,
+            DEFAULT_MAX_WIRE_FRAME_BYTES as usize,
+            4 << 20,
+            1024,
+            frames,
+            |batch, _is_final| {
+                if !batch.is_empty() {
+                    chunks_seen += 1;
+                    max_chunk_rows = max_chunk_rows.max(batch.len());
+                    total_rows += batch.len();
+                    for row in &batch {
+                        if let PgValue::Bytes(b) = &row[1] {
+                            total_bytes += b.len();
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(total_rows, row_count);
+        assert!(total_bytes > 128 << 20);
+        assert!(
+            chunks_seen >= 30 && max_chunk_rows <= 64,
+            "expected bounded streaming chunks, got chunks={chunks_seen} max_chunk_rows={max_chunk_rows}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn table_names_require_one_valid_selection() -> Result<()> {

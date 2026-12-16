@@ -1312,6 +1312,72 @@ impl Checkpoint {
     }
 
     /// Recover the two creation fields only after matching the live contract.
+    /// Fenced slot-membership onboarding: verifies that the live slot shares
+    /// the exact identity, lineage, frontier, and existing table attributes of
+    /// the saved slot incarnation, and atomically records purely added tables
+    /// in the checkpoint's `SlotRecord` without weakening [`Checkpoint::verify_slot`].
+    pub fn onboard_tables(
+        &self,
+        observation: &SlotObservation,
+        expanded: &mut SlotIncarnation,
+    ) -> Result<Vec<String>> {
+        let obs = observation.validate().map_err(from_exn)?;
+        let saved = {
+            let v = self.view.lock().unwrap();
+            SlotRecord::load(&*self.store, &v.root.slot_incarnation_sha256, None)?
+        };
+        ensure!(
+            expanded.source_system_id == saved.source_system_id
+                && expanded.database_oid == saved.database_oid
+                && expanded.slot_name == saved.slot_name
+                && expanded.plugin == saved.plugin
+                && expanded.publication_name == saved.publication_name
+                && expanded.publication_epoch == saved.publication_epoch
+                && expanded.timeline_id == saved.timeline_id
+                && expanded.timeline_divergence_lsn == saved.timeline_divergence_lsn,
+            EngineError::new("source lineage or slot identity changed")
+        );
+        for (table, oid) in &saved.tables {
+            ensure!(
+                expanded.tables.get(table) == Some(oid),
+                EngineError::new(format!(
+                    "existing table {table} missing or OID changed during onboarding"
+                ))
+            );
+        }
+        let added: Vec<String> = expanded
+            .tables
+            .keys()
+            .filter(|name| !saved.tables.contains_key(*name))
+            .cloned()
+            .collect();
+        expanded.created_at = saved.created_at;
+        expanded.creation_consistent_point_lsn = saved.creation_consistent_point_lsn;
+        if added.is_empty() {
+            return Ok(vec![]);
+        }
+        let new_hash = SlotRecord::save(&*self.store, expanded)?;
+        let expected_old_hash = self.root().slot_incarnation_sha256;
+        let obs_clone = obs;
+        self.change(move |v, retry| {
+            if retry && v.root.slot_incarnation_sha256 == new_hash {
+                return Ok(());
+            }
+            ensure!(
+                v.root.slot_incarnation_sha256 == expected_old_hash,
+                EngineError::new("slot incarnation changed concurrently")
+            );
+            ensure!(
+                v.intents.is_empty(),
+                EngineError::new("cannot onboard new tables while intents are pending")
+            );
+            v.validate_frontier(&saved, obs_clone)?;
+            v.root.slot_incarnation_sha256 = new_hash;
+            Ok(())
+        })?;
+        Ok(added)
+    }
+
     pub fn verify_slot(
         store: &dyn Store,
         observation: Option<&SlotObservation>,
@@ -2265,6 +2331,15 @@ impl Checkpoint {
         stage: impl FnOnce() -> Result<Value>,
     ) -> Result<Prepared> {
         self.prepare_inner(batch, next, stage, None)
+    }
+    pub(crate) fn prepare_with_coverage_fn(
+        &self,
+        batch: Proposal,
+        next: &State,
+        stage: impl FnOnce() -> Result<Value>,
+        coverage: Option<PartialCoverage>,
+    ) -> Result<Prepared> {
+        self.prepare_inner(batch, next, stage, coverage)
     }
     /// Include the durable prefix in the same hashed successor as its rows.
     pub fn prepare_with_coverage(

@@ -741,13 +741,22 @@ impl Coordinator {
         })
     }
     pub fn publish_uploaded(&mut self, uploaded: Uploaded, crash: Crash) -> Result<()> {
-        self.commit_uploaded(uploaded, crash, None)
+        self.commit_uploaded_with_coverage(uploaded, crash, None, None)
     }
     fn commit_uploaded(
         &mut self,
         uploaded: Uploaded,
         crash: Crash,
+        admitted: Option<&mut Credits>,
+    ) -> Result<()> {
+        self.commit_uploaded_with_coverage(uploaded, crash, admitted, None)
+    }
+    fn commit_uploaded_with_coverage(
+        &mut self,
+        uploaded: Uploaded,
+        crash: Crash,
         mut admitted: Option<&mut Credits>,
+        coverage: Option<crate::cutover::PartialCoverage>,
     ) -> Result<()> {
         let Uploaded { batch, lease } = uploaded;
         self.publication.validate(&batch)?;
@@ -903,6 +912,7 @@ impl Coordinator {
             crash,
             proposal,
             Some(&batch),
+            coverage,
         )?;
         if batch.truncate || batch.schema_change {
             self.active = None;
@@ -935,6 +945,27 @@ impl Coordinator {
         }
         let upload = self.freeze(lsn)?;
         self.publish_uploaded(upload.execute(crash)?, crash)
+    }
+
+    /// Atomically publish buffered backfill mutations and their matching
+    /// [`crate::cutover::PartialCoverage`] cursor in one replayable `PREPARED`
+    /// checkpoint intent and catalog commit.
+    pub fn flush_with_coverage(
+        &mut self,
+        lsn: u64,
+        coverage: crate::cutover::PartialCoverage,
+        crash: Crash,
+    ) -> Result<()> {
+        ensure!(
+            !self.failed && self.publication.frozen.is_empty(),
+            EngineError::new("recovery or prior publication required")
+        );
+        ensure!(
+            coverage.committed_cut_lsn == lsn,
+            EngineError::new("coverage cut LSN must match publication LSN")
+        );
+        let upload = self.freeze(lsn)?;
+        self.commit_uploaded_with_coverage(upload.execute(crash)?, crash, None, Some(coverage))
     }
 
     /// Begin streaming initial table bootstrap, taking ownership of `self` and
@@ -997,6 +1028,7 @@ impl Coordinator {
             chunk_bytes_limit: CHUNK_BYTES,
             chunk_rows_limit: 32_768,
             total_rows: 0,
+            descriptor_credits: Credits::default(),
         })
     }
     pub(crate) fn publish(
@@ -1008,7 +1040,7 @@ impl Coordinator {
         crash: Crash,
         proposal: Option<Proposal>,
     ) -> Result<()> {
-        self.publish_for(next, ops, masks, kind, crash, proposal, None)
+        self.publish_for(next, ops, masks, kind, crash, proposal, None, None)
     }
     #[expect(
         clippy::too_many_arguments,
@@ -1023,6 +1055,7 @@ impl Coordinator {
         crash: Crash,
         proposal: Option<Proposal>,
         batch: Option<&FrozenBatch>,
+        coverage: Option<crate::cutover::PartialCoverage>,
     ) -> Result<()> {
         self.failed = true;
         let mut moves = None;
@@ -1104,16 +1137,21 @@ impl Coordinator {
                 proposal.ok_or_raise(|| EngineError::new("missing staging lease"))?;
             let mut retries = 0;
             loop {
-                let p = cp.prepare_with(proposal.clone(), &next, || {
-                    postberg_iceberg::commit_request(
-                        &*self.catalog.store(),
-                        &meta,
-                        self.state.id,
-                        &next,
-                        op,
-                    )
-                    .map_err(from_exn)
-                })?;
+                let p = cp.prepare_with_coverage_fn(
+                    proposal.clone(),
+                    &next,
+                    || {
+                        postberg_iceberg::commit_request(
+                            &*self.catalog.store(),
+                            &meta,
+                            self.state.id,
+                            &next,
+                            op,
+                        )
+                        .map_err(from_exn)
+                    },
+                    coverage.clone(),
+                )?;
                 ensure!(
                     crash != Crash::BeforeCatalog,
                     EngineError::new("injected crash after PREPARED")
@@ -1209,14 +1247,35 @@ struct BootstrapState {
     chunk_bytes_limit: usize,
     chunk_rows_limit: usize,
     total_rows: u64,
+    descriptor_credits: Credits,
 }
 
 impl BootstrapState {
+    fn set_spool_quota(&mut self, quota: crate::admission::SpoolQuota) {
+        if let Some(runs) = self.pk_runs.take() {
+            self.pk_runs = Some(runs.with_quota(quota));
+        }
+    }
+
     fn push_row(&mut self, coord: &Coordinator, row: PgTuple) -> Result<()> {
         let pk = key(&coord.relation, &row)?;
+        ensure!(
+            pk.0.len() <= postberg_index::MAX_PK_LEN,
+            EngineError::new("key exceeds index limit")
+        );
         let rb = row_bytes(&row)
             .saturating_add(pk.0.len())
             .saturating_add(64);
+        ensure!(
+            rb <= crate::buffer::MAX_ROW_BYTES,
+            EngineError::new("row exceeds maximum decoded row size")
+        );
+        if !self.chunk_rows.is_empty()
+            && (self.chunk_bytes.saturating_add(rb) > self.chunk_bytes_limit
+                || self.chunk_rows.len() >= self.chunk_rows_limit)
+        {
+            self.flush_chunk(coord)?;
+        }
         self.chunk_rows.push((pk, row));
         self.chunk_bytes = self.chunk_bytes.saturating_add(rb);
         if self.chunk_bytes >= self.chunk_bytes_limit
@@ -1231,6 +1290,9 @@ impl BootstrapState {
         if self.chunk_rows.is_empty() {
             return Ok(());
         }
+        let batch_bytes = self.chunk_bytes;
+        // Reserve worst-case Arrow + Parquet + upload buffer working set before encoding.
+        let _stage = Credits::reserve(batch_bytes.saturating_mul(2).max(1 << 20))?;
         let mut batch = std::mem::take(&mut self.chunk_rows);
         self.chunk_bytes = 0;
         batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1274,6 +1336,11 @@ impl BootstrapState {
             },
         );
         self.next.files.insert(file_id, file);
+        // Charge incremental descriptor and key-range memory as each slice attaches
+        // and enforce snapshot descriptor capacity before uploading further chunks.
+        postberg_iceberg::validate_capacity(&self.next).map_err(from_exn)?;
+        self.descriptor_credits = Credits::default();
+        self.descriptor_credits = Coordinator::reserve_state(&self.next, &coord.relation)?;
 
         let runs = self
             .pk_runs
@@ -1298,14 +1365,18 @@ impl BootstrapState {
             EngineError::new("injected crash after lease")
         );
         let lease = self.lease.take();
-        let mut pk_runs = self
+        let pk_runs = self
             .pk_runs
             .take()
             .ok_or_raise(|| EngineError::new("bootstrap already finished"))?;
-        pk_runs.flush()?;
+        // Externally merge and validate global PK uniqueness across all chunks
+        // BEFORE making any Iceberg snapshot visible in the catalog.
+        let verified_run = pk_runs.merge_to_verified_file()?;
         let mut next = std::mem::take(&mut self.next);
         let lsn = self.lsn;
         let total_rows = self.total_rows;
+        // Transfer descriptor credits into `successor_credits` below without double-charging.
+        self.descriptor_credits = Credits::default();
 
         coord.failed = true;
         let _worker = Credits::worker(CATALOG_BYTES)?;
@@ -1315,6 +1386,7 @@ impl BootstrapState {
             coord.catalog.retention(),
             Some(postberg_iceberg::Retention::Catalog { .. })
         );
+        next.expire_policy = coord.catalog.retention().and_then(|r| r.retention_policy());
         if let Some((cp, binding)) = &coord.publication.checkpoint {
             next.pinned = cp.pins(binding);
         }
@@ -1394,26 +1466,18 @@ impl BootstrapState {
             EngineError::new("injected crash after catalog")
         );
         let table = coord.relation.id;
-        let mut runs_slot = Some(pk_runs);
         coord
             .index
             .rebuild(table, cursor(&next), &mut |emit| {
-                let runs = runs_slot.take().ok_or_else(|| {
-                    exn::Exn::new(postberg_index::IndexError::new("runs consumed"))
-                })?;
-                let mut prev: Option<Vec<u8>> = None;
-                runs.merge(None, |(k, v)| {
-                    ensure!(
-                        prev.as_ref() != Some(&k),
-                        EngineError::new("duplicate primary key in initial bootstrap")
-                    );
-                    let loc = RowLocation::decode(&v).map_err(from_exn)?;
-                    prev = Some(k.clone());
-                    emit(EncodedPk(k), loc).map_err(from_exn)
-                })
-                .map_err(to_index)
+                verified_run
+                    .stream(|(k, v)| {
+                        let loc = RowLocation::decode(&v).map_err(from_exn)?;
+                        emit(EncodedPk(k), loc).map_err(from_exn)
+                    })
+                    .map_err(to_index)
             })
             .map_err(from_exn)?;
+        drop(verified_run);
         ensure!(
             crash != Crash::AfterIndex,
             EngineError::new("injected crash after index")
@@ -1455,6 +1519,12 @@ impl BootstrapWriter<'_> {
         self
     }
 
+    /// Enforce disk, descriptor, and free-space limits on bootstrap sorted runs.
+    pub fn with_spool_quota(mut self, quota: crate::admission::SpoolQuota) -> Self {
+        self.state.set_spool_quota(quota);
+        self
+    }
+
     pub fn push_row(&mut self, row: PgTuple) -> Result<()> {
         self.state.push_row(self.coord, row)
     }
@@ -1492,6 +1562,12 @@ impl OwnedBootstrapWriter {
     pub fn with_chunk_limits(mut self, max_bytes: usize, max_rows: usize) -> Self {
         self.state.chunk_bytes_limit = max_bytes.max(1);
         self.state.chunk_rows_limit = max_rows.max(1);
+        self
+    }
+
+    /// Enforce disk, descriptor, and free-space limits on bootstrap sorted runs.
+    pub fn with_spool_quota(mut self, quota: crate::admission::SpoolQuota) -> Self {
+        self.state.set_spool_quota(quota);
         self
     }
 

@@ -901,11 +901,143 @@ fn streaming_initial_bootstrap_scales_past_old_256_mib_index_and_128_mib_copy_ca
     let locs = index.get_batch(99, &probes)?;
     assert!(locs.iter().all(Option::is_some));
 
-    // Verify spool_dir has zero leftover `.tmp*` directories after bootstrap completion.
+    // Verify spool_dir has zero leftover `.postberg-tmp-*` directories after bootstrap completion.
     let leftovers: Vec<_> = std::fs::read_dir(&spool)?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name())
         .collect();
     assert!(leftovers.is_empty(), "leftover spool dirs: {leftovers:?}");
+    Ok(())
+}
+
+#[test]
+fn bootstrap_rejects_oversized_pk_cross_chunk_duplicates_and_enforces_spool_quota() -> Result<()> {
+    use postberg_engine::admission::SpoolLimits;
+    use postberg_engine::admission::SpoolQuota;
+    use postberg_pg::Column;
+    use postberg_pg::Relation;
+
+    // 1. Oversized text PK (> MAX_PK_LEN) must be rejected BEFORE staging or catalog commit.
+    let dir1 = tempfile::tempdir()?;
+    let cat1 = Arc::new(LocalFsCatalog::new(dir1.path().join("t1"))?);
+    let idx1 = Arc::new(LsmPkIndex::open(dir1.path().join("i1"))?);
+    let text_rel = Relation {
+        id: 101,
+        name: "wide_pk".into(),
+        namespace: "public".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                id: 1,
+                name: "k".into(),
+                oid: 25,
+                typmod: -1,
+                key: true,
+            },
+            Column {
+                id: 2,
+                name: "v".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+            },
+        ],
+    };
+    let mut c1 = Coordinator::open(cat1.clone(), idx1, Some(text_rel.clone()), "slot", 3)?;
+    {
+        let mut w = c1.begin_bootstrap(10)?;
+        let err = w
+            .push_row(vec![V::Text("x".repeat(80_000)), V::Text("val".into())])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("key exceeds index limit"),
+            "expected oversized PK error, got {err}"
+        );
+    }
+    assert!(
+        cat1.load()?.is_none(),
+        "catalog must remain empty after oversized PK rejection"
+    );
+
+    // 2. Cross-chunk duplicate PK must be rejected BEFORE catalog snapshot commit.
+    let dir2 = tempfile::tempdir()?;
+    let cat2 = Arc::new(LocalFsCatalog::new(dir2.path().join("t2"))?);
+    let idx2 = Arc::new(LsmPkIndex::open(dir2.path().join("i2"))?);
+    let mut c2 = Coordinator::open(cat2.clone(), idx2, Some(text_rel), "slot", 3)?;
+    {
+        let mut w = c2.begin_bootstrap(20)?.with_chunk_limits(1 << 20, 1);
+        w.push_row(vec![V::Text("dup-key".into()), V::Text("v1".into())])?;
+        w.push_row(vec![V::Text("dup-key".into()), V::Text("v2".into())])?;
+        let err = w.finish(Crash::None).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate primary key"),
+            "expected duplicate PK error, got {err}"
+        );
+    }
+    assert!(
+        cat2.load()?.is_none(),
+        "cross-chunk duplicate PK must not leave a committed snapshot in Iceberg"
+    );
+
+    // 3. Configured spool_max_bytes must be enforced on bootstrap sorted PK runs.
+    let dir3 = tempfile::tempdir()?;
+    let spool3 = dir3.path().join("spool");
+    std::fs::create_dir_all(&spool3)?;
+    let cat3 = Arc::new(LocalFsCatalog::new(dir3.path().join("t3"))?);
+    let idx3 = Arc::new(LsmPkIndex::open(dir3.path().join("i3"))?);
+    let int_rel = Relation {
+        id: 103,
+        name: "quota_tbl".into(),
+        namespace: "public".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                id: 1,
+                name: "id".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+            },
+            Column {
+                id: 2,
+                name: "v".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+            },
+        ],
+    };
+    let mut c3 = Coordinator::open(cat3.clone(), idx3, Some(int_rel), "slot", 3)?;
+    c3.configure_spill(&spool3, 4 << 20)?;
+    let tight_quota = SpoolQuota::new(
+        &spool3,
+        SpoolLimits {
+            max_bytes: 1,
+            max_xids: 4,
+            max_fds: 16,
+            reserve_bytes: 0,
+            reserve_inodes: 0,
+        },
+        true,
+    )?;
+    let res: postberg_engine::Result<u64> = (|| {
+        let mut w = c3
+            .begin_bootstrap(30)?
+            .with_chunk_limits(4 << 20, 50_000)
+            .with_spool_quota(tight_quota);
+        for id in 0..150_000i32 {
+            w.push_row(vec![V::I32(id), V::Text("v".into())])?;
+        }
+        w.finish(Crash::None)
+    })();
+    let err = res.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("spool byte limit"),
+        "expected spool byte limit enforcement, got {err:?}"
+    );
+    assert!(
+        cat3.load()?.is_none(),
+        "quota-rejected bootstrap must not commit a snapshot"
+    );
     Ok(())
 }

@@ -330,48 +330,90 @@ impl ReconnectBackoff {
     }
 }
 
-/// Classify whether a replication error is a transient PostgreSQL transport /
-/// walsender disconnect eligible for bounded exponential-backoff reconnect.
-pub fn is_transient_pg_disconnect(err: &exn::Exn<CliError>) -> bool {
-    let msg = format!("{err:?}").to_ascii_lowercase();
+/// Typed marker error identifying a transient PostgreSQL transport or
+/// walsender disconnect originating from the replication stream or heartbeat.
+#[derive(Debug)]
+pub struct PgTransportDisconnect(pub String);
+
+impl std::fmt::Display for PgTransportDisconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PostgreSQL transport disconnect: {}", self.0)
+    }
+}
+
+impl std::error::Error for PgTransportDisconnect {}
+
+/// Classify a PostgreSQL replication stream or heartbeat error and attach
+/// [`PgTransportDisconnect`] when it is a transient transport/shutdown error
+/// (including `ErrorKind::UnexpectedEof`, broken pipe, connection reset, and
+/// PostgreSQL shutdown SQLSTATEs). Non-PG errors (catalog/storage/publication)
+/// never pass through this function.
+pub(crate) fn classify_pg_transport(err: exn::Exn<postberg_pg::PgError>) -> exn::Exn<CliError> {
+    let summary = err.to_string();
+    let cli = from_exn(err);
+    let is_io_disconnect = crate::error::find_error::<std::io::Error>(&cli).is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::TimedOut
+        )
+    });
+    let msg = format!("{cli:?}").to_ascii_lowercase();
     let fatal = [
-        "writer fenced",
-        "checkpoint regressed",
-        "unproven ddl",
-        "poisoned",
-        "slot regressed",
-        "slot disappeared",
-        "slot incarnation changed",
-        "source lineage or membership changed",
-        "incompatible or active replication slot",
         "authentication failed",
         "password authentication",
         "permission denied",
         "primary key required",
-        "replay without checkpoint progress",
+        "wire frame",
+        "invalid slot",
+        "slot disappeared",
+        "slot regressed",
+        "slot incarnation changed",
+        "source lineage or membership changed",
+        "incompatible or active replication slot",
     ];
-    if fatal.iter().any(|needle| msg.contains(needle)) {
-        return false;
+    let is_pg_disconnect_msg = !fatal.iter().any(|needle| msg.contains(needle))
+        && [
+            "unexpected end of file",
+            "unexpected eof",
+            "connection reset",
+            "broken pipe",
+            "connection closed",
+            "connection refused",
+            "connection aborted",
+            "admin shutdown",
+            "adminshutdown",
+            "crashshutdown",
+            "cannotconnectnow",
+            "terminating connection",
+            "57p01",
+            "57p02",
+            "57p03",
+            "08006",
+            "08003",
+            "heartbeat stopped",
+            "heartbeat disconnected",
+            "heartbeat write timed out",
+            "replication heartbeat failed",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle));
+    if is_io_disconnect || is_pg_disconnect_msg {
+        cli.raise(PgTransportDisconnect(summary))
+            .raise(CliError::new("PostgreSQL transport disconnected"))
+    } else {
+        cli
     }
-    [
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
-        "replication heartbeat failed",
-        "heartbeat stopped",
-        "heartbeat disconnected",
-        "heartbeat write timed out",
-        "connection closed",
-        "connection refused",
-        "connection aborted",
-        "terminating connection",
-        "adminshutdown",
-        "crashshutdown",
-        "cannotconnectnow",
-        "timed out",
-    ]
-    .iter()
-    .any(|needle| msg.contains(needle))
+}
+
+/// Classify whether a replication error is a transient PostgreSQL transport /
+/// walsender disconnect eligible for bounded exponential-backoff reconnect.
+pub fn is_transient_pg_disconnect(err: &exn::Exn<CliError>) -> bool {
+    crate::error::find_error::<PgTransportDisconnect>(err).is_some()
 }
 
 const REPLAY_ALLOWANCE: usize = MUTATION_HEADROOM + (32 << 20) + (128 << 20);
@@ -479,6 +521,10 @@ impl CommittedChanges for &mut ReplicationLoop {
     fn apply(&mut self, end: u64, event: Event, credits: &mut Credits) -> Result<()> {
         let oid = match &event {
             Event::Relation(rel) => {
+                if self.removed_tables.contains(&rel.name) {
+                    self.routes.remove(&rel.id);
+                    return Ok(());
+                }
                 let Some(index) = self.tables.iter().position(|t| {
                     let current = t.coordinator.relation();
                     current.namespace == rel.namespace && current.name == rel.name
@@ -716,6 +762,10 @@ impl ReplicationLoop {
         self
     }
 
+    pub fn take_reload_rx(&mut self) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+        self.reload_rx.take()
+    }
+
     /// Reconcile live table routing against a reloaded declarative table list (e.g. `SIGHUP`).
     /// Removed tables are flushed and unrouted without deleting destination data; re-added
     /// known tables are re-enabled and newly declared tables are tracked for activation.
@@ -758,20 +808,12 @@ impl ReplicationLoop {
             }
         }
 
+        // Re-adding a retired table or adding a brand-new table requires an explicit
+        // backfill / resnapshot onboarding transition (`postberg apply`) rather than
+        // restoring a stale route whose WAL window was already skipped by checkpoint
+        // advances during retirement.
         for name in &plan.to_add {
-            if let Some((idx, table)) = self
-                .tables
-                .iter()
-                .enumerate()
-                .find(|(_, t)| t.coordinator.relation().name == *name)
-            {
-                let oid = table.coordinator.relation().id;
-                self.removed_tables.remove(name);
-                self.routes.insert(oid, idx);
-                self.pending_added_tables.remove(name);
-            } else {
-                self.pending_added_tables.insert(name.clone());
-            }
+            self.pending_added_tables.insert(name.clone());
         }
         self.pending_added_tables
             .retain(|name| desired.contains(name));
@@ -848,7 +890,14 @@ impl ReplicationLoop {
                 }
             }
             let s = t.coordinator.state();
-            let rows: u64 = s.files.values().map(|f| f.count).sum();
+            let rows: u64 = s
+                .files
+                .iter()
+                .map(|(id, f)| {
+                    let deleted = s.stats.get(id).map_or(0, |st| st.deleted);
+                    f.count.saturating_sub(deleted)
+                })
+                .sum();
             table_updates.push((name, s.lsn, s.id, rows, s.files.len() as u64));
         }
         // Prefer live OS RSS / cgroup anon memory; fall back to tracked resident
@@ -1247,10 +1296,10 @@ impl ReplicationLoop {
         self.stream_with_controllers(
             rt,
             pg.progress(),
-            async || pg.next_payload().await.map_err(from_exn),
+            async || pg.next_payload().await.map_err(classify_pg_transport),
             || rt.block_on(cert.marker()).map_err(from_exn),
             |lsn| {
-                hb.check().map_err(from_exn)?;
+                hb.check().map_err(classify_pg_transport)?;
                 if let Some(lsn) = lsn {
                     publish_checkpoint(&checkpointed, lsn).map_err(from_exn)?;
                     rt.block_on(hb.wake()).map_err(from_exn)?;
@@ -5597,6 +5646,15 @@ mod tests {
             c.insert(vec![postberg_pg::PgValue::I32(id)])?;
         }
         c.flush(10, Crash::None)?;
+        // Update 10 rows and delete 5 rows so physical DataFile::count (210) differs
+        // from live queryable rows (195) via FileStats::deleted (15).
+        for id in 0..10i32 {
+            c.update(vec![postberg_pg::PgValue::I32(id)], None, false)?;
+        }
+        for id in 10..15i32 {
+            c.delete(&vec![postberg_pg::PgValue::I32(id)])?;
+        }
+        c.flush(20, Crash::None)?;
 
         let aimd = Arc::new(postberg_iceberg::S3AimdLimiter::new(
             postberg_iceberg::AimdConfig {
@@ -5649,7 +5707,10 @@ mod tests {
         assert_eq!(snap.s3_control_in_flight, 1);
         assert_eq!(snap.wal_lag_bytes, 4096);
         assert_eq!(snap.wal_tte_seconds, Some(600));
-        assert_eq!(snap.tables["alpha"].rows, 200);
+        assert_eq!(
+            snap.tables["alpha"].rows, 195,
+            "postberg_table_rows must subtract deleted positions from physical DataFile::count"
+        );
         assert!(snap.tables["alpha"].files >= 1);
         Ok(())
     }
@@ -5671,8 +5732,17 @@ mod tests {
         assert_eq!(backoff.wait_or_shutdown(&shutdown), Some(false));
         assert!(start.elapsed() < Duration::from_millis(50));
 
-        assert!(is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
-            "replication heartbeat failed: Connection reset by peer"
+        // Typed UnexpectedEof from PostgreSQL transport is classified as transient.
+        let io_eof = exn::Exn::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected end of file",
+        ))
+        .raise(postberg_pg::PgError::new("replication read failed"));
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(io_eof)));
+
+        // Unrelated catalog/storage timeouts MUST NOT be misclassified as PG disconnects.
+        assert!(!is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
+            "REST catalog POST timed out after 30s"
         ))));
         assert!(!is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
             "unproven DDL or identity change requires resnapshot"
@@ -5683,7 +5753,8 @@ mod tests {
     }
 
     #[test]
-    fn sighup_live_table_reload_unroutes_removed_and_tracks_added_tables() -> Result<()> {
+    fn sighup_live_table_reload_retires_tables_without_relation_or_stale_resurrection() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let cp = checkpoint(dir.path())?;
         let config = Config {
@@ -5720,13 +5791,41 @@ mod tests {
         assert!(w.pending_added_tables.contains("gamma"));
         assert!(!reg.snapshot().tables.contains_key("beta"));
 
-        // Re-adding `beta` restores live routing immediately.
+        // Incoming Event::Relation for retired `beta` MUST NOT resurrect its route.
+        let mut rel_frame = vec![b'R'];
+        rel_frame.extend_from_slice(&2u32.to_be_bytes());
+        rel_frame.extend_from_slice(b"public\0beta\0");
+        rel_frame.push(b'd');
+        rel_frame.extend_from_slice(&1u16.to_be_bytes());
+        rel_frame.push(1);
+        rel_frame.extend_from_slice(b"id\0");
+        rel_frame.extend_from_slice(&23u32.to_be_bytes());
+        rel_frame.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut tx_buf = Transactions::default();
+        let ins_beta = b"I\0\0\0\x02N\0\x01t\0\0\0\x019";
+        for frame in [&begin()[..], &rel_frame[..], &ins_beta[..], &commit(30)] {
+            w.accept(&mut tx_buf, frame)?;
+        }
+        assert!(
+            !w.routes.contains_key(&2),
+            "Event::Relation must not resurrect a retired table route"
+        );
+        assert_eq!(
+            w.tables[1].coordinator.state().sequence,
+            1,
+            "retired table must not ingest rows after removal"
+        );
+
+        // Re-adding `beta` via SIGHUP MUST NOT silently restore the stale route; it must be
+        // held in pending_added_tables until explicit backfill/resnapshot onboarding.
         let plan = w.apply_table_reload(&["alpha".into(), "beta".into()])?;
         assert_eq!(plan.to_add, vec!["beta"]);
-        assert!(w.routes.contains_key(&2));
-        assert!(!w.removed_tables.contains("beta"));
-        assert!(w.pending_added_tables.is_empty());
-        assert!(reg.snapshot().tables.contains_key("beta"));
+        assert!(
+            !w.routes.contains_key(&2),
+            "retired table must require explicit backfill/resnapshot before re-enabling"
+        );
+        assert!(w.removed_tables.contains("beta"));
+        assert!(w.pending_added_tables.contains("beta"));
         Ok(())
     }
 }

@@ -216,7 +216,13 @@ fn compact(c: &mut Coordinator) -> Result<usize> {
             {
                 break;
             }
-            Err(_) if passes > 0 => break,
+            Err(err)
+                if passes > 0
+                    && postberg_engine::find_error::<postberg_engine::CompactionCapacity>(&err)
+                        .is_some() =>
+            {
+                break;
+            }
             Err(err) => return Err(from_exn(err)),
         };
         let ready = match plan.execute() {
@@ -678,63 +684,130 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         coordinators.push(Some(c));
     }
 
-    // Stream initial COPY in bounded chunks directly into Parquet slices and
-    // external sorted PK runs so large tables bootstrap well within memory caps.
+    // Stream initial COPY in bounded chunks across a bounded sync channel so
+    // async PostgreSQL I/O stays on the Tokio runtime while ALL synchronous
+    // checkpoint and catalog (`reqwest::blocking`) calls run on this OS thread
+    // completely outside Tokio.
     if !needed.is_empty() {
-        let mut active: Option<(usize, postberg_engine::OwnedBootstrapWriter)> = None;
+        struct CopyChunk {
+            idx: usize,
+            lsn: u64,
+            schema: Option<postberg_pg::Relation>,
+            rows: Vec<postberg_pg::PgTuple>,
+            is_final: bool,
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CopyChunk>(2);
+        let copy_error = std::sync::Mutex::new(None);
         let mut pending: Vec<Option<(usize, Binding)>> =
             unpublished.into_iter().map(Some).collect();
-        rt.block_on(pg.copy_snapshot_streaming(
-            &password,
-            export,
-            &needed,
-            Some(&slot.attributes),
-            16 << 20,
-            32_768,
-            |n| Credits::reserve(n).map_err(to_pg),
-            |idx, lsn, schema, rows, is_final| {
-                if active.as_ref().is_none_or(|(cur, _)| *cur != idx) {
-                    let (orig_i, binding) = pending[idx].take().ok_or_else(|| {
-                        to_pg(exn::Exn::new(CliError::new("duplicate bootstrap table")))
-                    })?;
-                    let c = open(orig_i, binding, Some(schema.clone())).map_err(to_pg)?;
-                    if c.state().id != 0 {
-                        return Err(to_pg(exn::Exn::new(CliError::new(
-                            "destination changed during COPY",
-                        ))));
+        let copy_pg = &mut pg;
+        let copy_rt = &rt;
+        let copy_needed = &needed;
+        let copy_attrs = &slot.attributes;
+        let copy_password = &password;
+        std::thread::scope(|scope| -> Result<()> {
+            let producer = scope.spawn(|| -> Result<()> {
+                let mut sent_schema_for: Option<usize> = None;
+                let res = copy_rt.block_on(copy_pg.copy_snapshot_streaming(
+                    copy_password,
+                    export,
+                    copy_needed,
+                    Some(copy_attrs),
+                    16 << 20,
+                    32_768,
+                    |n| Credits::reserve(n).map_err(to_pg),
+                    |idx, lsn, schema, rows, is_final| {
+                        let send_schema = if sent_schema_for != Some(idx) {
+                            sent_schema_for = Some(idx);
+                            Some(schema.clone())
+                        } else {
+                            None
+                        };
+                        tx.send(CopyChunk {
+                            idx,
+                            lsn,
+                            schema: send_schema,
+                            rows,
+                            is_final,
+                        })
+                        .map_err(|_| {
+                            to_pg(exn::Exn::new(CliError::new(
+                                "bootstrap consumer terminated early",
+                            )))
+                        })
+                    },
+                ));
+                drop(tx);
+                res.map(|_| ()).map_err(from_exn)
+            });
+
+            let mut active: Option<(usize, postberg_engine::OwnedBootstrapWriter)> = None;
+            let consumer_result: Result<()> = (|| {
+                while let Ok(chunk) = rx.recv() {
+                    if active.as_ref().is_none_or(|(cur, _)| *cur != chunk.idx) {
+                        let (orig_i, binding) = pending[chunk.idx]
+                            .take()
+                            .ok_or_raise(|| CliError::new("duplicate bootstrap table"))?;
+                        let schema = chunk
+                            .schema
+                            .ok_or_raise(|| CliError::new("missing bootstrap schema"))?;
+                        let c = open(orig_i, binding, Some(schema))?;
+                        ensure!(
+                            c.state().id == 0,
+                            CliError::new("destination changed during COPY")
+                        );
+                        let quota = SpoolQuota::new(
+                            &canonical_spool,
+                            config.spool_limits(),
+                            config.allow_tmp_spool(),
+                        )
+                        .map_err(from_exn)?;
+                        let writer = c
+                            .into_bootstrap(chunk.lsn)
+                            .map_err(from_exn)?
+                            .with_spool_quota(quota);
+                        active = Some((chunk.idx, writer));
                     }
-                    let writer = c.into_bootstrap(lsn).map_err(from_exn).map_err(to_pg)?;
-                    active = Some((idx, writer));
-                }
-                let (_, writer) = active.as_mut().unwrap();
-                writer.push_chunk(rows).map_err(from_exn).map_err(to_pg)?;
-                if is_final {
-                    let (_, writer) = active.take().unwrap();
-                    let orig_i = names
-                        .iter()
-                        .position(|n| n == &needed[idx])
-                        .ok_or_else(|| {
-                            to_pg(exn::Exn::new(CliError::new("missing bootstrap table")))
-                        })?;
-                    let crash = if cfg!(debug_assertions)
-                        && env::var("POSTBERG_TEST_CRASH_AFTER_LEASE").as_ref()
-                            == Ok(&names[orig_i])
-                    {
-                        Crash::AfterLease
-                    } else {
-                        Crash::None
-                    };
-                    let (c, _) = writer.finish(crash).map_err(from_exn).map_err(to_pg)?;
-                    coordinators[orig_i] = Some(c);
+                    let (_, writer) = active.as_mut().unwrap();
+                    writer.push_chunk(chunk.rows).map_err(from_exn)?;
+                    if chunk.is_final {
+                        let (_, writer) = active.take().unwrap();
+                        let orig_i = names
+                            .iter()
+                            .position(|n| n == &needed[chunk.idx])
+                            .ok_or_raise(|| CliError::new("missing bootstrap table"))?;
+                        let crash = if cfg!(debug_assertions)
+                            && env::var("POSTBERG_TEST_CRASH_AFTER_LEASE").as_ref()
+                                == Ok(&names[orig_i])
+                        {
+                            Crash::AfterLease
+                        } else {
+                            Crash::None
+                        };
+                        let (c, _) = writer.finish(crash).map_err(from_exn)?;
+                        coordinators[orig_i] = Some(c);
+                    }
                 }
                 Ok(())
-            },
-        ))
-        .map_err(from_exn)?;
+            })();
+            drop(rx);
+            let producer_result = producer
+                .join()
+                .map_err(|_| exn::Exn::new(CliError::new("bootstrap COPY thread panicked")))?;
+            if let Err(err) = consumer_result {
+                *copy_error.lock().unwrap() = Some(err);
+            } else if let Err(err) = producer_result {
+                *copy_error.lock().unwrap() = Some(err);
+            }
+            Ok(())
+        })?;
+        if let Some(err) = copy_error.into_inner().unwrap() {
+            return Err(err);
+        }
     }
     // Certify the shared snapshot and recheck the contract before advancing
     // the global checkpoint.
-    let slot_attributes = slot.attributes;
+    let slot_attributes = slot.attributes.clone();
     let certification = rt
         .block_on(pg.certification(&password, slot_attributes.clone()))
         .map_err(from_exn)?;
@@ -759,8 +832,6 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         .map_err(from_exn)?;
     }
     let certification = Arc::new(std::sync::Mutex::new(Arc::new(certification)));
-    let verifier = certification.clone();
-    let handle = rt.handle().clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     aimd.set_shutdown(shutdown.clone());
     cp.set_shutdown(shutdown.clone());
@@ -785,15 +856,24 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         config_path,
         reload_tx,
     );
-    let mut replication =
-        replication::ReplicationLoop::certified(coordinators, &config, move || {
+    let build_loop = |coords: Vec<Coordinator>,
+                      rx: Option<std::sync::mpsc::Receiver<Vec<String>>>|
+     -> Result<replication::ReplicationLoop> {
+        let verifier = certification.clone();
+        let handle = rt.handle().clone();
+        let mut lp = replication::ReplicationLoop::certified(coords, &config, move || {
             let current = verifier.lock().unwrap().clone();
             handle.block_on(current.verify()).map_err(from_exn)
         })?
         .with_shutdown(shutdown.clone())
         .with_metrics(registry.clone())
-        .with_aimd(aimd.clone())
-        .with_reload_rx(reload_rx);
+        .with_aimd(aimd.clone());
+        if let Some(rx) = rx {
+            lp = lp.with_reload_rx(rx);
+        }
+        Ok(lp)
+    };
+    let mut replication = build_loop(coordinators, Some(reload_rx))?;
     let mut watchdog = ProgressWatchdog::new(
         replication.acked_lsn(),
         config.max_no_progress_replays.unwrap_or(3),
@@ -815,14 +895,28 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     break Ok(());
                 }
-                // Deliberate RED disconnect-drain-reconnect preserving the outer ProgressWatchdog
-                // across reconnects so repeated no-progress replays halt deterministically.
-                let (mut reconnected, _) = rt.block_on(connect_source(
+                // Drop old loop & source reservation before reconnecting so we never
+                // double-charge `max_wire_frame_bytes` and never replay into stale
+                // pending transactions.
+                let saved_rx = replication.take_reload_rx();
+                drop(replication);
+                let _ = std::mem::take(&mut source_credits);
+                let (mut reconnected, new_lineage) = rt.block_on(connect_source(
                     source,
                     &password,
                     config.wire_limit(),
-                    &mut Credits::default(),
+                    &mut source_credits,
                 ))?;
+                let (mut new_slot, new_obs) = live_slot(source, new_lineage)?;
+                let _ = Checkpoint::verify_slot(&*store, new_obs.as_ref(), &mut new_slot)
+                    .map_err(from_exn)?;
+                let fresh_coords = (0..names.len())
+                    .map(|i| {
+                        let binding = config.binding(&new_slot, &names[i])?;
+                        open(i, binding, None)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                replication = build_loop(fresh_coords, saved_rx)?;
                 rt.block_on(reconnected.start(replication.acked_lsn()))
                     .map_err(from_exn)?;
                 current_pg = reconnected;
@@ -834,32 +928,63 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                 eprintln!(
                     "transient PostgreSQL disconnect ({err}); attempting exponential-backoff reconnect"
                 );
-                let mut reconnected_pair = None;
+                // Drop pending replication loop and old source credit reservation
+                // before reconnecting so memory stays within ceiling and replay
+                // starts cleanly from durable checkpoint state.
+                let saved_rx = replication.take_reload_rx();
+                drop(replication);
+                let _ = std::mem::take(&mut source_credits);
+
+                let mut reconnected_state = None;
+                let mut fatal_reconnect_err = None;
                 while let Some(should_continue) = reconnect_backoff.wait_or_shutdown(&shutdown) {
                     if !should_continue {
                         break;
                     }
-                    match rt.block_on(async {
-                        let (mut next_pg, _) = connect_source(
-                            source,
-                            &password,
-                            config.wire_limit(),
-                            &mut Credits::default(),
-                        )
-                        .await?;
-                        let next_cert = next_pg
-                            .certification(&password, slot_attributes.clone())
-                            .await
-                            .map_err(from_exn)?;
-                        next_pg
-                            .start(replication.acked_lsn())
-                            .await
-                            .map_err(from_exn)?;
-                        Ok::<_, exn::Exn<CliError>>((next_pg, next_cert))
-                    }) {
-                        Ok(pair) => {
-                            reconnected_pair = Some(pair);
-                            break;
+                    source_credits = Credits::default();
+                    let conn_res = rt.block_on(connect_source(
+                        source,
+                        &password,
+                        config.wire_limit(),
+                        &mut source_credits,
+                    ));
+                    match conn_res {
+                        Ok((next_pg, new_lineage)) => {
+                            // Verify slot lineage and WAL coverage against the durable
+                            // checkpoint OUTSIDE Tokio; fail closed immediately on any
+                            // slot recreation or frontier mismatch (do not retry).
+                            let verify_res = (|| -> Result<SlotIncarnation> {
+                                let (mut new_slot, new_obs) = live_slot(source, new_lineage)?;
+                                let _ = Checkpoint::verify_slot(
+                                    &*store,
+                                    new_obs.as_ref(),
+                                    &mut new_slot,
+                                )
+                                .map_err(from_exn)?;
+                                Ok(new_slot)
+                            })();
+                            let verified_slot = match verify_res {
+                                Ok(s) => s,
+                                Err(v_err) => {
+                                    fatal_reconnect_err = Some(v_err);
+                                    break;
+                                }
+                            };
+                            let cert_res = rt
+                                .block_on(next_pg.certification(&password, slot_attributes.clone()))
+                                .map_err(from_exn);
+                            match cert_res {
+                                Ok(next_cert) => {
+                                    reconnected_state = Some((next_pg, next_cert, verified_slot));
+                                    break;
+                                }
+                                Err(c_err) => {
+                                    eprintln!(
+                                        "PostgreSQL reconnect attempt {} certification failed: {c_err}",
+                                        reconnect_backoff.attempts()
+                                    );
+                                }
+                            }
                         }
                         Err(reconnect_err) => {
                             eprintln!(
@@ -869,12 +994,24 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                         }
                     }
                 }
+                if let Some(fatal) = fatal_reconnect_err {
+                    break Err(fatal);
+                }
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     break Ok(());
                 }
-                match reconnected_pair {
-                    Some((next_pg, next_cert)) => {
+                match reconnected_state {
+                    Some((mut next_pg, next_cert, verified_slot)) => {
                         *certification.lock().unwrap() = Arc::new(next_cert);
+                        let fresh_coords = (0..names.len())
+                            .map(|i| {
+                                let binding = config.binding(&verified_slot, &names[i])?;
+                                open(i, binding, None)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        replication = build_loop(fresh_coords, saved_rx)?;
+                        rt.block_on(next_pg.start(replication.acked_lsn()))
+                            .map_err(from_exn)?;
                         current_pg = next_pg;
                     }
                     None => break Err(err),
@@ -940,7 +1077,30 @@ fn install_signal_handlers(
                 }
                 match Config::from_file(&path) {
                     Ok(reloaded) => {
-                        let desired = reloaded.declared_tables().unwrap_or_default();
+                        let Some(src) = reloaded.source.as_ref() else {
+                            eprintln!(
+                                "SIGHUP ignored for {}: reloaded config is missing [source]; retaining current routing",
+                                path.display()
+                            );
+                            continue;
+                        };
+                        let desired = match src.table_names() {
+                            Ok(tables) if !tables.is_empty() => tables,
+                            Ok(_) => {
+                                eprintln!(
+                                    "SIGHUP ignored for {}: empty table list; retaining current routing",
+                                    path.display()
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "SIGHUP ignored for {}: invalid table selection ({err}); retaining current routing",
+                                    path.display()
+                                );
+                                continue;
+                            }
+                        };
                         let current = registry
                             .snapshot()
                             .tables

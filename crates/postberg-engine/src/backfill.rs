@@ -417,6 +417,36 @@ pub fn route(cursor: &WorkingCursor, high: Option<&WindowHigh>, pk: &EncodedPkKe
     }
 }
 
+/// Reconciled prefix mutations produced by installing a fenced backfill window
+/// or applying an inter-window WAL commit.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct InstalledDelta {
+    /// True if a `TRUNCATE` cleared previously published prefix rows.
+    pub cleared: bool,
+    /// Rows to upsert (new chunk rows and WAL updates/inserts to covered prefix keys).
+    pub upserts: Rows,
+    /// Covered prefix keys deleted by WAL tombstones.
+    pub deletes: Vec<EncodedPkKey>,
+}
+
+impl InstalledDelta {
+    /// Merge a subsequent delta into `self`, preserving truncate ordering.
+    pub fn merge(&mut self, other: Self) {
+        if other.cleared {
+            self.cleared = true;
+            self.upserts.clear();
+            self.deletes.clear();
+        }
+        for k in other.deletes {
+            self.upserts.remove(&k);
+            self.deletes.push(k);
+        }
+        for (k, v) in other.upserts {
+            self.upserts.insert(k, v);
+        }
+    }
+}
+
 /// Staged prefix. The durable rows themselves live in the caller's committed
 /// generation. Recovery loads only that snapshot, never an attempt spool.
 pub struct Backfill {
@@ -454,11 +484,22 @@ impl Backfill {
         tx: Transaction,
         encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
     ) -> Result<()> {
+        let _ = self.commit_delta(tx, encode)?;
+        Ok(())
+    }
+
+    /// Variant of [`Backfill::commit`] returning the exact prefix delta applied
+    /// so streaming publishers can materialize updates and tombstones atomically.
+    pub fn commit_delta(
+        &mut self,
+        tx: Transaction,
+        encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
+    ) -> Result<InstalledDelta> {
         let at = tx.end_lsn;
         if at <= self.durable.0.committed_cut_lsn {
             // Covered endpoints are suppressed before TOAST. All remaining
             // endpoints belong to the mandatory future scan at this cut.
-            return Ok(());
+            return Ok(InstalledDelta::default());
         }
         ensure!(
             at > self.working.0.committed_cut_lsn,
@@ -492,14 +533,27 @@ impl Backfill {
                 }
             }
         }
+        let mut out = InstalledDelta {
+            cleared,
+            upserts: BTreeMap::new(),
+            deletes: Vec::new(),
+        };
         if cleared {
             self.rows.clear();
         }
         for (k, v) in delta {
+            match &v {
+                Override::Present(row) => {
+                    out.upserts.insert(k.clone(), row.clone());
+                }
+                Override::Absent => {
+                    out.deletes.push(k.clone());
+                }
+            }
             apply(&mut self.rows, k, v);
         }
         self.working.0.committed_cut_lsn = at;
-        Ok(())
+        Ok(out)
     }
 
     pub fn install(
@@ -507,6 +561,18 @@ impl Backfill {
         attempt: Attempt,
         encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
     ) -> Result<()> {
+        let _ = self.install_delta(attempt, encode)?;
+        Ok(())
+    }
+
+    /// Reconcile a completed fenced chunk attempt with its held WAL window and
+    /// return the exact delta (chunk rows, prefix updates, and prefix tombstones)
+    /// to publish atomically into Iceberg.
+    pub fn install_delta(
+        &mut self,
+        attempt: Attempt,
+        encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
+    ) -> Result<InstalledDelta> {
         let Attempt {
             id,
             low,
@@ -604,11 +670,17 @@ impl Backfill {
         for entry in overrides.pending {
             merge(entry)?;
         }
+        let mut delta = InstalledDelta {
+            cleared,
+            upserts: sql.clone(),
+            deletes: removed.clone(),
+        };
         if cleared {
             self.rows.clear();
         }
         for key in removed {
             self.rows.remove(&key);
+            delta.upserts.remove(&key);
         }
         self.rows.append(&mut sql);
         let coverage = &mut self.working.0;
@@ -619,7 +691,7 @@ impl Backfill {
             WindowHigh::Finite(k) => Some(k),
             WindowHigh::PlusInfinity => None,
         };
-        Ok(())
+        Ok(delta)
     }
 }
 

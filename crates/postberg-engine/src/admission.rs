@@ -354,6 +354,21 @@ impl SpoolQuota {
             self.fds -= fds;
         }
     }
+    /// Release a subset of bytes and file descriptors accounted to `xid` when
+    /// intermediate scratch files are reclaimed mid-operation.
+    pub fn release_partial(&mut self, xid: u32, bytes: u64, fds: u64) {
+        if let Some((used_bytes, used_fds)) = self.open.get_mut(&xid) {
+            let db = bytes.min(*used_bytes);
+            let df = fds.min(*used_fds);
+            *used_bytes -= db;
+            *used_fds -= df;
+            self.bytes -= db;
+            self.fds -= df;
+            if *used_bytes == 0 && *used_fds == 0 {
+                self.open.remove(&xid);
+            }
+        }
+    }
 }
 
 pub struct ProgressWatchdog {

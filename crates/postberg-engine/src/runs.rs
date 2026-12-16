@@ -68,8 +68,53 @@ pub(crate) struct Runs {
     bytes: usize,
     limit: usize,
     k: usize,
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, u64)>,
+    quota: Option<crate::admission::SpoolQuota>,
 }
+
+/// A single externally sorted, duplicate-free run file verified before catalog
+/// commit and stream-readable for post-commit LSM index installation.
+pub(crate) struct VerifiedSortedRun {
+    path: PathBuf,
+    bytes: u64,
+    quota: Option<crate::admission::SpoolQuota>,
+}
+
+impl VerifiedSortedRun {
+    pub(crate) fn stream(&self, mut emit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let mut r = BufReader::new(File::open(&self.path).map_err(failure)?);
+        while let Some(rec) = record(&mut r)? {
+            emit(rec)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VerifiedSortedRun {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        if let Some(quota) = self.quota.as_mut() {
+            quota.finish(0);
+        }
+    }
+}
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        for (p, _) in self.paths.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(quota) = self.quota.as_mut() {
+            quota.finish(0);
+        }
+    }
+}
+
 impl Runs {
     pub fn new(dir: &Path, memory: usize) -> Self {
         Self {
@@ -79,7 +124,12 @@ impl Runs {
             bytes: 0,
             paths: vec![],
             buffer: vec![],
+            quota: None,
         }
+    }
+    pub fn with_quota(mut self, quota: crate::admission::SpoolQuota) -> Self {
+        self.quota = Some(quota);
+        self
     }
     pub fn push(&mut self, k: Vec<u8>, v: Vec<u8>) -> Result<()> {
         let size = k.capacity() + v.capacity() + 128;
@@ -103,39 +153,109 @@ impl Runs {
         if (self.paths.len() + 1) * (self.dir.as_os_str().len() + 128) > self.limit / 2 {
             return Err(failure(CAPACITY));
         }
+        let disk_bytes: u64 = self
+            .buffer
+            .iter()
+            .map(|(k, v)| (8 + k.len() + v.len()) as u64)
+            .sum();
+        if let Some(quota) = self.quota.as_mut() {
+            quota.reserve(0, disk_bytes, 1, None)?;
+        }
         let path = self.dir.join(uuid::Uuid::new_v4().to_string());
         let mut out = BufWriter::new(File::create(&path).map_err(failure)?);
         for (k, v) in self.buffer.drain(..) {
             write(&mut out, &k, &v)?;
         }
         out.flush().map_err(failure)?;
-        self.paths.push(path);
+        self.paths.push((path, disk_bytes));
         self.bytes = 0;
         Ok(())
+    }
+    fn reduce_runs(&mut self) -> Result<()> {
+        self.flush()?;
+        self.buffer.clear();
+        self.buffer.shrink_to_fit();
+        while self.paths.len() > self.k {
+            let existing = std::mem::take(&mut self.paths);
+            let mut next = vec![];
+            for group in existing.chunks(self.k) {
+                let group_bytes: u64 = group.iter().map(|(_, b)| *b).sum();
+                if let Some(quota) = self.quota.as_mut() {
+                    quota.reserve(0, group_bytes, 1, None)?;
+                }
+                let path = self.dir.join(uuid::Uuid::new_v4().to_string());
+                let mut out = BufWriter::new(File::create(&path).map_err(failure)?);
+                let group_paths: Vec<PathBuf> = group.iter().map(|(p, _)| p.clone()).collect();
+                let mut written = 0u64;
+                merge(&group_paths, |_, (k, v)| {
+                    written += (8 + k.len() + v.len()) as u64;
+                    write(&mut out, &k, &v)
+                })?;
+                out.flush().map_err(failure)?;
+                next.push((path, written));
+                for (p, b) in group {
+                    std::fs::remove_file(p).map_err(failure)?;
+                    if let Some(quota) = self.quota.as_mut() {
+                        quota.release_partial(0, *b, 1);
+                    }
+                }
+            }
+            self.paths = next;
+        }
+        Ok(())
+    }
+    /// Merge all runs into a single externally sorted run file while validating
+    /// global primary-key uniqueness across all chunks before catalog publication.
+    pub fn merge_to_verified_file(mut self) -> Result<VerifiedSortedRun> {
+        self.reduce_runs()?;
+        if self.paths.is_empty() {
+            return Ok(VerifiedSortedRun {
+                path: self.dir.join("empty"),
+                bytes: 0,
+                quota: self.quota.take(),
+            });
+        }
+        let total_bytes: u64 = self.paths.iter().map(|(_, b)| *b).sum();
+        if let Some(quota) = self.quota.as_mut() {
+            quota.reserve(0, total_bytes, 1, None)?;
+        }
+        let verified_path = self.dir.join(format!("verified-{}", uuid::Uuid::new_v4()));
+        let mut out = BufWriter::new(File::create(&verified_path).map_err(failure)?);
+        let input_paths: Vec<PathBuf> = self.paths.iter().map(|(p, _)| p.clone()).collect();
+        let mut prev: Option<Vec<u8>> = None;
+        let mut written = 0u64;
+        merge(&input_paths, |_, (k, v)| {
+            ensure!(
+                prev.as_ref() != Some(&k),
+                EngineError::new("duplicate primary key in initial bootstrap")
+            );
+            written += (8 + k.len() + v.len()) as u64;
+            write(&mut out, &k, &v)?;
+            prev = Some(k);
+            Ok(())
+        })?;
+        out.flush().map_err(failure)?;
+        for (p, b) in self.paths.drain(..) {
+            std::fs::remove_file(p).map_err(failure)?;
+            if let Some(quota) = self.quota.as_mut() {
+                quota.release_partial(0, b, 1);
+            }
+        }
+        Ok(VerifiedSortedRun {
+            path: verified_path,
+            bytes: written,
+            quota: self.quota.take(),
+        })
     }
     pub fn merge(
         mut self,
         partition: Option<usize>,
         mut emit: impl FnMut(Record) -> Result<()>,
     ) -> Result<()> {
-        self.flush()?;
-        drop(self.buffer);
-        while self.paths.len() > self.k {
-            let mut next = vec![];
-            for group in self.paths.chunks(self.k) {
-                let path = self.dir.join(uuid::Uuid::new_v4().to_string());
-                let mut out = BufWriter::new(File::create(&path).map_err(failure)?);
-                merge(group, |_, (k, v)| write(&mut out, &k, &v))?;
-                out.flush().map_err(failure)?;
-                next.push(path);
-                for p in group {
-                    std::fs::remove_file(p).map_err(failure)?;
-                }
-            }
-            self.paths = next;
-        }
+        self.reduce_runs()?;
+        let raw_paths: Vec<PathBuf> = self.paths.iter().map(|(p, _)| p.clone()).collect();
         let Some(range_limit) = partition else {
-            return merge(&self.paths, |_, r| emit(r));
+            return merge(&raw_paths, |_, r| emit(r));
         };
         // Split the final runs at common PK boundaries. A range stays
         // private even after its output has been uploaded. Only one
@@ -144,7 +264,7 @@ impl Runs {
         let mut size = 0;
         let mut prior = vec![];
         let mut writers = BTreeMap::new();
-        merge(&self.paths, |i, (k, v)| {
+        merge(&raw_paths, |i, (k, v)| {
             if size >= range_limit.min(self.limit) && k != prior {
                 close(&mut writers)?;
                 part += 1;
@@ -163,7 +283,7 @@ impl Runs {
         })?;
         close(&mut writers)?;
         for p in 0..=part {
-            let paths = (0..self.paths.len())
+            let paths = (0..raw_paths.len())
                 .map(|i| self.dir.join(format!("range-{p}-{i}")))
                 .filter(|path| path.exists())
                 .collect::<Vec<_>>();

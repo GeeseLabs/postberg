@@ -215,6 +215,96 @@ fn pair<'a>(v: &'a View, a: &str, b: &str) -> Result<(&'a TableCheckpoint, &'a T
     ))
 }
 impl Checkpoint {
+    /// Register (or resume) a fresh table in a non-primary `Building` generation
+    /// so multi-chunk initial backfill can atomically commit intermediate
+    /// `PartialCoverage` cursors before activating the table for `postberg run`.
+    pub fn begin_initial_backfill(&self, binding: Binding, start: u64) -> Result<TableCheckpoint> {
+        let key = binding.key();
+        let key_out = key.clone();
+        self.change(move |v, _| {
+            if let Some(existing) = v.tables.get(&key) {
+                ensure!(
+                    existing.binding == binding,
+                    EngineError::new("table binding changed")
+                );
+                if matches!(existing.generation, Some(Generation::Building { .. })) {
+                    return Ok(());
+                }
+                ensure!(
+                    existing.last_snapshot_id == 0 && !v.busy(&key),
+                    EngineError::new(
+                        "table already initialized; use begin_resync for shadow backfill"
+                    )
+                );
+                let t = v.tables.get_mut(&key).unwrap();
+                t.covered_through_lsn = t.covered_through_lsn.max(start);
+                t.generation = Some(Generation::Building {
+                    primary: String::new(),
+                });
+                t.partial_coverage = Some(PartialCoverage {
+                    committed_pk: None,
+                    committed_cut_lsn: t.covered_through_lsn,
+                    mandatory_future_scan_obligation: true,
+                    reset_generation: t.reset_generation,
+                    membership_epoch: binding.membership_epoch,
+                    complete: false,
+                });
+                return Ok(());
+            }
+            let mut b = TableCheckpoint::empty(binding.clone());
+            b.covered_through_lsn = start;
+            b.generation = Some(Generation::Building {
+                primary: String::new(),
+            });
+            b.partial_coverage = Some(PartialCoverage {
+                committed_pk: None,
+                committed_cut_lsn: start,
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: binding.membership_epoch,
+                complete: false,
+            });
+            v.tables.insert(key.clone(), b);
+            Ok(())
+        })?;
+        self.table(&key_out)
+            .ok_or_raise(|| EngineError::new("missing building table checkpoint"))
+    }
+
+    /// Promote a completed initial-backfill `Building` table to a serving
+    /// primary generation so `postberg run` can immediately adopt and stream it.
+    pub fn complete_initial_backfill(&self, key: String, cut_lsn: u64) -> Result<()> {
+        self.change(move |v, _| {
+            let t = v
+                .tables
+                .get_mut(&key)
+                .ok_or_raise(|| EngineError::new("missing building table"))?;
+            ensure!(
+                t.last_snapshot_id != 0 && t.partial_coverage.as_ref().is_some_and(|p| p.complete),
+                EngineError::new("backfill coverage is not complete")
+            );
+            if matches!(&t.generation, Some(Generation::Building { primary }) if primary.is_empty())
+            {
+                t.generation = None;
+            }
+            t.covered_through_lsn = t.covered_through_lsn.max(cut_lsn);
+            if v.root.checkpointed_lsn == 0 {
+                let min_cov = v
+                    .tables
+                    .values()
+                    .filter(|t| t.participates())
+                    .map(|t| t.covered_through_lsn)
+                    .min()
+                    .unwrap_or(0);
+                if min_cov > 0 {
+                    v.root.checkpointed_lsn = min_cov;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Register the shadow before any staging. Its initial replay requirement
     /// must already be protected by the source slot.
     pub fn begin_resync(&self, primary: String, shadow: Binding, start: u64) -> Result<()> {
