@@ -595,9 +595,9 @@ impl Coordinator {
     ) -> Result<(TableCheckpoint, State)> {
         let store = self.catalog.store();
         let dir = if let Some((pool, _)) = &self.buffer.spool {
-            tempfile::tempdir_in(&pool.dir).map_err(failure)?
+            crate::LockedTempDir::new_in(&pool.dir)?
         } else {
-            tempfile::tempdir().map_err(failure)?
+            crate::LockedTempDir::new()?
         };
         let owned_old;
         let old = if let Some(anchor) = known_anchor {

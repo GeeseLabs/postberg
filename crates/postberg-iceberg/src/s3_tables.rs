@@ -574,13 +574,17 @@ impl IcebergCatalog for S3TablesCatalog {
     }
 
     fn metadata(&self) -> Result<Value> {
-        let Some(result) = self.table.get()? else {
-            return Ok(Value::Null);
+        Ok(self.metadata_with_location()?.0)
+    }
+
+    fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
+        let Some(mut result) = self.table.get()? else {
+            return Ok((Value::Null, None));
         };
         self.bind(&result)?;
         self.check(&result["metadata"], current(&result["metadata"]))?;
-        let mut result = result;
-        Ok(result["metadata"].take())
+        let location = result["metadata-location"].as_str().map(str::to_owned);
+        Ok((result["metadata"].take(), location))
     }
     fn submit(&self, body: &Value) -> Result<()> {
         if self.policy.is_some_and(|(_, managed)| managed) {

@@ -46,6 +46,8 @@ use crate::error::failure;
 use crate::error::from_exn;
 
 mod sweep;
+pub use sweep::GcReport;
+
 use crate::Credits;
 use crate::publication::CATALOG_BYTES;
 use crate::publication::RECOVERY_SCRATCH;
@@ -1293,6 +1295,7 @@ pub struct Checkpoint {
     view: Mutex<View>,
     queue: Mutex<Vec<Pending>>,
     writer: Mutex<()>,
+    prune_guard: std::sync::RwLock<()>,
     admission: std::sync::RwLock<bool>,
     uncertain: std::sync::atomic::AtomicBool,
     durability_failed: std::sync::atomic::AtomicBool,
@@ -1606,6 +1609,7 @@ impl Checkpoint {
             view: Mutex::new(view),
             queue: Mutex::default(),
             writer: Mutex::default(),
+            prune_guard: std::sync::RwLock::new(()),
             admission: std::sync::RwLock::new(true),
             uncertain: std::sync::atomic::AtomicBool::new(false),
             durability_failed: Default::default(),
@@ -1650,6 +1654,9 @@ impl Checkpoint {
         // Keep the stored table unchanged so idle advances reuse its shard.
         let view = self.view.lock().unwrap();
         view.tables.get(key).map(|t| view.root.effective_table(t))
+    }
+    pub fn registered_table_keys(&self) -> std::collections::BTreeSet<String> {
+        self.view.lock().unwrap().tables.keys().cloned().collect()
     }
 
     // Group concurrently submitted transitions into a single conditional
@@ -1904,6 +1911,7 @@ impl Checkpoint {
         policy: Option<Retention>,
         exclusive_local: bool,
     ) -> Result<String> {
+        let _prune = self.prune_guard.read().unwrap();
         let staged_at_ms = now_ms()?;
         let protection_deadline_ms = match policy {
             Some(
@@ -2025,6 +2033,7 @@ impl Checkpoint {
         participants: BTreeMap<String, u64>,
         certs: Vec<CancellationCertificate>,
     ) -> Result<CheckpointRoot> {
+        let _prune = self.prune_guard.read().unwrap();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for cert in &certs {
             grouped
@@ -2161,6 +2170,7 @@ impl Checkpoint {
         stage: impl FnOnce() -> Result<Value>,
         coverage: Option<PartialCoverage>,
     ) -> Result<Prepared> {
+        let _prune = self.prune_guard.read().unwrap();
         let mut t = self
             .table(&batch.key)
             .ok_or_raise(|| EngineError::new("unregistered table"))?;
@@ -2463,6 +2473,7 @@ impl Checkpoint {
     /// Replace a conclusively rejected request without releasing its
     /// uploaded data or resetting the earliest staging time.
     pub(crate) fn retry_allocation(&self, p: &Prepared, meta: &Value) -> Result<String> {
+        let _prune = self.prune_guard.read().unwrap();
         ensure!(
             p.allocation_lost(meta),
             EngineError::new("allocation conflict unproven")
@@ -3772,6 +3783,7 @@ impl Checkpoint {
                 })
                 .collect(),
         };
+        let _prune = self.prune_guard.read().unwrap();
         let (hash, len) = save_sized(&*self.store, "dict", &dict)?;
         t.dictionary = Some(hash);
         t.recovery = Some(TableRecovery {
@@ -3885,6 +3897,7 @@ impl Checkpoint {
         b: TableCheckpoint,
         p: Promotion,
     ) -> Result<String> {
+        let _prune = self.prune_guard.read().unwrap();
         let id = format!("promotion-{}", uuid());
         let root = self.root();
         let body = serde_json::json!({"PROMOTION_PREPARED":p});

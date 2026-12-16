@@ -308,10 +308,10 @@ fn lifecycle(version: u8, service: &'static str) -> Result<()> {
                 }),
             )?
             .governed(
-                postberg_iceberg::Retention::Postberg {
-                    exclusion: postberg_iceberg::Exclusion::InceptionExclusion,
-                    list_delete_granted: false,
-                },
+                postberg_iceberg::Retention::postberg(
+                    postberg_iceberg::Exclusion::InceptionExclusion,
+                    false,
+                ),
                 false,
             ),
         ))

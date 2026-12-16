@@ -512,10 +512,7 @@ fn sweep_preserves_initial_and_transferred_protections() -> Result<()> {
     c.delete(&row("a"))?;
     c.insert(row("D"))?;
     let upload = c.freeze(20)?.execute(Crash::None)?;
-    let owner = Retention::Postberg {
-        exclusion: Exclusion::VerifiedCutover,
-        list_delete_granted: true,
-    };
+    let owner = Retention::postberg(Exclusion::VerifiedCutover, true);
     let deleted = cp.sweep(&b, &*cat, owner, || {
         let reader = cp.reader(&b, &*cat, c.state().id)?;
         c.publish_uploaded(upload, Crash::None)?;
@@ -886,10 +883,7 @@ fn masks_can_move_between_two_surviving_files() -> Result<()> {
 }
 
 fn owner() -> Retention {
-    Retention::Postberg {
-        exclusion: Exclusion::VerifiedCutover,
-        list_delete_granted: true,
-    }
+    Retention::postberg(Exclusion::VerifiedCutover, true)
 }
 
 #[test]
@@ -3935,10 +3929,10 @@ fn legacy_m2a_prepared_intent_replays_under_exclusive_and_blocks_under_catalog_r
             let submits = Arc::new(AtomicUsize::new(0));
             let wrapped = Arc::new(RemotePolicyWrap {
                 inner: setup.cat.clone(),
-                policy: Some(Retention::Postberg {
-                    exclusion: postberg_iceberg::Exclusion::InceptionExclusion,
-                    list_delete_granted: false,
-                }),
+                policy: Some(Retention::postberg(
+                    postberg_iceberg::Exclusion::InceptionExclusion,
+                    false,
+                )),
                 submits: submits.clone(),
             });
             let cp2 = Checkpoint::acquire_after_drain(setup.protected, &slot(), 2)?;
@@ -4638,5 +4632,306 @@ fn gc_sweep_distinct_history_and_large_prefix_bound_memory_and_abort_before_dele
         0,
         "prefix candidate budget exhaustion must abort before any DELETE"
     );
+    Ok(())
+}
+
+#[test]
+fn gc_sweep_issues_zero_allocation_gets_for_live_objects() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use bytes::Bytes;
+
+    struct CountingAllocationStore {
+        inner: Arc<MemoryStore>,
+        allocation_gets: Arc<AtomicUsize>,
+    }
+    impl Store for CountingAllocationStore {
+        fn root(&self) -> &str {
+            self.inner.root()
+        }
+        fn get(&self, path: &str) -> IcebergResult<Bytes> {
+            self.inner.get(path)
+        }
+        fn get_with_etag(&self, path: &str, limit: usize) -> IcebergResult<Option<(Bytes, ETag)>> {
+            if path.contains("/allocations/") {
+                self.allocation_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_with_etag(path, limit)
+        }
+        fn put(&self, path: &str, bytes: Vec<u8>) -> IcebergResult<()> {
+            self.inner.put(path, bytes)
+        }
+        fn put_if_match(&self, path: &str, b: Vec<u8>, etag: &str) -> IcebergResult<ETag> {
+            self.inner.put_if_match(path, b, etag)
+        }
+        fn put_if_none_match(&self, path: &str, b: Vec<u8>) -> IcebergResult<ETag> {
+            self.inner.put_if_none_match(path, b)
+        }
+        fn list_prefix(&self, prefix: &str) -> IcebergResult<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+        fn delete(&self, path: &str) -> IcebergResult<()> {
+            self.inner.delete(path)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let inner = Arc::new(MemoryStore::default());
+    let allocation_gets = Arc::new(AtomicUsize::new(0));
+    let protected: Arc<dyn Store> = Arc::new(CountingAllocationStore {
+        inner: inner.clone(),
+        allocation_gets: allocation_gets.clone(),
+    });
+    let cp = Checkpoint::acquire_after_drain(protected, &slot(), 1)?;
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    c.insert(row("seed"))?;
+    c.flush(10, Crash::None)?;
+    let b = cp.table("7:1").unwrap().binding;
+    let store = cat.store();
+
+    // Seed 1,200 live Postberg-prefixed data objects into the current snapshot.
+    let rel = relation();
+    let batch = rel.batch(&[row("live-row")])?;
+    let parquet_bytes = sorted_parquet(&batch, &[0])?;
+    let mut next = c.state().successor();
+    next.lsn = 20;
+    let mut live_paths = Vec::with_capacity(1200);
+    for i in 0..1200u32 {
+        let token = uuid::Uuid::new_v4().to_string();
+        inner.put(
+            &format!("{}/allocations/{token}", inner.root()),
+            b.table_uuid.as_bytes().to_vec(),
+        )?;
+        let path = format!("{}/data/postberg/{token}-live-{i:04}.parquet", store.root());
+        store.put(&path, parquet_bytes.clone())?;
+        next.next_file += 1;
+        let id = next.next_file;
+        next.files.insert(
+            id,
+            DataFile {
+                path: path.clone(),
+                size: parquet_bytes.len() as u64,
+                count: 1,
+                first_row: None,
+                snapshot: next.id,
+                sequence: next.sequence,
+                file_sequence_number: Some(next.sequence),
+                lsn: 20,
+                delete: None,
+            },
+        );
+        live_paths.push(path);
+    }
+    next.allocate(&cat.metadata()?)?;
+    cat.commit(c.state().id, &next, "overwrite")?;
+
+    // Plant 2 orphan files sharing a single owned allocation token so the sweep
+    // verifies ownership at most once for the orphan token and zero times for live files.
+    let orphan_token = uuid::Uuid::new_v4().to_string();
+    inner.put(
+        &format!("{}/allocations/{orphan_token}", inner.root()),
+        b.table_uuid.as_bytes().to_vec(),
+    )?;
+    let orphan_a = format!("{}/data/postberg/{orphan_token}-a.parquet", store.root());
+    let orphan_b = format!("{}/data/postberg/{orphan_token}-b.parquet", store.root());
+    store.put(&orphan_a, b"orphan-a".to_vec())?;
+    store.put(&orphan_b, b"orphan-b".to_vec())?;
+
+    allocation_gets.store(0, Ordering::SeqCst);
+    let deleted = cp.sweep(&b, &*cat, owner(), || Ok(()))?;
+    let gets = allocation_gets.load(Ordering::SeqCst);
+
+    assert_eq!(deleted.len(), 2);
+    assert!(deleted.contains(&orphan_a));
+    assert!(deleted.contains(&orphan_b));
+    assert_eq!(
+        gets, 1,
+        "sweeping 1,200+ live objects must issue 0 allocation GETs for live paths and 1 cached GET for the orphan token, got {gets}"
+    );
+    for p in &live_paths {
+        assert!(store.get(p).is_ok(), "live path {p} must remain intact");
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    // Commit 10 distinct batches so snapshots, metadata files, and checkpoint objects accumulate.
+    for step in 1..=10u64 {
+        c.insert(row(&format!("k{step:02}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    // Compact all small files into a compacted snapshot so historical files become unreferenced
+    // once old snapshots expire.
+    let ready = c.plan()?.execute()?;
+    c.finish(ready, Crash::None)?;
+    let b = cp.table("7:1").unwrap().binding;
+    let store = cat.store();
+
+    // Verify we have many snapshots, multiple metadata.json files, and accumulated checkpoint
+    // files.
+    let snaps_before = cat.metadata()?["snapshots"].as_array().unwrap().len();
+    assert!(
+        snaps_before >= 10,
+        "expected >= 10 snapshots, got {snaps_before}"
+    );
+    let meta_prefix = format!("{}/metadata/", store.root());
+    let meta_before: Vec<_> = store
+        .list_prefix(&meta_prefix)?
+        .into_iter()
+        .filter(|p| p.ends_with(".metadata.json"))
+        .collect();
+    assert!(
+        meta_before.len() >= 10,
+        "expected >= 10 metadata.json files before GC, got {}",
+        meta_before.len()
+    );
+    let cp_before = protected.list_prefix(protected.root())?.len();
+    assert!(
+        cp_before > 30,
+        "expected accumulated checkpoint objects before pruning, got {cp_before}"
+    );
+
+    // Pin the second-newest snapshot with a reader lease and verify expiration honors both
+    // `min_snapshots_to_keep` and active reader pins.
+    let all_snaps = cat.metadata()?["snapshots"].as_array().unwrap().clone();
+    let oldest_id = all_snaps[0]["snapshot-id"].as_u64().unwrap();
+    let reader_token = cp.reader(&b, &*cat, oldest_id)?;
+    let policy_keep2 = Retention::Postberg {
+        exclusion: Exclusion::VerifiedCutover,
+        list_delete_granted: true,
+        min_snapshots_to_keep: Some(2),
+        max_snapshot_age_hours: None,
+        max_snapshot_age_ms: None,
+    };
+    let report1 = cp.gc_table(&b, &*cat, policy_keep2)?;
+    assert!(!report1.expired_snapshots.is_empty());
+    assert!(
+        !report1.expired_snapshots.contains(&oldest_id),
+        "reader-pinned snapshot must never be expired"
+    );
+    let remaining_after_pin: Vec<u64> = cat.metadata()?["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        remaining_after_pin.len(),
+        3,
+        "must keep newest 2 snapshots plus 1 reader-pinned snapshot"
+    );
+    assert!(remaining_after_pin.contains(&oldest_id));
+
+    // Release reader and run full GC with default retention (keep current head = 1).
+    cp.release_reader(reader_token)?;
+    let report2 = cp.gc_table(&b, &*cat, owner())?;
+    assert!(report2.expired_snapshots.contains(&oldest_id));
+    assert!(
+        !report1.deleted_objects.is_empty() || !report2.deleted_objects.is_empty(),
+        "expired superseded data/manifest objects must be swept"
+    );
+    assert!(
+        !report1.deleted_metadata_files.is_empty() || !report2.deleted_metadata_files.is_empty(),
+        "stale historical *.metadata.json files must be swept"
+    );
+    let remaining_snaps = cat.metadata()?["snapshots"].as_array().unwrap().len();
+    assert_eq!(remaining_snaps, 1, "only current snapshot should remain");
+    let meta_after: Vec<_> = store
+        .list_prefix(&meta_prefix)?
+        .into_iter()
+        .filter(|p| p.ends_with(".metadata.json"))
+        .collect();
+    assert_eq!(
+        meta_after.len(),
+        1,
+        "only the active metadata.json should remain, got {meta_after:?}"
+    );
+
+    // Prune checkpoint store with live allocation tokens from the swept table.
+    let live_tokens = Checkpoint::collect_postberg_tokens(&*cat)?;
+    let pruned = cp.prune_checkpoint_store(Some(&live_tokens))?;
+    assert!(
+        !pruned.is_empty(),
+        "superseded checkpoint objects must be pruned"
+    );
+    let cp_after_first = protected.list_prefix(protected.root())?.len();
+    assert!(
+        cp_after_first < cp_before / 2,
+        "checkpoint object count should drop significantly: before={cp_before} after={cp_after_first}"
+    );
+
+    // Run additional commit + GC + prune cycles past the 32-batch base-dictionary rollover
+    // and verify checkpoint object count stays strictly bounded (never grows unboundedly).
+    for step in 11..=35u64 {
+        c.insert(row(&format!("k{step:02}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    let ready2 = c.plan()?.execute()?;
+    c.finish(ready2, Crash::None)?;
+    let _ = cp.gc_table(&b, &*cat, owner())?;
+    let live_tokens2 = Checkpoint::collect_postberg_tokens(&*cat)?;
+    let pruned2 = cp.prune_checkpoint_store(Some(&live_tokens2))?;
+    assert!(
+        !pruned2.is_empty(),
+        "second GC cycle must prune superseded checkpoint objects across base-dictionary rollover"
+    );
+    let count_prefix = |folder: &str| -> Result<usize> {
+        Ok(protected
+            .list_prefix(&format!("{}/{folder}/", protected.root()))?
+            .len())
+    };
+    assert_eq!(
+        count_prefix("tables")?,
+        1,
+        "only current table manifest should remain"
+    );
+    assert_eq!(
+        count_prefix("leases")?,
+        1,
+        "only current lease manifest should remain"
+    );
+    assert_eq!(
+        count_prefix("intents")?,
+        1,
+        "only current intent manifest should remain (zero completed intent JSONs)"
+    );
+    assert!(
+        count_prefix("dict")? <= 10,
+        "base-dictionary rollover at batch 33 must drop old dict pages, found {}",
+        count_prefix("dict")?
+    );
+    assert_eq!(
+        count_prefix("allocations")?,
+        live_tokens2.len(),
+        "only allocations still referenced by live table objects should remain"
+    );
+
+    // Verify current snapshot and pruned checkpoint are 100% readable after cold reopen.
+    drop(c);
+    drop(cp);
+    let cp2 = Checkpoint::acquire_after_drain(protected, &slot(), 2)?;
+    let reopened = managed(cat.clone(), cp2, Arc::new(InMemoryPkIndex::default()))?;
+    assert_eq!(reopened.live()?.len(), 35);
+    let rows = oracle(&cat)?;
+    assert_eq!(rows.len(), 35);
+    for step in 1..=35u64 {
+        assert!(rows.contains_key(&format!("k{step:02}")));
+    }
     Ok(())
 }

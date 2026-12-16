@@ -84,9 +84,28 @@ struct Table {
     automatic_class: Option<postberg_engine::Class>,
     skipped_automatic: std::collections::BTreeSet<(u64, postberg_engine::Class)>,
     worker: Option<JoinHandle<postberg_engine::Result<CompactionReady>>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Table {
+    fn shutdown_worker(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = self.automatic_class.take();
+            let _ = self.automatic_base.take();
+            match handle.join() {
+                Ok(Ok(ready)) => {
+                    let _ = self.coordinator.discard_compaction(ready);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.coordinator.cancel_compaction();
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn flush(&mut self, end: u64) -> Result<()> {
         self.coordinator.flush(end, Crash::None).map_err(from_exn)?;
@@ -96,6 +115,7 @@ impl Table {
 
     fn poll(&mut self) -> Result<bool> {
         if self.worker.as_ref().is_some_and(|h| h.is_finished()) {
+            let _ = self.cancel.take();
             let joined = self
                 .worker
                 .take()
@@ -106,6 +126,13 @@ impl Table {
             let base_snap = self.automatic_base.take();
             let ready = match joined {
                 Ok(ready) => ready,
+                Err(e)
+                    if postberg_engine::find_error::<postberg_engine::CompactionCancelled>(&e)
+                        .is_some() =>
+                {
+                    self.coordinator.cancel_compaction();
+                    return Ok(false);
+                }
                 Err(e)
                     if postberg_engine::find_error::<postberg_engine::CompactionCapacity>(&e)
                         .is_some()
@@ -151,6 +178,12 @@ impl Table {
     }
 }
 
+impl Drop for Table {
+    fn drop(&mut self) {
+        self.shutdown_worker();
+    }
+}
+
 type PublicationResults = Vec<(usize, postberg_engine::Result<Installed>)>;
 struct Flight {
     end: u64,
@@ -158,9 +191,9 @@ struct Flight {
     workers: Vec<JoinHandle<PublicationResults>>,
 }
 impl Flight {
-    fn join(self) -> Result<PublicationResults> {
+    fn join(mut self) -> Result<PublicationResults> {
         // Always drain sibling workers, including after a panic.
-        let results: Vec<_> = self.workers.into_iter().map(JoinHandle::join).collect();
+        let results: Vec<_> = self.workers.drain(..).map(JoinHandle::join).collect();
         let mut installed = Vec::new();
         for worker in results {
             installed.extend(
@@ -168,6 +201,14 @@ impl Flight {
             );
         }
         Ok(installed)
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -471,6 +512,7 @@ impl ReplicationLoop {
                 automatic_class: None,
                 skipped_automatic: std::collections::BTreeSet::new(),
                 worker: None,
+                cancel: None,
             });
         }
         let mut sequencer = Sequencer::new(acked_lsn, Some(&root));
@@ -851,12 +893,15 @@ impl ReplicationLoop {
             });
             let (i, class) = eligible[0].0;
             let table = &mut self.tables[i];
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let plan = table
                 .coordinator
                 .plan_class(Some(class))
-                .map_err(from_exn)?;
+                .map_err(from_exn)?
+                .with_cancel(cancel.clone());
             table.automatic_base = Some(table.coordinator.state().id);
             table.automatic_class = Some(class);
+            table.cancel = Some(cancel);
             table.worker = Some(std::thread::spawn(move || plan.execute()));
             eligible.retain(|((j, _), _, _)| *j != i);
             self.waiting.remove(&(i, class));
@@ -871,6 +916,17 @@ impl ReplicationLoop {
         }
         self.admit(true)
     }
+    fn cancel_compaction_workers(&mut self) {
+        for table in &mut self.tables {
+            if let Some(flag) = &table.cancel {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        for table in &mut self.tables {
+            table.shutdown_worker();
+        }
+    }
+
     fn flush(&mut self) -> Result<()> {
         ensure!(!self.poisoned, CliError::new("poisoned replay"));
         self.finish()?;
@@ -1012,6 +1068,7 @@ impl ReplicationLoop {
         loop {
             if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
                 self.publish_metrics("draining", false);
+                self.cancel_compaction_workers();
                 self.flush()?;
                 if self.sequencer.feedback_lsn < self.acked_lsn() {
                     heartbeat(Some(self.acked_lsn()))?;
@@ -1027,6 +1084,7 @@ impl ReplicationLoop {
             let payload = loop {
                 if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     self.publish_metrics("draining", false);
+                    self.cancel_compaction_workers();
                     self.flush()?;
                     if self.sequencer.feedback_lsn < self.acked_lsn() {
                         heartbeat(Some(self.acked_lsn()))?;
@@ -4831,6 +4889,7 @@ mod tests {
             automatic_class: Some(postberg_engine::Class::B),
             skipped_automatic: std::collections::BTreeSet::new(),
             worker: Some(std::thread::spawn(move || plan.execute())),
+            cancel: None,
         };
         while table.poll()? {
             std::thread::sleep(Duration::from_millis(5));
@@ -5117,6 +5176,43 @@ mod tests {
         w.flush()?;
         assert_eq!(w.acked_lsn(), 25);
         assert!(w.sequencer.oldest_pending().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn drop_joins_active_compaction_worker_and_leaves_zero_spool_leftovers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let spool_dir = dir.path().join("spool");
+        std::fs::create_dir_all(&spool_dir)?;
+        let cp = checkpoint(dir.path())?;
+        let config = Config {
+            spool_dir: Some(spool_dir.clone()),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(1),
+            ..Config::default()
+        };
+        let mut c = open(dir.path(), 1, "alpha", &cp)?;
+        c.insert(vec![postberg_pg::PgValue::I32(1)])?;
+        c.flush(10, Crash::None)?;
+        c.insert(vec![postberg_pg::PgValue::I32(2)])?;
+        c.flush(20, Crash::None)?;
+        let mut w = ReplicationLoop::new(vec![c], &config)?;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let plan = w.tables[0].coordinator.plan()?.with_cancel(cancel.clone());
+        w.tables[0].cancel = Some(cancel);
+        w.tables[0].worker = Some(std::thread::spawn(move || plan.execute()));
+
+        // Dropping ReplicationLoop must cancel and join the background compaction worker
+        // so its LockedTempDir in spool_dir is deterministically removed.
+        drop(w);
+        let leftovers: Vec<_> = std::fs::read_dir(&spool_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "dropping ReplicationLoop with active compaction must leave zero spool_dir entries, found {leftovers:?}"
+        );
         Ok(())
     }
 }

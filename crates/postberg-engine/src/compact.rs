@@ -18,12 +18,13 @@ use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use postberg_iceberg::FileStats;
 use postberg_iceberg::Tier;
 use runs::Runs;
 use runs::pair;
-use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::error::failure;
@@ -52,6 +53,7 @@ pub struct CompactionPlan {
     occupied_l2: Vec<(Vec<u8>, Vec<u8>)>,
     policy: Option<postberg_iceberg::Retention>,
     exclusive_local: bool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 pub struct CompactionReady {
     plan: CompactionPlan,
@@ -59,11 +61,21 @@ pub struct CompactionReady {
     outputs: Vec<DataFile>,
     stats: Vec<FileStats>,
     remap: RowRemapTable,
-    dir: TempDir,
+    dir: LockedTempDir,
     _output_credits: Credits,
 }
 pub use postberg_iceberg::CompactionCapacity;
 pub(crate) const CAPACITY: CompactionCapacity = CompactionCapacity("compaction capacity exhausted");
+
+/// Returned when a background compaction is cooperatively cancelled during shutdown.
+#[derive(Debug)]
+pub struct CompactionCancelled;
+impl std::fmt::Display for CompactionCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("compaction cancelled")
+    }
+}
+impl std::error::Error for CompactionCancelled {}
 
 /// Returned when a completed compaction rewrite would not strictly reduce
 /// table debt (for example, when compressed sparse L1 rows expand across
@@ -144,6 +156,20 @@ impl CompactionPlan {
     pub fn selection(&self) -> &Selection {
         &self.selection
     }
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+    fn check_cancelled(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(failure(CompactionCancelled));
+        }
+        Ok(())
+    }
     pub fn execute(self) -> Result<CompactionReady> {
         let lease = self
             .checkpoint
@@ -181,8 +207,9 @@ impl CompactionPlan {
         } else {
             self.limits.memory
         };
+        self.check_cancelled()?;
         let mut credits = Credits::worker(memory)?;
-        let dir = tempfile::tempdir_in(&self.dir).map_err(failure)?;
+        let dir = LockedTempDir::new_in(&self.dir)?;
         let mut live = BufWriter::new(File::create(dir.path().join("live")).map_err(failure)?);
         let mut rows = Runs::new(dir.path(), memory);
         if !self.selection.promote {
@@ -194,6 +221,7 @@ impl CompactionPlan {
                 Some(dir.path()),
                 Some(memory),
                 |pk, row, loc, ancestry| {
+                    self.check_cancelled()?;
                     ensure!(
                         self.base.version != 3 || ancestry.iter().all(|v| *v >= 0),
                         EngineError::new("unassigned row lineage")
@@ -241,6 +269,7 @@ impl CompactionPlan {
                 .composite
                 .then_some(self.limits.target as usize),
             |(k, v)| {
+                self.check_cancelled()?;
                 ensure!(
                     prior.as_ref().is_none_or(|p| p < &k),
                     EngineError::new("duplicate or unordered live PK")
@@ -320,7 +349,7 @@ struct RewrittenOutput {
     outputs: Vec<DataFile>,
     stats: Vec<FileStats>,
     remap: RowRemapTable,
-    dir: TempDir,
+    dir: LockedTempDir,
     output_credits: Credits,
 }
 
@@ -328,7 +357,7 @@ struct RewrittenOutput {
 /// The first pass audits before POST, the second installs an invisible
 /// generation under the cursor CAS. No table-sized vector of index ops.
 pub(crate) struct Moves {
-    dir: TempDir,
+    dir: LockedTempDir,
     active: Active,
     ids: Vec<u32>,
 }
@@ -561,6 +590,7 @@ impl Coordinator {
             occupied_l2,
             policy: self.catalog.retention(),
             exclusive_local: self.catalog.is_exclusive_local(),
+            cancel: None,
         })
     }
     pub fn cancel_compaction(&mut self) {

@@ -297,48 +297,95 @@ fn validate_commit_response(response: reqwest::blocking::Response, body: &Value)
     );
     let meta = &result["metadata"];
     validate_descriptor(meta)?;
-    let proposed = body["updates"]
+    let updates = body["updates"]
         .as_array()
-        .ok_or_raise(|| IcebergError::new("missing updates"))?
+        .ok_or_raise(|| IcebergError::new("missing updates"))?;
+    ensure!(
+        meta["table-uuid"] == body["requirements"][0]["uuid"],
+        IcebergError::new("commit table UUID mismatch")
+    );
+    if let Some(proposed) = updates
         .iter()
         .find(|u| u["action"] == "add-snapshot")
-        .ok_or_raise(|| IcebergError::new("missing proposal"))?["snapshot"]
-        .clone();
-    let id = proposed["snapshot-id"]
-        .as_u64()
-        .ok_or_raise(|| IcebergError::new("invalid proposal"))?;
-    ensure!(
-        meta["table-uuid"] == body["requirements"][0]["uuid"]
-            && head(meta)? == Some(id)
-            && meta["last-sequence-number"] == proposed["sequence-number"]
-            && meta["current-schema-id"] == proposed["schema-id"],
-        IcebergError::new("commit head mismatch")
-    );
-    if meta["format-version"] == 3 {
-        let next = proposed["first-row-id"]
+        .map(|u| &u["snapshot"])
+    {
+        let id = proposed["snapshot-id"]
             .as_u64()
-            .zip(proposed["added-rows"].as_u64())
-            .and_then(|(a, b)| a.checked_add(b));
+            .ok_or_raise(|| IcebergError::new("invalid proposal"))?;
         ensure!(
-            next == meta["next-row-id"].as_u64(),
-            IcebergError::new("commit row allocator mismatch")
+            head(meta)? == Some(id)
+                && meta["last-sequence-number"] == proposed["sequence-number"]
+                && meta["current-schema-id"] == proposed["schema-id"],
+            IcebergError::new("commit head mismatch")
+        );
+        if meta["format-version"] == 3 {
+            let next = proposed["first-row-id"]
+                .as_u64()
+                .zip(proposed["added-rows"].as_u64())
+                .and_then(|(a, b)| a.checked_add(b));
+            ensure!(
+                next == meta["next-row-id"].as_u64(),
+                IcebergError::new("commit row allocator mismatch")
+            );
+        } else {
+            ensure!(
+                proposed["first-row-id"].is_null(),
+                IcebergError::new("commit format changed")
+            );
+        }
+        let snap = meta["snapshots"]
+            .as_array()
+            .ok_or_raise(|| IcebergError::new("missing snapshots"))?
+            .iter()
+            .find(|s| s["snapshot-id"] == id)
+            .ok_or_raise(|| IcebergError::new("missing committed snapshot"))?;
+        ensure!(
+            matches_proposal(snap, proposed),
+            IcebergError::new("commit intent or lineage mismatch")
         );
     } else {
+        let mut removed = std::collections::BTreeSet::new();
+        for update in updates {
+            ensure!(
+                update["action"] == "remove-snapshots",
+                IcebergError::new("missing proposal")
+            );
+            for id in update["snapshot-ids"]
+                .as_array()
+                .ok_or_raise(|| IcebergError::new("missing expired IDs"))?
+            {
+                removed.insert(
+                    id.as_u64()
+                        .ok_or_raise(|| IcebergError::new("invalid expired ID"))?,
+                );
+            }
+        }
+        ensure!(!removed.is_empty(), IcebergError::new("missing proposal"));
+        if let Some(req_head) = body["requirements"]
+            .as_array()
+            .and_then(|reqs| {
+                reqs.iter()
+                    .find(|r| r["type"] == "assert-ref-snapshot-id" && r["ref"] == "main")
+            })
+            .map(|r| r["snapshot-id"].as_u64())
+        {
+            ensure!(
+                head(meta)? == req_head,
+                IcebergError::new("commit head mismatch")
+            );
+        }
+        let remaining = meta["snapshots"]
+            .as_array()
+            .ok_or_raise(|| IcebergError::new("missing snapshots"))?;
         ensure!(
-            proposed["first-row-id"].is_null(),
-            IcebergError::new("commit format changed")
+            remaining.iter().all(|s| {
+                s["snapshot-id"]
+                    .as_u64()
+                    .is_none_or(|id| !removed.contains(&id))
+            }),
+            IcebergError::new("expired snapshot still present")
         );
     }
-    let snap = meta["snapshots"]
-        .as_array()
-        .ok_or_raise(|| IcebergError::new("missing snapshots"))?
-        .iter()
-        .find(|s| s["snapshot-id"] == id)
-        .ok_or_raise(|| IcebergError::new("missing committed snapshot"))?;
-    ensure!(
-        matches_proposal(snap, &proposed),
-        IcebergError::new("commit intent or lineage mismatch")
-    );
     Ok(())
 }
 
@@ -509,6 +556,10 @@ pub trait IcebergCatalog: Send + Sync {
         Ok(None)
     }
     fn metadata(&self) -> Result<Value>;
+    /// Load table metadata along with the catalog's active `metadata-location` URI, when available.
+    fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
+        Ok((self.metadata()?, None))
+    }
     /// Submit a previously staged immutable request. No regeneration on retry.
     fn submit(&self, body: &Value) -> Result<()>;
     fn commit(&self, expected: u64, s: &State, operation: &str) -> Result<()> {
@@ -630,6 +681,9 @@ impl LocalFsCatalog {
         })
     }
     pub fn metadata(&self) -> Result<Value> {
+        Ok(self.metadata_with_location()?.0)
+    }
+    pub fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
         match File::open(self.dir.join("version-hint.text")) {
             Ok(file) => {
                 let bytes = crate::store::read_bounded(file, 32)?;
@@ -638,12 +692,14 @@ impl LocalFsCatalog {
                     .trim()
                     .parse::<u64>()
                     .or_raise(|| IcebergError::new("invalid integer"))?;
-                catalog_json(
+                let meta = catalog_json(
                     File::open(self.dir.join(format!("v{version}.metadata.json")))
                         .or_raise(|| IcebergError::new("Iceberg I/O failed"))?,
-                )
+                )?;
+                let loc = format!("{}/metadata/v{version}.metadata.json", self.store.root());
+                Ok((meta, Some(loc)))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Value::Null, None)),
             Err(e) => Err(crate::error::failure(e)),
         }
     }
@@ -669,6 +725,9 @@ impl IcebergCatalog for LocalFsCatalog {
     }
     fn metadata(&self) -> Result<Value> {
         self.metadata()
+    }
+    fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
+        self.metadata_with_location()
     }
     fn prepare(&self, s: &State) -> Result<()> {
         let _lock = self.lock()?;
@@ -947,7 +1006,7 @@ impl RestCatalog {
         }
         result
     }
-    fn metadata(&self) -> Result<Value> {
+    fn load_metadata(&self) -> Result<(Value, Option<String>)> {
         let pool = PermitPool::Control;
         let semantics = RequestSemantics::Idempotent;
         let deadline = self.aimd.deadline();
@@ -1035,7 +1094,7 @@ impl RestCatalog {
             }
             if code == 404 {
                 permit.record_success();
-                return Ok(Value::Null);
+                return Ok((Value::Null, None));
             }
             if code != 200 {
                 permit.release();
@@ -1055,8 +1114,12 @@ impl RestCatalog {
                 result["metadata"].is_object(),
                 IcebergError::new("missing table metadata")
             );
-            return Ok(result["metadata"].take());
+            let location = result["metadata-location"].as_str().map(str::to_owned);
+            return Ok((result["metadata"].take(), location));
         }
+    }
+    fn metadata(&self) -> Result<Value> {
+        Ok(self.load_metadata()?.0)
     }
 }
 impl IcebergCatalog for RestCatalog {
@@ -1077,6 +1140,9 @@ impl IcebergCatalog for RestCatalog {
     }
     fn metadata(&self) -> Result<Value> {
         self.metadata()
+    }
+    fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
+        self.load_metadata()
     }
     fn prepare(&self, s: &State) -> Result<()> {
         if self.metadata()?.is_null() {
@@ -1161,6 +1227,37 @@ fn requirements(meta: &Value, expected: u64) -> Value {
         {"type":"assert-last-assigned-field-id","last-assigned-field-id":meta["last-column-id"]},
         {"type":"assert-last-assigned-partition-id","last-assigned-partition-id":meta["last-partition-id"]}
     ])
+}
+
+/// Build a conditional Iceberg catalog update that expires unreferenced historical snapshots.
+pub fn expire_snapshots_request(meta: &Value, snapshot_ids: &[u64]) -> Result<Value> {
+    validate_descriptor(meta)?;
+    ensure!(
+        !snapshot_ids.is_empty(),
+        IcebergError::new("empty snapshot expiration list")
+    );
+    let head_id = current(meta);
+    let mut protected = std::collections::BTreeSet::new();
+    if head_id != 0 {
+        protected.insert(head_id);
+    }
+    for reference in meta["refs"]
+        .as_object()
+        .into_iter()
+        .flat_map(|refs| refs.values())
+    {
+        if let Some(id) = reference["snapshot-id"].as_u64() {
+            protected.insert(id);
+        }
+    }
+    ensure!(
+        snapshot_ids.iter().all(|id| !protected.contains(id)),
+        IcebergError::new("cannot expire a referenced snapshot")
+    );
+    Ok(json!({
+        "requirements": requirements(meta, head_id),
+        "updates": [{"action": "remove-snapshots", "snapshot-ids": snapshot_ids}]
+    }))
 }
 
 pub fn commit_request(
@@ -1362,5 +1459,53 @@ fn local_version_hint_is_bounded() -> Result<()> {
             .to_string()
             .contains("read limit")
     );
+    Ok(())
+}
+
+#[test]
+fn expire_snapshots_request_validates_protected_refs_and_removes_old_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir().or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
+    let catalog = LocalFsCatalog::new(dir.path())?;
+    let mut state = State {
+        version: 2,
+        slot: "slot".into(),
+        schema: json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}],
+            "identifier-field-ids": [1]
+        }),
+        last_column: 1,
+        ..Default::default()
+    };
+    catalog.prepare(&state)?;
+    let mut prev = 0;
+    let mut snap_ids = Vec::new();
+    for seq in 1..=4u64 {
+        state = state.successor();
+        state.lsn = seq * 10;
+        state.allocate(&catalog.metadata()?)?;
+        catalog.commit(prev, &state, "append")?;
+        prev = state.id;
+        snap_ids.push(state.id);
+    }
+    let (meta, loc) = catalog.metadata_with_location()?;
+    assert!(
+        loc.as_deref()
+            .is_some_and(|p| p.ends_with("v4.metadata.json"))
+    );
+    // Current head cannot be expired.
+    assert!(expire_snapshots_request(&meta, &[snap_ids[3]]).is_err());
+    // Older snapshots can be expired via conditional remove-snapshots commit.
+    let req = expire_snapshots_request(&meta, &snap_ids[..2])?;
+    catalog.submit(&req)?;
+    let updated = catalog.metadata()?;
+    let remaining: Vec<u64> = updated["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(remaining, snap_ids[2..]);
     Ok(())
 }

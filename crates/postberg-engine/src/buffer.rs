@@ -267,6 +267,94 @@ impl Entry {
         })
     }
 }
+const SPOOL_LOCK_FILE: &str = ".postberg.lock";
+
+/// Temporary directory guarded by an OS advisory lock file so startup recovery
+/// can safely reclaim `.tmp*` directories left behind by crashed processes
+/// without touching active runs.
+pub struct LockedTempDir {
+    _lock: Option<std::fs::File>,
+    dir: tempfile::TempDir,
+}
+
+impl LockedTempDir {
+    /// Create a locked temporary directory inside `parent`.
+    pub fn new_in(parent: &Path) -> Result<Self> {
+        let dir = tempfile::tempdir_in(parent).map_err(failure)?;
+        let lock_path = dir.path().join(SPOOL_LOCK_FILE);
+        let lock = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(failure)?;
+        lock.try_lock().map_err(failure)?;
+        Ok(Self {
+            _lock: Some(lock),
+            dir,
+        })
+    }
+
+    /// Create a locked temporary directory in the system temporary directory.
+    pub fn new() -> Result<Self> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        Ok(Self { _lock: None, dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Reclaim stale `.tmp*` staging directories left inside `spool_dir` by prior
+/// crashed runs while skipping any directory actively locked by a live process.
+pub fn sweep_stale_spool_dirs(spool_dir: &Path) -> Result<usize> {
+    let entries = match std::fs::read_dir(spool_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(failure(err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(failure)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(failure(err)),
+        };
+        if file_type.is_dir() {
+            let lock_path = path.join(SPOOL_LOCK_FILE);
+            if lock_path.exists() {
+                match std::fs::File::options().write(true).open(&lock_path) {
+                    Ok(file) => {
+                        if file.try_lock().is_err() {
+                            // Actively owned by a live process; leave untouched.
+                            continue;
+                        }
+                        drop(file);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => continue,
+                }
+            }
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(failure(err)),
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// One lazy index per replication loop. Only live overlays retain the
 /// database and its reservation. Each (table, overlay) gets a unique
 /// four-byte handle, leaving the full 65,531 bytes available to the PK.
@@ -292,7 +380,7 @@ impl SpillPool {
         } else {
             // 4 MiB shared SST block/filter cache + up to 4 MiB compaction/filter scratch.
             let reservation = crate::Credits::reserve(8 << 20)?;
-            let tmp = tempfile::tempdir_in(&self.dir).map_err(failure)?;
+            let tmp = LockedTempDir::new_in(&self.dir)?;
             let store = SpillStore::open(tmp.path(), 4 << 20).map_err(from_exn)?;
             let index = Arc::new(SpillIndex {
                 store,
@@ -323,7 +411,7 @@ struct SpillIndex {
     store: SpillStore,
     next_scope: Mutex<u32>,
     _credits: crate::Credits,
-    _dir: tempfile::TempDir,
+    _dir: LockedTempDir,
 }
 
 struct Spill {
@@ -936,6 +1024,49 @@ mod tests {
         assert!(matches!(row.pop(), Some(V::F64(x)) if x.to_bits() == 0x7ff8_0000_0000_0042));
         assert!(matches!(row.pop(), Some(V::F32(x)) if x.to_bits() == (-0.0f32).to_bits()));
         assert_eq!(row, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn locked_tempdir_and_stale_spool_sweep_preserve_active_and_reclaim_crashed() -> Result<()> {
+        let spool = tempfile::tempdir().map_err(failure)?;
+
+        // Simulate a stale `.tmp*` directory left behind by a crashed run (legacy without lock).
+        let legacy_stale = spool.path().join(".tmpLEGACY");
+        std::fs::create_dir_all(&legacy_stale).map_err(failure)?;
+        std::fs::write(legacy_stale.join("live"), b"stale").map_err(failure)?;
+
+        // Simulate a crashed locked `.tmp*` directory whose process died (lock file unlocked).
+        let crashed_locked = spool.path().join(".tmpCRASHED");
+        std::fs::create_dir_all(&crashed_locked).map_err(failure)?;
+        std::fs::write(crashed_locked.join(SPOOL_LOCK_FILE), b"").map_err(failure)?;
+        std::fs::write(crashed_locked.join("chunk"), b"data").map_err(failure)?;
+
+        // Create an active locked tempdir in the same spool_dir.
+        let active = LockedTempDir::new_in(spool.path())?;
+        let active_path = active.path().to_path_buf();
+        std::fs::write(active_path.join("live"), b"in-use").map_err(failure)?;
+
+        let swept = sweep_stale_spool_dirs(spool.path())?;
+        assert_eq!(swept, 2, "must remove both stale crashed .tmp* directories");
+        assert!(!legacy_stale.exists());
+        assert!(!crashed_locked.exists());
+        assert!(
+            active_path.exists(),
+            "actively locked .tmp* directory must not be swept"
+        );
+
+        // Dropping the active LockedTempDir must remove it completely, leaving spool_dir empty.
+        drop(active);
+        assert!(!active_path.exists());
+        let remaining: Vec<_> = std::fs::read_dir(spool.path())
+            .map_err(failure)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(failure)?;
+        assert!(
+            remaining.is_empty(),
+            "spool_dir must have zero leftover entries after drop, found {remaining:?}"
+        );
         Ok(())
     }
 }

@@ -507,6 +507,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         .ok_or_raise(|| CliError::new("run requires explicit spool_dir"))?;
     fs::create_dir_all(spool).map_err(failure)?;
     let canonical_spool = spool.canonicalize().map_err(failure)?;
+    let _ = postberg_engine::sweep_stale_spool_dirs(&canonical_spool).map_err(from_exn)?;
     let _ = SpoolQuota::new(
         &canonical_spool,
         config.spool_limits(),
@@ -1096,6 +1097,8 @@ fn run_maintenance_with_checkpoint(
         .as_ref()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|dir| -> Result<_> {
+            fs::create_dir_all(dir).map_err(failure)?;
+            let _ = postberg_engine::sweep_stale_spool_dirs(dir).map_err(from_exn)?;
             Ok((
                 postberg_engine::SpillPool::new(dir).map_err(from_exn)?,
                 config.spool_threshold(),
@@ -1103,6 +1106,8 @@ fn run_maintenance_with_checkpoint(
         })
         .transpose()?;
     let index_budget = config.index_budget(destinations.len())?;
+    let mut swept_tables = std::collections::BTreeSet::new();
+    let mut retained_tokens = std::collections::BTreeSet::new();
     for dest in destinations {
         let mut c = if let Some((cp, slot)) = &checkpoint {
             let name = dest
@@ -1151,17 +1156,24 @@ fn run_maintenance_with_checkpoint(
                 .table(&c.binding_id())
                 .ok_or_raise(|| CliError::new("missing destination"))?
                 .binding;
-            let removed = cp
-                .sweep(
+            let report = cp
+                .gc_table(
                     &b,
                     &*dest.catalog,
                     config
                         .retention
                         .ok_or_raise(|| CliError::new("GC requires retention attestation"))?,
-                    || Ok(()),
                 )
                 .map_err(from_exn)?;
-            println!("Collected {} objects", removed.len());
+            swept_tables.insert(c.binding_id());
+            retained_tokens
+                .extend(Checkpoint::collect_postberg_tokens(&*dest.catalog).map_err(from_exn)?);
+            println!(
+                "Collected {} objects (expired {} snapshots, swept {} metadata files)",
+                report.deleted_objects.len(),
+                report.expired_snapshots.len(),
+                report.deleted_metadata_files.len()
+            );
             continue;
         }
         if let Some(dir) = &config.spool_dir {
@@ -1175,6 +1187,15 @@ fn run_maintenance_with_checkpoint(
         .map_err(from_exn)?;
         compact(&mut c)?;
         dest.status()?;
+    }
+    if cmd == "gc"
+        && let Some((cp, _)) = &checkpoint
+    {
+        let all_covered = swept_tables == cp.registered_table_keys();
+        let pruned = cp
+            .prune_checkpoint_store(all_covered.then_some(&retained_tokens))
+            .map_err(from_exn)?;
+        println!("Pruned {} checkpoint objects", pruned.len());
     }
     Ok(())
 }
@@ -1465,10 +1486,10 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
         let config = Config {
             directory: dir.path().to_path_buf(),
             spool_dir: Some(spool_dir.path().to_path_buf()),
-            retention: Some(postberg_iceberg::Retention::Postberg {
-                exclusion: postberg_iceberg::Exclusion::InceptionExclusion,
-                list_delete_granted: true,
-            }),
+            retention: Some(postberg_iceberg::Retention::postberg(
+                postberg_iceberg::Exclusion::InceptionExclusion,
+                true,
+            )),
             ..Default::default()
         };
         let rel = postberg_pg::Relation {
@@ -1566,10 +1587,29 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
             directory: dir.path().to_path_buf(),
             catalog: spy,
         };
+        // Also plant a simulated stale `.tmpCRASHED` directory before running maintenance and
+        // assert that `compact`/`gc` sweeps it and leaves zero `.tmp*` leftovers on exit.
+        let stale = spool_dir.path().join(".tmpCRASHED");
+        fs::create_dir_all(&stale).map_err(failure)?;
+        fs::write(stale.join("live"), b"stale").map_err(failure)?;
+
         run_maintenance_with_checkpoint(cmd, &config, 2, vec![dest], Some((cp, slot)))?;
         assert!(
             saw_tempdir.load(Ordering::SeqCst),
             "manual `{cmd}` startup reconciliation must use configured spool_dir"
+        );
+        assert!(
+            !stale.exists(),
+            "manual `{cmd}` must sweep stale .tmp* directory on startup"
+        );
+        let leftovers: Vec<_> = fs::read_dir(spool_dir.path())
+            .map_err(failure)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "manual `{cmd}` must leave zero .tmp* leftovers in spool_dir, found {leftovers:?}"
         );
     }
     Ok(())

@@ -29,6 +29,12 @@ pub enum Exclusion {
     VerifiedCutover,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpirePolicy {
+    pub min_snapshots_to_keep: u64,
+    pub max_snapshot_age_ms: u64,
+}
+
 #[derive(Clone, Copy, Deserialize, Debug)]
 #[serde(tag = "retention_owner", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Retention {
@@ -36,6 +42,12 @@ pub enum Retention {
         exclusion: Exclusion,
         #[serde(default)]
         list_delete_granted: bool,
+        #[serde(default)]
+        min_snapshots_to_keep: Option<u64>,
+        #[serde(default)]
+        max_snapshot_age_hours: Option<u64>,
+        #[serde(default)]
+        max_snapshot_age_ms: Option<u64>,
     },
     Catalog {
         max_snapshot_age_hours: u64,
@@ -49,6 +61,39 @@ pub enum Retention {
     },
 }
 impl Retention {
+    pub fn postberg(exclusion: Exclusion, list_delete_granted: bool) -> Self {
+        Self::Postberg {
+            exclusion,
+            list_delete_granted,
+            min_snapshots_to_keep: None,
+            max_snapshot_age_hours: None,
+            max_snapshot_age_ms: None,
+        }
+    }
+
+    pub fn expire_policy(self) -> Option<ExpirePolicy> {
+        match self {
+            Self::Postberg {
+                list_delete_granted: true,
+                min_snapshots_to_keep,
+                max_snapshot_age_hours,
+                max_snapshot_age_ms,
+                ..
+            } => {
+                let age_ms = max_snapshot_age_ms.unwrap_or_else(|| {
+                    max_snapshot_age_hours
+                        .unwrap_or(0)
+                        .saturating_mul(3_600_000)
+                });
+                Some(ExpirePolicy {
+                    min_snapshots_to_keep: min_snapshots_to_keep.unwrap_or(1).max(1),
+                    max_snapshot_age_ms: age_ms,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn authorize_sweep(self) -> Result<()> {
         ensure!(
             matches!(

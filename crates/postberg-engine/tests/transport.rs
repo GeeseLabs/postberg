@@ -77,10 +77,10 @@ impl Transport {
         let base = format!("http://{}", server.server_addr());
         let rest = Arc::new(
             postberg_iceberg::RestCatalog::new(cat.store(), base.clone(), "events".into(), None)
-                .governed(Some(postberg_iceberg::Retention::Postberg {
-                    exclusion: postberg_iceberg::Exclusion::VerifiedCutover,
-                    list_delete_granted: true,
-                })),
+                .governed(Some(postberg_iceberg::Retention::postberg(
+                    postberg_iceberg::Exclusion::VerifiedCutover,
+                    true,
+                ))),
         );
         let fault = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let (tx, arrived) = std::sync::mpsc::channel();
