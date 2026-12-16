@@ -35,7 +35,6 @@ use postberg_engine::backfill::PublishedCut;
 use postberg_engine::backfill::Signal;
 use postberg_engine::backfill::Transaction as BackfillTransaction;
 use postberg_engine::checkpoint::Checkpoint;
-use postberg_engine::cutover::Generation;
 use postberg_engine::cutover::PartialCoverage;
 use postberg_pg::ChunkRowCollector;
 use postberg_pg::ChunkSelectSpec;
@@ -702,28 +701,26 @@ pub fn publish_backfill_delta(
 }
 
 /// Decode PostgreSQL logical replication WAL frames up to and including the
-/// matching `HIGH` watermark marker for `attempt`, feeding inter-window
-/// transactions (`end_lsn <= low_lsn`) to `bf.commit_delta` and in-window
-/// transactions (`low_lsn < end_lsn <= high_lsn`) to `attempt.hold`.
+/// matching `HIGH` watermark marker for `attempt`, holding every committed
+/// transaction past `attempt_start_lsn` in `attempt` so [`Backfill::install_delta`]
+/// reconciles both inter-window (`<= low_lsn`, prefix-only) and in-window
+/// (`low_lsn < end_lsn <= high_lsn`, prefix + window) mutations atomically.
 #[expect(
     clippy::too_many_arguments,
-    reason = "WAL drain helper threads explicit relation, PK spec, watermark, and backfill handles"
+    reason = "WAL drain helper threads explicit relation, PK spec, watermark, and stream state handles"
 )]
 async fn drain_wal_through_high(
     pg: &mut postberg_pg::Replication,
     rel: &Relation,
     pk_specs: &[PkColumnSpec],
     pk_positions: &[usize],
-    low_lsn: u64,
+    attempt_start_lsn: u64,
     high_marker: &WatermarkMarker,
     durable_ack: u64,
-    bf: &mut Backfill,
     attempt: &mut Attempt,
-    encode: &impl Fn(&[PgValue]) -> postberg_engine::Result<EncodedPkKey>,
-) -> Result<InstalledDelta> {
-    let mut pre_low_delta = InstalledDelta::default();
+    streamed_xids: &mut BTreeMap<u32, Vec<BackfillChange>>,
+) -> Result<()> {
     let mut current_changes: Vec<BackfillChange> = Vec::new();
-    let mut streamed_xids: BTreeMap<u32, Vec<BackfillChange>> = BTreeMap::new();
     let mut active_stream_xid: Option<u32> = None;
 
     let encode_tuple_pk = |vals: &[PgValue]| -> Result<EncodedPkKey> {
@@ -796,38 +793,30 @@ async fn drain_wal_through_high(
             }
             Event::Commit { end, .. } => {
                 let changes = std::mem::take(&mut current_changes);
-                if !changes.is_empty() {
-                    let tx = BackfillTransaction {
-                        end_lsn: Lsn(end),
-                        changes,
-                    };
-                    if end <= low_lsn {
-                        let d = bf.commit_delta(tx, encode).map_err(from_exn)?;
-                        pre_low_delta.merge(d);
-                    } else {
-                        attempt.hold(&tx).map_err(from_exn)?;
-                    }
+                if !changes.is_empty() && end > attempt_start_lsn {
+                    attempt
+                        .hold(&BackfillTransaction {
+                            end_lsn: Lsn(end),
+                            changes,
+                        })
+                        .map_err(from_exn)?;
                 }
             }
             Event::StreamCommit { xid, end, .. } => {
                 let changes = streamed_xids.remove(&xid).unwrap_or_default();
-                if !changes.is_empty() {
-                    let tx = BackfillTransaction {
-                        end_lsn: Lsn(end),
-                        changes,
-                    };
-                    if end <= low_lsn {
-                        let d = bf.commit_delta(tx, encode).map_err(from_exn)?;
-                        pre_low_delta.merge(d);
-                    } else {
-                        attempt.hold(&tx).map_err(from_exn)?;
-                    }
+                if !changes.is_empty() && end > attempt_start_lsn {
+                    attempt
+                        .hold(&BackfillTransaction {
+                            end_lsn: Lsn(end),
+                            changes,
+                        })
+                        .map_err(from_exn)?;
                 }
             }
             _ => {}
         }
     }
-    Ok(pre_low_delta)
+    Ok(())
 }
 
 /// Run `postberg backfill --config FILE`: executes live MVCC `xid8`-fenced chunk scans with
@@ -923,93 +912,140 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             )?
         }
     } else {
-        // Fresh apply destination: bootstrap an owned managed checkpoint BEFORE
-        // publishing any backfill snapshot so `postberg run` can immediately adopt it.
-        config.acquire(
+        // Fresh destination: mirror `postberg run`'s safe slot bootstrap so fresh
+        // destinations never hit a Catch-22 while pre-existing orphaned slots without
+        // a checkpoint still fail closed via `slot.claim`.
+        let all_empty = destinations
+            .iter()
+            .map(|d| {
+                let _metadata = postberg_engine::Credits::catalog().map_err(from_exn)?;
+                Ok(
+                    postberg_iceberg::head(&d.catalog.metadata().map_err(from_exn)?)
+                        .map_err(from_exn)?
+                        .is_none(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .all(|empty| empty);
+        ensure!(
+            all_empty,
+            CliError::new("cannot adopt an existing destination without checkpoint")
+        );
+        slot.claim(&*store, epoch, observation.is_some(), config.wire_limit())
+            .map_err(from_exn)?;
+        crate::bootstrap_fault("before-create")?;
+        let created = rt
+            .block_on(pg.create_owned_slot(&password))
+            .map_err(from_exn)?;
+        crate::bootstrap_fault("after-create")?;
+        slot.creation_consistent_point_lsn = created.lsn();
+        // Release the snapshot guard's ACCESS SHARE lock before running xid8 fences.
+        drop(created);
+        let cp = config.acquire(
             store.clone(),
             &slot,
             epoch,
             &destinations,
             observation.as_ref(),
-        )?
+        )?;
+        store
+            .delete(&format!("{}/creating-slot.json", store.root()))
+            .map_err(from_exn)?;
+        cp
     };
 
-    let client = rt
-        .block_on(source.connect_sql(&password))
-        .map_err(from_exn)?;
     let start_wal_lsn = cp
         .root()
         .checkpointed_lsn
         .max(slot.creation_consistent_point_lsn);
-    rt.block_on(pg.start(start_wal_lsn)).map_err(from_exn)?;
-
+    let mut pending_tables = Vec::new();
     for table in &tables {
-        let info = rt.block_on(live_preflight(&client, source, table, "postberg"))?;
-        let rel = relation_from_preflight(source, table, &info);
+        let primary_binding = config.binding(&slot, table)?;
+        let primary_key = primary_binding.key();
+        if let Some(existing) = cp.table(&primary_key) {
+            if existing.is_serving_complete() {
+                println!(
+                    "backfill skip: table={}.{} already serving (snapshot={} lsn={})",
+                    quote_ident(&source.namespace),
+                    quote_ident(table),
+                    existing.last_snapshot_id,
+                    existing.covered_through_lsn
+                );
+                continue;
+            }
+            if existing.is_initial_building()
+                && existing.last_snapshot_id != 0
+                && let Some(cov) = existing.partial_coverage.as_ref().filter(|p| p.complete)
+            {
+                cp.complete_initial_backfill(primary_key, cov.committed_cut_lsn)
+                    .map_err(from_exn)?;
+                println!(
+                    "backfill ok: table={}.{} chunks=0 rows=0 complete=true cut_lsn={} snapshot={}",
+                    quote_ident(&source.namespace),
+                    quote_ident(table),
+                    cov.committed_cut_lsn,
+                    existing.last_snapshot_id
+                );
+                continue;
+            }
+            ensure!(
+                existing.is_initial_building() || existing.last_snapshot_id == 0,
+                CliError::new(format!(
+                    "table {}.{} has an active cutover or resync generation; resolve it before running backfill",
+                    source.namespace, table
+                ))
+            );
+        }
+        pending_tables.push((table.clone(), primary_binding));
+    }
+
+    if pending_tables.is_empty() {
+        cp.drain().map_err(from_exn)?;
+        return Ok(());
+    }
+
+    let client = rt
+        .block_on(source.connect_sql(&password))
+        .map_err(from_exn)?;
+
+    // Preflight and register every pending table in durable `Building` state before
+    // emitting chunk 0 so `table-uuid` is populated prior to `begin_initial_backfill`
+    // and any crash mid-run leaves all onboarded tables cleanly resumable.
+    let mut prepared = Vec::with_capacity(pending_tables.len());
+    for (table, primary_binding) in pending_tables {
+        let info = rt.block_on(live_preflight(&client, source, &table, "postberg"))?;
+        let rel = relation_from_preflight(source, &table, &info);
         let dest = destinations
             .iter()
             .find(|d| d.name.as_deref() == Some(table.as_str()))
             .or_else(|| (destinations.len() == 1).then(|| &destinations[0]))
             .ok_or_raise(|| CliError::new(format!("missing destination for table {table}")))?;
         let index = dest.index(index_budget)?;
-
-        // Establish or resume a valid `Generation::Building` entry derived from the
-        // actual checkpoint state (never violating primary `PartialCoverage` rules).
-        let primary_binding = config.binding(&slot, table)?;
-        let primary_key = primary_binding.key();
-        let (target_binding, initial_table_cp, is_initial_building) =
-            if let Some(existing) = cp.table(&primary_key) {
-                match &existing.generation {
-                    Some(Generation::Building { primary }) => {
-                        let is_initial = primary.is_empty();
-                        (existing.binding.clone(), existing, is_initial)
-                    }
-                    Some(Generation::Serving { shadow }) => {
-                        let shadow_cp = cp
-                            .table(shadow)
-                            .ok_or_raise(|| CliError::new("missing shadow generation"))?;
-                        (shadow_cp.binding.clone(), shadow_cp, false)
-                    }
-                    _ if existing.last_snapshot_id == 0 => {
-                        let building = cp
-                            .begin_initial_backfill(primary_binding.clone(), start_wal_lsn)
-                            .map_err(from_exn)?;
-                        (primary_binding, building, true)
-                    }
-                    _ => {
-                        let mut shadow = existing.binding.clone();
-                        shadow.destination_generation = shadow
-                            .destination_generation
-                            .checked_add(1)
-                            .ok_or_raise(|| CliError::new("destination generation overflow"))?;
-                        shadow.activation_id = format!("backfill-{}", uuid::Uuid::new_v4());
-                        let shadow_key = shadow.key();
-                        cp.begin_resync(primary_key.clone(), shadow.clone(), start_wal_lsn)
-                            .map_err(from_exn)?;
-                        let shadow_cp = cp
-                            .table(&shadow_key)
-                            .ok_or_raise(|| CliError::new("missing newly registered shadow"))?;
-                        (shadow, shadow_cp, false)
-                    }
-                }
-            } else {
-                let building = cp
-                    .begin_initial_backfill(primary_binding.clone(), start_wal_lsn)
-                    .map_err(from_exn)?;
-                (primary_binding, building, true)
-            };
-
-        let mut coordinator = Coordinator::open_managed_with_spool(
+        let (coordinator, initial_table_cp) = Coordinator::open_initial_backfill_with_spool(
             dest.catalog.clone(),
             index,
             Some(rel.clone()),
             &slot.slot_name,
             version,
             cp.clone(),
-            target_binding,
+            primary_binding,
+            start_wal_lsn,
             Some((spill_pool.clone(), config.spool_threshold())),
         )
         .map_err(from_exn)?;
+        prepared.push((table, info, rel, coordinator, initial_table_cp));
+    }
+
+    rt.block_on(pg.start(start_wal_lsn)).map_err(from_exn)?;
+    let safe_wal_ack = || {
+        cp.root()
+            .checkpointed_lsn
+            .max(slot.creation_consistent_point_lsn)
+    };
+    let mut streamed_xids: BTreeMap<u32, Vec<BackfillChange>> = BTreeMap::new();
+
+    for (table, info, rel, mut coordinator, initial_table_cp) in prepared {
         let pk_positions: Vec<usize> = info
             .pk_specs
             .iter()
@@ -1049,6 +1085,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
         };
 
         loop {
+            let attempt_start_lsn = bf.working.0.committed_cut_lsn.0;
             let mut attempt = Attempt::register(
                 binding_id.clone(),
                 1,
@@ -1171,23 +1208,21 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             );
 
             // Consume and reconcile decoded WAL frames through the matching HIGH marker
-            // so concurrent updates, inserts, and deletes committed between LOW and HIGH
-            // (including mutations to previously scanned prefix keys) are faithfully applied.
-            let durable_ack = coordinator.acknowledged().max(start_wal_lsn);
-            let mut combined_delta = rt.block_on(drain_wal_through_high(
+            // so concurrent updates, inserts, and deletes committed both before LOW
+            // and between LOW and HIGH are faithfully applied without mutating the
+            // working cursor ahead of `install_delta`.
+            rt.block_on(drain_wal_through_high(
                 &mut pg,
                 &rel,
                 &info.pk_specs,
                 &pk_positions,
-                low_lsn,
+                attempt_start_lsn,
                 &high_marker,
-                durable_ack,
-                &mut bf,
+                safe_wal_ack(),
                 &mut attempt,
-                &encode,
+                &mut streamed_xids,
             ))?;
-            let window_delta = bf.install_delta(attempt, &encode).map_err(from_exn)?;
-            combined_delta.merge(window_delta);
+            let delta = bf.install_delta(attempt, &encode).map_err(from_exn)?;
 
             let mut persisted: Option<PartialCoverage> = None;
             bf.publish(|cut, _rows| {
@@ -1196,7 +1231,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                     &info.pk_specs,
                     &pk_positions,
                     cut,
-                    &combined_delta,
+                    &delta,
                 )
                 .map_err(to_engine)?;
                 persisted = Some(cov);
@@ -1208,7 +1243,9 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             bf.rows.clear();
             let cov =
                 persisted.ok_or_raise(|| CliError::new("missing published partial coverage"))?;
-            rt.block_on(pg.acknowledge(cov.committed_cut_lsn))
+            // Never acknowledge past the global checkpoint frontier so sibling
+            // already-serving tables retain all WAL they have not yet consumed.
+            rt.block_on(pg.acknowledge(safe_wal_ack()))
                 .map_err(from_exn)?;
             chunk_index += 1;
 
@@ -1218,14 +1255,14 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                         cov.complete,
                         CliError::new("EOF chunk must mark coverage complete")
                     );
-                    if is_initial_building {
-                        cp.complete_initial_backfill(binding_id.clone(), cov.committed_cut_lsn)
-                            .map_err(from_exn)?;
-                    }
+                    cp.complete_initial_backfill(binding_id.clone(), cov.committed_cut_lsn)
+                        .map_err(from_exn)?;
+                    rt.block_on(pg.acknowledge(safe_wal_ack()))
+                        .map_err(from_exn)?;
                     println!(
                         "backfill ok: table={}.{} chunks={} rows={} complete=true cut_lsn={} snapshot={}",
                         quote_ident(&source.namespace),
-                        quote_ident(table),
+                        quote_ident(&table),
                         chunk_index,
                         total_rows,
                         cov.committed_cut_lsn,
@@ -1468,6 +1505,397 @@ mod tests {
         let mut bad_oid = test_slot(&[("alpha", 999), ("beta", 2)]);
         assert!(cp.onboard_tables(&obs, &mut bad_oid).is_err());
         assert!(Checkpoint::verify_slot(&*store, Some(&obs), &mut bad_oid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_initial_backfill_resolves_table_uuid_and_preserves_serving_sibling() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).map_err(failure)?;
+
+        // 1. Bootstrap serving table `seed_t0` (oid=1) at frontier LSN 100.
+        let seed_cat = Arc::new(LocalFsCatalog::new(dir.path().join("seed_t0")).map_err(from_exn)?);
+        let seed_idx = Arc::new(LsmPkIndex::open(dir.path().join("seed_idx")).map_err(from_exn)?);
+        let seed_rel = Relation {
+            id: 1,
+            namespace: "public".into(),
+            name: "seed_t0".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                },
+                Column {
+                    id: 2,
+                    name: "val".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                },
+            ],
+        };
+        let store = Arc::new(MemoryStore::default());
+        let initial_slot = test_slot(&[("seed_t0", 1)]);
+        let cp =
+            Checkpoint::acquire_after_drain(store.clone(), &initial_slot, 1).map_err(from_exn)?;
+        let seed_binding = Binding {
+            source_relation_incarnation: SourceRelationIncarnation {
+                source_system_id: initial_slot.source_system_id.clone(),
+                database_oid: initial_slot.database_oid,
+                table_oid: 1,
+                topology_generation: 1,
+            },
+            membership_epoch: 1,
+            destination_catalog_id: "seed_t0".into(),
+            table_uuid: String::new(),
+            target_ref: "main".into(),
+            destination_generation: 1,
+            activation_id: "initial".into(),
+        };
+        let mut seed_coord = Coordinator::open_managed(
+            seed_cat.clone(),
+            seed_idx,
+            Some(seed_rel),
+            "slot",
+            3,
+            cp.clone(),
+            seed_binding,
+        )
+        .map_err(from_exn)?;
+        seed_coord
+            .insert(vec![PgValue::I32(1), PgValue::Text("seed-row".into())])
+            .map_err(from_exn)?;
+        seed_coord.flush(100, Crash::None).map_err(from_exn)?;
+        let seed_snap = seed_coord.state().id;
+        cp.checkpoint_only(
+            100,
+            std::collections::BTreeMap::from([(
+                seed_coord.binding_id(),
+                seed_coord.published_batch_id(),
+            )]),
+        )
+        .map_err(from_exn)?;
+        assert!(
+            cp.table(&seed_coord.binding_id())
+                .unwrap()
+                .is_serving_complete()
+        );
+
+        // 2. Pure-addition onboard `bf_live` (oid=2) onto the serving checkpoint.
+        let obs = SlotObservation {
+            confirmed: 100,
+            restart: Some(100),
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+            safe_wal_size: None,
+        };
+        let mut expanded = test_slot(&[("seed_t0", 1), ("bf_live", 2)]);
+        let added = cp.onboard_tables(&obs, &mut expanded).map_err(from_exn)?;
+        assert_eq!(added, vec!["bf_live"]);
+
+        // 3. Open `bf_live` with an empty `table_uuid` (just like `Config::binding`) via
+        // `open_initial_backfill_with_spool`; it must prepare the catalog, populate the real
+        // `table-uuid`, and register `Building` without touching `seed_t0`.
+        let bf_cat = Arc::new(LocalFsCatalog::new(dir.path().join("bf_live")).map_err(from_exn)?);
+        let bf_idx = Arc::new(LsmPkIndex::open(dir.path().join("bf_idx")).map_err(from_exn)?);
+        let bf_rel = Relation {
+            id: 2,
+            namespace: "public".into(),
+            name: "bf_live".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                },
+                Column {
+                    id: 2,
+                    name: "val".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                },
+            ],
+        };
+        let bf_binding = Binding {
+            source_relation_incarnation: SourceRelationIncarnation {
+                source_system_id: expanded.source_system_id.clone(),
+                database_oid: expanded.database_oid,
+                table_oid: 2,
+                topology_generation: 1,
+            },
+            membership_epoch: 1,
+            destination_catalog_id: "bf_live".into(),
+            table_uuid: String::new(),
+            target_ref: "main".into(),
+            destination_generation: 1,
+            activation_id: "initial".into(),
+        };
+        let (mut bf_coord, bf_cp) = Coordinator::open_initial_backfill_with_spool(
+            bf_cat.clone(),
+            bf_idx,
+            Some(bf_rel),
+            "slot",
+            3,
+            cp.clone(),
+            bf_binding,
+            100,
+            None,
+        )
+        .map_err(from_exn)?;
+        assert!(!bf_cp.binding.table_uuid.is_empty());
+        assert!(bf_cp.is_initial_building());
+        // Mid-backfill checkpoint must remain valid for crash-resumption via `verify_slot`.
+        assert!(Checkpoint::verify_slot(&*store, Some(&obs), &mut expanded).map_err(from_exn)?);
+
+        // 4. Run 2 chunks with BOTH an inter-window (<= low_lsn) and in-window (> low_lsn)
+        // live DML transaction held in `Attempt::hold` so `install_delta` reconciles both
+        // without hitting `stale cursor`.
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let pk_positions = vec![0usize];
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(
+                encode_pk_v1(&pk_specs, &row[..1]).map_err(to_engine)?,
+            ))
+        };
+        let initial_desc = PartialCoverageDescriptor::from(bf_cp.partial_coverage.unwrap());
+        let mut bf =
+            Backfill::recover(DurableCursor(initial_desc), BTreeMap::new()).map_err(from_exn)?;
+
+        for (chunk_idx, range, eof, low, high) in [
+            (0u64, 1..=25i32, false, 150u64, 170u64),
+            (1, 26..=50, true, 210, 230),
+        ] {
+            let mut attempt = Attempt::register(
+                bf_coord.binding_id(),
+                1,
+                chunk_idx,
+                bf.working.clone(),
+                &spool,
+                1 << 20,
+            )
+            .map_err(from_exn)?;
+            let aid = attempt.id.clone();
+            assert!(attempt.signal(&aid, Signal::Low(Lsn(low))));
+            let page_rows: Vec<Vec<PgValue>> = range
+                .map(|id| vec![PgValue::I32(id), PgValue::Text(format!("row-{id}"))])
+                .collect();
+            assert!(attempt.signal(
+                &aid,
+                Signal::Page {
+                    rows: page_rows,
+                    eof,
+                }
+            ));
+            if chunk_idx == 1 {
+                // Inter-window commit (170 < 190 <= low=210) updating prefix key 5:
+                let pk5 = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(5)]).unwrap());
+                attempt
+                    .hold(&BackfillTransaction {
+                        end_lsn: Lsn(190),
+                        changes: vec![BackfillChange::Update {
+                            old_pk: pk5,
+                            before: None,
+                            after: vec![PgValue::I32(5), PgValue::Text("pre-low-5".into())],
+                        }],
+                    })
+                    .map_err(from_exn)?;
+                // In-window commit (210 < 220 <= high=230) deleting prefix key 6 and updating key
+                // 30:
+                let pk6 = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(6)]).unwrap());
+                let pk30 = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(30)]).unwrap());
+                attempt
+                    .hold(&BackfillTransaction {
+                        end_lsn: Lsn(220),
+                        changes: vec![
+                            BackfillChange::Delete(pk6),
+                            BackfillChange::Update {
+                                old_pk: pk30,
+                                before: None,
+                                after: vec![PgValue::I32(30), PgValue::Text("in-win-30".into())],
+                            },
+                        ],
+                    })
+                    .map_err(from_exn)?;
+            }
+            assert!(attempt.signal(&aid, Signal::High(Lsn(high))));
+            let delta = bf.install_delta(attempt, &encode).map_err(from_exn)?;
+            bf.publish(|cut, _rows| {
+                publish_backfill_delta(&mut bf_coord, &pk_specs, &pk_positions, cut, &delta)
+                    .map_err(to_engine)?;
+                Ok(())
+            })
+            .map_err(from_exn)?;
+            bf.rows.clear();
+        }
+        cp.complete_initial_backfill(bf_coord.binding_id(), 230)
+            .map_err(from_exn)?;
+
+        // `seed_t0` is completely untouched; global frontier remains 100 so `seed_t0`
+        // replays WAL 100..230 on next `postberg run` while `bf_live` skips <= 230.
+        let seed_stored = cp.table(&seed_coord.binding_id()).unwrap();
+        assert_eq!(seed_stored.last_snapshot_id, seed_snap);
+        assert_eq!(seed_stored.covered_through_lsn, 100);
+        assert!(seed_stored.is_serving_complete());
+        assert_eq!(cp.root().checkpointed_lsn, 100);
+
+        let bf_stored = cp.table(&bf_coord.binding_id()).unwrap();
+        assert!(bf_stored.is_serving_complete());
+        assert_eq!(bf_stored.covered_through_lsn, 230);
+        assert!(Checkpoint::verify_slot(&*store, Some(&obs), &mut expanded).map_err(from_exn)?);
+
+        let live = bf_coord.live().map_err(from_exn)?;
+        assert_eq!(live.len(), 49);
+        assert!(
+            live.values()
+                .any(|r| r == &vec![PgValue::I32(5), PgValue::Text("pre-low-5".into())])
+        );
+        assert!(!live.values().any(|r| r[0] == PgValue::I32(6)));
+        assert!(
+            live.values()
+                .any(|r| r == &vec![PgValue::I32(30), PgValue::Text("in-win-30".into())])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_table_fresh_initial_backfill_advances_frontier_only_when_all_tables_complete()
+    -> Result<()> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).map_err(failure)?;
+        let store = Arc::new(MemoryStore::default());
+        let mut slot = test_slot(&[("t1", 10), ("t2", 20)]);
+        slot.creation_consistent_point_lsn = 50;
+
+        // Pre-existing orphaned slot without checkpoint must still fail closed.
+        assert!(slot.claim(&*store, 1, true, 16 << 20).is_err());
+
+        // Fresh destination claim without pre-existing slot succeeds.
+        slot.claim(&*store, 1, false, 16 << 20).map_err(from_exn)?;
+        let cp = Checkpoint::acquire_after_drain(store.clone(), &slot, 1).map_err(from_exn)?;
+        assert_eq!(cp.root().checkpointed_lsn, 0);
+
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let pk_positions = vec![0usize];
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(
+                encode_pk_v1(&pk_specs, &row[..1]).map_err(to_engine)?,
+            ))
+        };
+
+        let finish_table = |name: &str, oid: u32, high_lsn: u64| -> Result<()> {
+            let cat = Arc::new(LocalFsCatalog::new(dir.path().join(name)).map_err(from_exn)?);
+            let idx = Arc::new(
+                LsmPkIndex::open(dir.path().join(format!("{name}_idx"))).map_err(from_exn)?,
+            );
+            let rel = Relation {
+                id: oid,
+                namespace: "public".into(),
+                name: name.into(),
+                identity: b'd',
+                columns: vec![Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                }],
+            };
+            let binding = Binding {
+                source_relation_incarnation: SourceRelationIncarnation {
+                    source_system_id: slot.source_system_id.clone(),
+                    database_oid: slot.database_oid,
+                    table_oid: oid,
+                    topology_generation: 1,
+                },
+                membership_epoch: 1,
+                destination_catalog_id: name.into(),
+                table_uuid: String::new(),
+                target_ref: "main".into(),
+                destination_generation: 1,
+                activation_id: "initial".into(),
+            };
+            let (mut coord, tcp) = Coordinator::open_initial_backfill_with_spool(
+                cat,
+                idx,
+                Some(rel),
+                "slot",
+                3,
+                cp.clone(),
+                binding,
+                50,
+                None,
+            )
+            .map_err(from_exn)?;
+            let mut bf = Backfill::recover(
+                DurableCursor(PartialCoverageDescriptor::from(
+                    tcp.partial_coverage.unwrap(),
+                )),
+                BTreeMap::new(),
+            )
+            .map_err(from_exn)?;
+            let mut attempt = Attempt::register(
+                coord.binding_id(),
+                1,
+                0,
+                bf.working.clone(),
+                &spool,
+                1 << 20,
+            )
+            .map_err(from_exn)?;
+            let aid = attempt.id.clone();
+            assert!(attempt.signal(&aid, Signal::Low(Lsn(high_lsn - 10))));
+            assert!(attempt.signal(
+                &aid,
+                Signal::Page {
+                    rows: vec![vec![PgValue::I32(1)]],
+                    eof: true,
+                }
+            ));
+            assert!(attempt.signal(&aid, Signal::High(Lsn(high_lsn))));
+            let delta = bf.install_delta(attempt, &encode).map_err(from_exn)?;
+            bf.publish(|cut, _rows| {
+                publish_backfill_delta(&mut coord, &pk_specs, &pk_positions, cut, &delta)
+                    .map_err(to_engine)?;
+                Ok(())
+            })
+            .map_err(from_exn)?;
+            cp.complete_initial_backfill(coord.binding_id(), high_lsn)
+                .map_err(from_exn)?;
+            Ok(())
+        };
+
+        // After only `t1` completes, `checkpointed_lsn` MUST stay 0 so `t2` is not orphaned.
+        finish_table("t1", 10, 150)?;
+        assert_eq!(cp.root().checkpointed_lsn, 0);
+
+        // Once `t2` also completes, `checkpointed_lsn` advances to `min(150, 220) = 150`.
+        finish_table("t2", 20, 220)?;
+        assert_eq!(cp.root().checkpointed_lsn, 150);
+
+        let obs = SlotObservation {
+            confirmed: 150,
+            restart: Some(150),
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+            safe_wal_size: None,
+        };
+        assert!(Checkpoint::verify_slot(&*store, Some(&obs), &mut slot).map_err(from_exn)?);
         Ok(())
     }
 

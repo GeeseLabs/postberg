@@ -126,6 +126,14 @@ impl PartialCoverage {
     }
 }
 impl TableCheckpoint {
+    pub fn is_initial_building(&self) -> bool {
+        matches!(&self.generation, Some(Generation::Building { primary }) if primary.is_empty())
+    }
+    pub fn is_serving_complete(&self) -> bool {
+        matches!(self.generation, None | Some(Generation::Active { .. }))
+            && self.last_snapshot_id != 0
+            && self.partial_coverage.as_ref().is_none_or(|p| p.complete)
+    }
     pub(crate) fn participates(&self) -> bool {
         !matches!(self.generation, Some(Generation::Retired { .. }))
     }
@@ -274,6 +282,7 @@ impl Checkpoint {
     /// Promote a completed initial-backfill `Building` table to a serving
     /// primary generation so `postberg run` can immediately adopt and stream it.
     pub fn complete_initial_backfill(&self, key: String, cut_lsn: u64) -> Result<()> {
+        let store = self.store_arc();
         self.change(move |v, _| {
             let t = v
                 .tables
@@ -289,15 +298,25 @@ impl Checkpoint {
             }
             t.covered_through_lsn = t.covered_through_lsn.max(cut_lsn);
             if v.root.checkpointed_lsn == 0 {
-                let min_cov = v
-                    .tables
-                    .values()
-                    .filter(|t| t.participates())
-                    .map(|t| t.covered_through_lsn)
-                    .min()
-                    .unwrap_or(0);
-                if min_cov > 0 {
-                    v.root.checkpointed_lsn = min_cov;
+                let slot = Checkpoint::load_slot_record(&*store, &v.root.slot_incarnation_sha256)?;
+                let all_ready = !slot.tables.is_empty()
+                    && slot.tables.values().all(|oid| {
+                        v.tables.values().any(|tbl| {
+                            tbl.binding.source_relation_incarnation.table_oid == *oid
+                                && tbl.is_serving_complete()
+                        })
+                    });
+                if all_ready {
+                    let min_cov = v
+                        .tables
+                        .values()
+                        .filter(|t| t.participates())
+                        .map(|t| t.covered_through_lsn)
+                        .min()
+                        .unwrap_or(0);
+                    if min_cov >= slot.creation_consistent_point_lsn && min_cov > 0 {
+                        v.root.checkpointed_lsn = min_cov;
+                    }
                 }
             }
             Ok(())

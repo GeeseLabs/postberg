@@ -206,6 +206,45 @@ impl Coordinator {
         c.bind(cp, binding)?;
         Ok(c)
     }
+    /// Open or resume a managed table in initial-backfill (`Generation::Building`)
+    /// mode, ensuring the destination catalog table exists and its real `table-uuid`
+    /// is populated on `binding` before registering the `Building` checkpoint entry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor keeps explicit managed-writer dependencies flat for callers"
+    )]
+    pub fn open_initial_backfill_with_spool(
+        catalog: Arc<dyn IcebergCatalog>,
+        index: Arc<dyn PkIndex>,
+        source: Option<Relation>,
+        slot: &str,
+        version: u8,
+        cp: Arc<checkpoint::Checkpoint>,
+        binding: checkpoint::Binding,
+        start_wal_lsn: u64,
+        spool: Option<(SpillPool, usize)>,
+    ) -> Result<(Self, checkpoint::TableCheckpoint)> {
+        let mut c = Self::initialize(catalog, index, source, slot, version, true)?;
+        if let Some((pool, threshold)) = spool {
+            c.use_spill_pool(pool, threshold);
+        }
+        let mut binding = binding;
+        let metadata = Credits::catalog()?;
+        let meta = c.catalog.metadata().map_err(from_exn)?;
+        ensure!(
+            binding.table_uuid.is_empty() || meta["table-uuid"] == binding.table_uuid,
+            EngineError::new("destination table UUID mismatch")
+        );
+        binding.table_uuid = meta["table-uuid"]
+            .as_str()
+            .ok_or_raise(|| EngineError::new("missing table UUID"))?
+            .into();
+        drop(meta);
+        drop(metadata);
+        let table_cp = cp.begin_initial_backfill(binding.clone(), start_wal_lsn)?;
+        c.bind(cp, binding)?;
+        Ok((c, table_cp))
+    }
     fn initialize(
         catalog: Arc<dyn IcebergCatalog>,
         index: Arc<dyn PkIndex>,

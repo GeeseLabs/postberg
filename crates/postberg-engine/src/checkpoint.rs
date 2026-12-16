@@ -1151,10 +1151,25 @@ impl View {
             confirmed <= frontier.max(creation),
             EngineError::new("slot advanced beyond checkpoint")
         );
+        let has_ready_or_initial_building = |oid: u32| {
+            self.tables.values().any(|t| {
+                t.binding.source_relation_incarnation.table_oid == oid
+                    && ((t.primary()
+                        && t.last_snapshot_id != 0
+                        && self.root.coverage(t) >= frontier)
+                        || (t.is_initial_building()
+                            && self.root.effective_table(t).required_lsn() >= frontier))
+            })
+        };
         ensure!(
             frontier == 0
                 || (frontier >= creation
-                    && self.tables.values().filter(|t| t.primary()).count() == slot.tables.len()
+                    && self
+                        .tables
+                        .values()
+                        .filter(|t| t.primary() || t.is_initial_building())
+                        .count()
+                        == slot.tables.len()
                     && self
                         .tables
                         .values()
@@ -1163,14 +1178,7 @@ impl View {
                     && slot
                         .tables
                         .values()
-                        .all(|oid| self.tables.values().any(|t| t
-                            .binding
-                            .source_relation_incarnation
-                            .table_oid
-                            == *oid
-                            && t.primary()
-                            && t.last_snapshot_id != 0
-                            && self.root.coverage(t) >= frontier))),
+                        .all(|oid| has_ready_or_initial_building(*oid))),
             EngineError::new("invalid per-table checkpoint frontier")
         );
         Ok(())
@@ -1302,6 +1310,14 @@ pub struct Checkpoint {
     durability_failed: std::sync::atomic::AtomicBool,
 }
 impl Checkpoint {
+    pub(crate) fn store_arc(&self) -> Arc<dyn Store> {
+        self.store.clone()
+    }
+
+    pub(crate) fn load_slot_record(store: &dyn Store, sha: &Hash) -> Result<SlotIncarnation> {
+        SlotRecord::load(store, sha, None)
+    }
+
     pub fn validate_config(store: &dyn Store, epoch: u64, wire: u32) -> Result<()> {
         postberg_pg::validate_wire_limit(wire).map_err(from_exn)?;
         ensure!(
