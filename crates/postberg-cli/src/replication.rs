@@ -218,7 +218,8 @@ type AdmissionGate = Box<dyn FnOnce(usize) -> postberg_engine::Result<()> + Send
 type ReplayGate = Box<dyn FnOnce(usize) -> Result<()> + Send>;
 
 type RelationResolver = Box<
-    dyn Fn(&postberg_pg::Relation, &postberg_pg::Relation) -> Result<postberg_pg::Relation> + Send,
+    dyn Fn(&postberg_pg::Relation, &postberg_pg::Relation, u32) -> Result<postberg_pg::Relation>
+        + Send,
 >;
 
 pub struct ReplicationLoop {
@@ -543,7 +544,7 @@ impl CommittedChanges for &mut ReplicationLoop {
         self.tables.clear();
         self.routes.clear();
     }
-    fn apply(&mut self, end: u64, event: Event, credits: &mut Credits) -> Result<()> {
+    fn apply(&mut self, end: u64, tx_xid: u32, event: Event, credits: &mut Credits) -> Result<()> {
         let oid = match &event {
             Event::Relation(rel) => {
                 if self.removed_tables.contains(&rel.name) {
@@ -604,7 +605,8 @@ impl CommittedChanges for &mut ReplicationLoop {
         }
         let relation = matches!(event, Event::Relation(_));
         let event = if let Event::Relation(wire_rel) = event {
-            let resolved = (self.resolve_relation)(&wire_rel, table.coordinator.relation())?;
+            let resolved =
+                (self.resolve_relation)(&wire_rel, table.coordinator.relation(), tx_xid)?;
             if resolved.columns != table.coordinator.relation().columns {
                 table.shutdown_worker();
             }
@@ -729,7 +731,7 @@ impl ReplicationLoop {
         );
         Ok(Self {
             verify: Box::new(verify),
-            resolve_relation: Box::new(|wire, _| Ok(wire.clone())),
+            resolve_relation: Box::new(|wire, _, _| Ok(wire.clone())),
             tables,
             routes,
             checkpoint,
@@ -810,6 +812,7 @@ impl ReplicationLoop {
         resolver: impl Fn(
             &postberg_pg::Relation,
             &postberg_pg::Relation,
+            u32,
         ) -> Result<postberg_pg::Relation>
         + Send
         + 'static,
@@ -6110,8 +6113,8 @@ mod tests {
             BTreeMap::from([(coord.binding_id(), coord.published_batch_id())]),
         )?;
 
-        let mut w =
-            ReplicationLoop::new(vec![coord], &config)?.with_relation_resolver(|wire, current| {
+        let mut w = ReplicationLoop::new(vec![coord], &config)?.with_relation_resolver(
+            |wire, current, _tx_xid| {
                 // Simulate authoritative pg_attribute resolution:
                 // - id -> attnum 1 (PK)
                 // - title -> attnum 2 (RENAME name -> title, preserves field_id 2!)
@@ -6142,7 +6145,8 @@ mod tests {
                 resolved.attnum_field_ids = current.attnum_field_ids.clone();
                 resolved.relfilenode = current.relfilenode;
                 Ok(resolved)
-            });
+            },
+        );
         let mut tx = Transactions::default();
 
         // Tx1 (LSN 20): buffer an Epoch-0 insert (NOT flushed yet due to 60s flush_interval_ms).

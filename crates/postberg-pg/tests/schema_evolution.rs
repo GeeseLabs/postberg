@@ -25,6 +25,7 @@ use postberg_pg::contract_evidence_compatible;
 use postberg_pg::resolve_wire_relation;
 use postberg_pg::safe_type_evolution;
 use postberg_pg::validate_live_catalog_against_relation;
+use postberg_pg::xid_precedes_or_eq;
 use serde_json::json;
 
 fn numeric_typmod(precision: i32, scale: i32) -> i32 {
@@ -425,6 +426,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
                 has_default: false,
                 has_missing: false,
                 missing_val_text: None,
+                xmin: 100,
             },
             CatalogColumnInfo {
                 attnum: 2,
@@ -436,6 +438,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
                 has_default: false,
                 has_missing: false,
                 missing_val_text: None,
+                xmin: 100,
             },
             CatalogColumnInfo {
                 attnum: 3,
@@ -447,6 +450,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
                 has_default: true,
                 has_missing: true,
                 missing_val_text: Some("active".into()),
+                xmin: 101,
             },
             CatalogColumnInfo {
                 attnum: 4,
@@ -458,10 +462,11 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
                 has_default: false,
                 has_missing: false,
                 missing_val_text: None,
+                xmin: 102,
             },
         ],
     };
-    let resolved = resolve_wire_relation(&wire, &current, &catalog)?;
+    let resolved = resolve_wire_relation(&wire, &current, &catalog, Some(101))?;
     assert_eq!(resolved.columns[2].attnum, 3);
     assert_eq!(
         resolved.columns[2].initial_default,
@@ -474,7 +479,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
     volatile_cat.relfilenode = 5001;
     volatile_cat.columns[2].has_missing = false;
     volatile_cat.columns[2].missing_val_text = None;
-    let err = resolve_wire_relation(&wire, &current, &volatile_cat).unwrap_err();
+    let err = resolve_wire_relation(&wire, &current, &volatile_cat, Some(101)).unwrap_err();
     assert!(
         err.to_string()
             .contains("volatile or table-rewriting default"),
@@ -487,6 +492,252 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
     let err = validate_live_catalog_against_relation(&current, &narrowed_cat).unwrap_err();
     assert!(
         err.to_string().contains("incompatible type change"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Result<()> {
+    // Verify PostgreSQL modulo-2^32 XID comparison including special XIDs and wraparound.
+    assert!(xid_precedes_or_eq(1, 10));
+    assert!(xid_precedes_or_eq(2, 10));
+    assert!(xid_precedes_or_eq(100, 100));
+    assert!(xid_precedes_or_eq(100, 101));
+    assert!(!xid_precedes_or_eq(102, 101));
+    assert!(xid_precedes_or_eq(u32::MAX - 5, 10));
+    assert!(!xid_precedes_or_eq(10, u32::MAX - 5));
+
+    let current = Relation {
+        id: 1000,
+        namespace: "public".into(),
+        name: "items".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                name: "id".into(),
+                oid: 20,
+                typmod: -1,
+                key: true,
+                id: 1,
+                attnum: 1,
+                initial_default: None,
+            },
+            Column {
+                name: "val".into(),
+                oid: 23,
+                typmod: -1,
+                key: false,
+                id: 2,
+                attnum: 2,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: BTreeMap::from([(1, 1), (2, 2)]),
+        relfilenode: Some(5000),
+    };
+
+    // L1 (xid 100) added column `c1` (text) and L1 DML (xid 101) emitted this wire relation.
+    let wire_l1 = Relation {
+        id: 1000,
+        namespace: "public".into(),
+        name: "items".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                name: "id".into(),
+                oid: 20,
+                typmod: -1,
+                key: true,
+                id: 1,
+                attnum: 0,
+                initial_default: None,
+            },
+            Column {
+                name: "val".into(),
+                oid: 23,
+                typmod: -1,
+                key: false,
+                id: 2,
+                attnum: 0,
+                initial_default: None,
+            },
+            Column {
+                name: "c1".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                id: 3,
+                attnum: 0,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: BTreeMap::new(),
+        relfilenode: None,
+    };
+
+    let base_cols = vec![
+        CatalogColumnInfo {
+            attnum: 1,
+            name: "id".into(),
+            oid: 20,
+            typmod: -1,
+            key: true,
+            not_null: true,
+            has_default: false,
+            has_missing: false,
+            missing_val_text: None,
+            xmin: 2, // FrozenTransactionId
+        },
+        CatalogColumnInfo {
+            attnum: 2,
+            name: "val".into(),
+            oid: 23,
+            typmod: -1,
+            key: false,
+            not_null: false,
+            has_default: false,
+            has_missing: false,
+            missing_val_text: None,
+            xmin: 105, // Benign metadata update on an unchanged tracked column
+        },
+    ];
+
+    // 1. L2 renamed `c1` -> `c1_new` ahead of the stream: fails closed.
+    let mut renamed_cat = CatalogRelationInfo {
+        relid: 1000,
+        relfilenode: 5000,
+        identity: b'd',
+        columns: base_cols.clone(),
+    };
+    renamed_cat.columns.push(CatalogColumnInfo {
+        attnum: 3,
+        name: "c1_new".into(),
+        oid: 25,
+        typmod: -1,
+        key: false,
+        not_null: false,
+        has_default: false,
+        has_missing: false,
+        missing_val_text: None,
+        xmin: 102,
+    });
+    let err = resolve_wire_relation(&wire_l1, &current, &renamed_cat, Some(101)).unwrap_err();
+    assert!(
+        err.to_string().contains("no longer matches live catalog"),
+        "unexpected error: {err}"
+    );
+
+    // 2. L2 dropped `c1` ahead of the stream: fails closed.
+    let dropped_cat = CatalogRelationInfo {
+        relid: 1000,
+        relfilenode: 5000,
+        identity: b'd',
+        columns: base_cols.clone(),
+    };
+    let err = resolve_wire_relation(&wire_l1, &current, &dropped_cat, Some(101)).unwrap_err();
+    assert!(
+        err.to_string().contains("no longer matches live catalog"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Adversarial L2: `DROP COLUMN c1; ADD COLUMN c1 DEFAULT 'v2'` (attnum 4, xmin 102 > 101):
+    //    xmin fence catches the name-reused replacement column and fails closed.
+    let mut drop_readd_cat = CatalogRelationInfo {
+        relid: 1000,
+        relfilenode: 5000,
+        identity: b'd',
+        columns: base_cols.clone(),
+    };
+    drop_readd_cat.columns.push(CatalogColumnInfo {
+        attnum: 4,
+        name: "c1".into(),
+        oid: 25,
+        typmod: -1,
+        key: false,
+        not_null: true,
+        has_default: true,
+        has_missing: true,
+        missing_val_text: Some("v2".into()),
+        xmin: 102,
+    });
+    let err = resolve_wire_relation(&wire_l1, &current, &drop_readd_cat, Some(101)).unwrap_err();
+    assert!(
+        err.to_string().contains("newer DDL transaction"),
+        "unexpected error: {err}"
+    );
+
+    // 4. L2 widened `val` (int4 -> int8) ahead of L1's wire relation: fails closed.
+    let mut retyped_cat = CatalogRelationInfo {
+        relid: 1000,
+        relfilenode: 5000,
+        identity: b'd',
+        columns: base_cols.clone(),
+    };
+    retyped_cat.columns[1].oid = 20;
+    retyped_cat.columns.push(CatalogColumnInfo {
+        attnum: 3,
+        name: "c1".into(),
+        oid: 25,
+        typmod: -1,
+        key: false,
+        not_null: false,
+        has_default: false,
+        has_missing: false,
+        missing_val_text: None,
+        xmin: 100,
+    });
+    let err = resolve_wire_relation(&wire_l1, &current, &retyped_cat, Some(101)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("type changed ahead of replication stream"),
+        "unexpected error: {err}"
+    );
+
+    // 5. Safe back-to-back L1 (`ADD c1`, xid 100) + L2 (`ADD c2`, xid 102): succeeds because
+    //    matched `c1` has xmin 100 <= 101, unchanged `val` keeps its tracked attnum 2, and
+    //    unmatched `c2` has xmin 102 > 101.
+    let mut back_to_back_cat = CatalogRelationInfo {
+        relid: 1000,
+        relfilenode: 5000,
+        identity: b'd',
+        columns: base_cols.clone(),
+    };
+    back_to_back_cat.columns.push(CatalogColumnInfo {
+        attnum: 3,
+        name: "c1".into(),
+        oid: 25,
+        typmod: -1,
+        key: false,
+        not_null: false,
+        has_default: false,
+        has_missing: false,
+        missing_val_text: None,
+        xmin: 100,
+    });
+    back_to_back_cat.columns.push(CatalogColumnInfo {
+        attnum: 4,
+        name: "c2".into(),
+        oid: 25,
+        typmod: -1,
+        key: false,
+        not_null: false,
+        has_default: false,
+        has_missing: false,
+        missing_val_text: None,
+        xmin: 102,
+    });
+    let resolved = resolve_wire_relation(&wire_l1, &current, &back_to_back_cat, Some(101))?;
+    assert_eq!(resolved.columns[2].attnum, 3);
+
+    // 6. Unmatched catalog column with xmin <= stream xid fails closed.
+    let mut missing_from_stream_cat = back_to_back_cat;
+    missing_from_stream_cat.columns[3].xmin = 99;
+    let err =
+        resolve_wire_relation(&wire_l1, &current, &missing_from_stream_cat, Some(101)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("is missing from replication stream"),
         "unexpected error: {err}"
     );
     Ok(())

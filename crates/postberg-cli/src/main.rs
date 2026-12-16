@@ -891,12 +891,13 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                 .block_on(current.verify())
                 .map_err(replication::classify_pg_transport)
         })?
-        .with_relation_resolver(move |wire, current| {
+        .with_relation_resolver(move |wire, current, tx_xid| {
             let cert = resolver_cert.lock().unwrap().clone();
             let cat = resolver_handle
                 .block_on(cert.fetch_relation_catalog(&wire.name))
                 .map_err(replication::classify_pg_transport)?;
-            postberg_pg::resolve_wire_relation(wire, current, &cat).map_err(from_exn)
+            postberg_pg::resolve_wire_relation(wire, current, &cat, (tx_xid != 0).then_some(tx_xid))
+                .map_err(from_exn)
         })
         .with_shutdown(shutdown.clone())
         .with_metrics(registry.clone())

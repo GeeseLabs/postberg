@@ -239,7 +239,7 @@ impl Spool {
             if !self.aborted.contains(&sub)
                 && (end > durable || matches!(frame.event, Event::Relation(_)))
             {
-                changes.apply(end, frame.event, &mut credits)?;
+                changes.apply(end, self.xid, frame.event, &mut credits)?;
             }
         }
         drop(input);
@@ -272,11 +272,11 @@ pub trait CommittedChanges {
     ) -> Result<()> {
         Ok(())
     }
-    fn apply(&mut self, end: u64, event: Event, credits: &mut Credits) -> Result<()>;
+    fn apply(&mut self, end: u64, tx_xid: u32, event: Event, credits: &mut Credits) -> Result<()>;
     fn poison(&mut self) {}
 }
 impl<F: FnMut(Event) -> Result<()>> CommittedChanges for F {
-    fn apply(&mut self, _: u64, event: Event, _: &mut Credits) -> Result<()> {
+    fn apply(&mut self, _: u64, _: u32, event: Event, _: &mut Credits) -> Result<()> {
         self(event)
     }
 }

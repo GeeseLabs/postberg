@@ -453,6 +453,52 @@ def run_online_ddl_suite(directory, verifier_bin):
             vproc.kill()
             vproc.wait()
 
+    # Phase 8: Lagged consecutive DDL (L1: ADD c1 + DML, L2: DROP c1 + ADD c1 same name)
+    # MUST fail closed via pg_attribute.xmin MVCC fence instead of misassigning attnum!
+    lname = "lag_ddl"
+    lwork = directory / lname
+    lcfg = directory / f"{lname}.toml"
+    write_cfg(lcfg, lwork, lname, epoch=1)
+    sql(
+        f"CREATE TABLE {lname}(id bigint PRIMARY KEY, name text); "
+        f"CREATE PUBLICATION pub_{lname} FOR TABLE {lname}; "
+        f"INSERT INTO {lname} VALUES (1, 'seed');"
+    )
+    llog = directory / f"{lname}.log"
+    with llog.open("w") as log:
+        lproc = sp.Popen([str(BIN), "run", "--config", str(lcfg)], stderr=log)
+    try:
+        verify_rows(lname, lname, ["id::text", "name"], proc=lproc, verifier_bin=verifier_bin)
+        lbefore = table(lname)["metadata"]["current-snapshot-id"]
+    finally:
+        lproc.terminate()
+        lproc.wait()
+    # Execute L1 and L2 in separate committed transactions while Postberg is stopped.
+    sql(
+        f"BEGIN; "
+        f"ALTER TABLE {lname} ADD COLUMN c1 text DEFAULT 'v1'; "
+        f"INSERT INTO {lname} VALUES (2, 'from-l1', 'l1-val'); "
+        f"COMMIT;"
+    )
+    sql(
+        f"BEGIN; "
+        f"ALTER TABLE {lname} DROP COLUMN c1; "
+        f"ALTER TABLE {lname} ADD COLUMN c1 text DEFAULT 'v2'; "
+        f"INSERT INTO {lname} VALUES (3, 'from-l2', 'l2-val'); "
+        f"COMMIT;"
+    )
+    write_cfg(lcfg, lwork, lname, epoch=2)
+    lag_res = sp.run(
+        [str(BIN), "run", "--config", str(lcfg)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert lag_res.returncode != 0, "lagged DROP+ADD same-name column MUST fail closed!"
+    assert table(lname)["metadata"]["current-snapshot-id"] == lbefore
+    assert "newer ddl transaction" in lag_res.stderr.lower(), lag_res.stderr[-1500:]
+    print("[OK] Lagged consecutive DDL (L1 ADD + L2 DROP/RE-ADD same name) failed closed!", flush=True)
+
 
 if __name__ == "__main__":
     verifier = find_verifier_binary()

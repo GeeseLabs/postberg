@@ -244,6 +244,7 @@ pub struct CatalogColumnInfo {
     pub has_default: bool,
     pub has_missing: bool,
     pub missing_val_text: Option<String>,
+    pub xmin: u32,
 }
 
 /// Live PostgreSQL catalog metadata for one replicated relation.
@@ -299,7 +300,8 @@ impl Certification {
                             WHEN a.atthasmissing AND a.attmissingval IS NOT NULL
                             THEN to_jsonb(a.attmissingval)->>0
                             ELSE NULL
-                        END
+                        END,
+                        a.xmin::text::bigint
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -334,6 +336,9 @@ impl Certification {
             .ok_or_raise(|| PgError::new("empty relreplident"))?;
         let mut columns = Vec::with_capacity(rows.len());
         for row in rows {
+            let xmin_raw: i64 = row.get(12);
+            let xmin = u32::try_from(xmin_raw)
+                .or_raise(|| PgError::new(format!("invalid pg_attribute.xmin {xmin_raw}")))?;
             columns.push(CatalogColumnInfo {
                 attnum: row.get(3),
                 name: row.get(4),
@@ -344,6 +349,7 @@ impl Certification {
                 has_default: row.get(9),
                 has_missing: row.get(10),
                 missing_val_text: row.get(11),
+                xmin,
             });
         }
         Ok(CatalogRelationInfo {
@@ -506,13 +512,32 @@ pub fn contract_evidence_compatible(saved: &str, live: &str) -> Result<()> {
     Ok(())
 }
 
+/// Compare two PostgreSQL 32-bit transaction IDs (`pg_attribute.xmin` vs
+/// `pgoutput` transaction `xid`) using PostgreSQL's modulo-2^32 ordering.
+/// `BootstrapTransactionId` (`1`) and `FrozenTransactionId` (`2`) always
+/// precede every normal transaction ID (`>= 3`).
+pub fn xid_precedes_or_eq(xmin: u32, tx_xid: u32) -> bool {
+    if xmin <= 2 {
+        return true;
+    }
+    if tx_xid <= 2 {
+        return false;
+    }
+    (xmin.wrapping_sub(tx_xid) as i32) <= 0
+}
+
 /// Resolve an incoming `pgoutput` wire [`Relation`] against authoritative live
-/// PostgreSQL catalog metadata (`pg_attribute`, `attmissingval`, `relfilenode`),
-/// proving `pg_attnum` identity and non-volatile `initial_default` values.
+/// PostgreSQL catalog metadata (`pg_attribute`, `attmissingval`, `xmin`,
+/// `relfilenode`), proving `pg_attnum` identity and non-volatile
+/// `initial_default` values.
+///
+/// Fails closed if a newer DDL ahead of the replication stream dropped, renamed,
+/// retyped, or dropped-and-readded any column referenced by `wire`.
 pub fn resolve_wire_relation(
     wire: &Relation,
     current: &Relation,
     catalog: &CatalogRelationInfo,
+    tx_xid: Option<u32>,
 ) -> Result<Relation> {
     ensure!(
         catalog.relid == wire.id,
@@ -529,6 +554,7 @@ pub fn resolve_wire_relation(
         .is_some_and(|prev| prev != catalog.relfilenode);
 
     let mut columns = Vec::with_capacity(wire.columns.len());
+    let mut matched_attnums = std::collections::BTreeSet::new();
     let mut last_attnum: i16 = 0;
     for wire_col in &wire.columns {
         let cat_col = catalog
@@ -550,17 +576,34 @@ pub fn resolve_wire_relation(
         );
         last_attnum = cat_col.attnum;
         ensure!(
-            crate::safe_type_evolution(wire_col.oid, wire_col.typmod, cat_col.oid, cat_col.typmod)?,
+            wire_col.oid == cat_col.oid && wire_col.typmod == cat_col.typmod,
             PgError::new(format!(
-                "incompatible live catalog type for column '{}' (stream OID {} vs catalog OID {}), resnapshot required",
-                wire_col.name, wire_col.oid, cat_col.oid
+                "column '{}' type changed ahead of replication stream (stream OID {}/{} vs catalog OID {}/{}); manual resnapshot required",
+                wire_col.name, wire_col.oid, wire_col.typmod, cat_col.oid, cat_col.typmod
             ))
         );
-        let is_existing = if current_uses_attnum {
-            current.columns.iter().any(|o| o.attnum == cat_col.attnum)
+        let existing_col = if current_uses_attnum {
+            current.columns.iter().find(|o| o.attnum == cat_col.attnum)
         } else {
-            current.columns.iter().any(|o| o.name == wire_col.name)
+            current.columns.iter().find(|o| o.name == wire_col.name)
         };
+        let unchanged_existing = current_uses_attnum
+            && existing_col.is_some_and(|o| {
+                o.name == wire_col.name && o.oid == wire_col.oid && o.typmod == wire_col.typmod
+            });
+        if let Some(xid) = tx_xid
+            && !unchanged_existing
+        {
+            ensure!(
+                xid_precedes_or_eq(cat_col.xmin, xid),
+                PgError::new(format!(
+                    "column '{}' was modified by a newer DDL transaction (xmin {} > stream xid {}) ahead of the replication stream; manual resnapshot required",
+                    wire_col.name, cat_col.xmin, xid
+                ))
+            );
+        }
+        matched_attnums.insert(cat_col.attnum);
+        let is_existing = existing_col.is_some();
         let initial_default = if is_existing {
             None
         } else if cat_col.has_missing {
@@ -598,6 +641,21 @@ pub fn resolve_wire_relation(
             attnum: cat_col.attnum,
             initial_default,
         });
+    }
+    if let Some(xid) = tx_xid {
+        for extra in catalog
+            .columns
+            .iter()
+            .filter(|c| !matched_attnums.contains(&c.attnum))
+        {
+            ensure!(
+                !xid_precedes_or_eq(extra.xmin, xid),
+                PgError::new(format!(
+                    "catalog column '{}' (xmin {}) is missing from replication stream (xid {}); manual resnapshot required",
+                    extra.name, extra.xmin, xid
+                ))
+            );
+        }
     }
     Ok(Relation {
         id: wire.id,
