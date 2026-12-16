@@ -375,6 +375,10 @@ pub(crate) fn classify_pg_transport(err: exn::Exn<postberg_pg::PgError>) -> exn:
         "slot incarnation changed",
         "source lineage or membership changed",
         "incompatible or active replication slot",
+        "checkpoint regressed",
+        "mode b attribute or publication identity changed",
+        "missing pgoutput replication slot",
+        "unsupported postgresql version",
     ];
     let is_pg_disconnect_msg = !fatal.iter().any(|needle| msg.contains(needle))
         && [
@@ -385,6 +389,9 @@ pub(crate) fn classify_pg_transport(err: exn::Exn<postberg_pg::PgError>) -> exn:
             "connection closed",
             "connection refused",
             "connection aborted",
+            "server closed the connection",
+            "database system is shutting down",
+            "database system is starting up",
             "admin shutdown",
             "adminshutdown",
             "crashshutdown",
@@ -1297,12 +1304,12 @@ impl ReplicationLoop {
             rt,
             pg.progress(),
             async || pg.next_payload().await.map_err(classify_pg_transport),
-            || rt.block_on(cert.marker()).map_err(from_exn),
+            || rt.block_on(cert.marker()).map_err(classify_pg_transport),
             |lsn| {
                 hb.check().map_err(classify_pg_transport)?;
                 if let Some(lsn) = lsn {
                     publish_checkpoint(&checkpointed, lsn).map_err(from_exn)?;
-                    rt.block_on(hb.wake()).map_err(from_exn)?;
+                    rt.block_on(hb.wake()).map_err(classify_pg_transport)?;
                 }
                 Ok(())
             },
@@ -1310,7 +1317,7 @@ impl ReplicationLoop {
             || {
                 // Never substitute the local consumer spool mount for the PostgreSQL DB volume.
                 rt.block_on(wal_monitor.poll(cert, || Ok(db_free_override)))
-                    .map_err(from_exn)
+                    .map_err(classify_pg_transport)
             },
             watchdog,
         )
@@ -5750,6 +5757,130 @@ mod tests {
         assert!(!is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
             "writer fenced"
         ))));
+    }
+
+    #[test]
+    fn pg_restart_sql_marker_verify_wal_poll_and_heartbeat_classify_correctly() -> Result<()> {
+        // Exact PG16 restart error chain from `cert.marker()` (`postberg.idle` on closed SQL conn).
+        let marker_closed = exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
+            postberg_pg::PgError::new("failed to emit postberg.idle logical message"),
+        );
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(
+            marker_closed
+        )));
+
+        // Exact PG16 restart error chain from `wal_monitor.poll()`.
+        let wal_poll_restart = exn::Exn::new(postberg_pg::PgError::new(
+            "terminating connection due to administrator command (57P01)",
+        ))
+        .raise(postberg_pg::PgError::new(
+            "failed to query WAL health for slot 'pb'",
+        ));
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(
+            wal_poll_restart
+        )));
+
+        // Exact PG16 restart error chain from `cert.verify()`.
+        let verify_shutdown = exn::Exn::new(postberg_pg::PgError::new(
+            "the database system is shutting down",
+        ))
+        .raise(postberg_pg::PgError::new("failed to query source contract"));
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(
+            verify_shutdown
+        )));
+
+        // Heartbeat wake disconnect.
+        let hb_disc = exn::Exn::new(postberg_pg::PgError::new("heartbeat disconnected"));
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(hb_disc)));
+
+        // Fatal errors on the same call sites MUST NOT classify as transient PG disconnects.
+        for fatal_err in [
+            exn::Exn::new(postberg_pg::PgError::new(
+                "permission denied for function pg_logical_emit_message",
+            ))
+            .raise(postberg_pg::PgError::new(
+                "failed to emit postberg.idle logical message",
+            )),
+            exn::Exn::new(postberg_pg::PgError::new(
+                "Mode B attribute or publication identity changed, resnapshot required",
+            )),
+            exn::Exn::new(postberg_pg::PgError::new(
+                "missing pgoutput replication slot",
+            )),
+            exn::Exn::new(postberg_pg::PgError::new(
+                "replication heartbeat failed: checkpoint regressed from 20 to 10",
+            )),
+        ] {
+            assert!(
+                !is_transient_pg_disconnect(&classify_pg_transport(fatal_err)),
+                "fatal PG/contract error must never trigger reconnect"
+            );
+        }
+
+        // End-to-end controller propagation: verify `stream_with_controllers` surfaces
+        // `PgTransportDisconnect` when `poll_wal`, `marker`, or `verify` hits a closed PG socket.
+        let dir = tempfile::tempdir()?;
+        let cp = checkpoint(dir.path())?;
+        let t = open(dir.path(), 1, "items", &cp)?;
+        cp.checkpoint_only(
+            10,
+            BTreeMap::from([(t.binding_id(), t.published_batch_id())]),
+        )?;
+        let config = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(0),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(config.spool_dir.as_ref().unwrap())?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let healthy = Sample {
+            rss: 0,
+            cgroup: 0,
+            disk: postberg_engine::admission::Space {
+                bytes: 100 << 30,
+                free_bytes: 50 << 30,
+                inodes: 1_000_000,
+                free_inodes: 500_000,
+            },
+        };
+        let mut lp = ReplicationLoop::new(vec![t], &config)?;
+        let mut wd = ProgressWatchdog::new(10, 3);
+        let progress = Arc::new(AtomicU64::new(0));
+        let err = lp
+            .stream_with_controllers(
+                &rt,
+                progress,
+                async || -> crate::error::Result<Option<Vec<u8>>> {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(None)
+                },
+                || {
+                    Err(classify_pg_transport(
+                        exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
+                            postberg_pg::PgError::new(
+                                "failed to emit postberg.idle logical message",
+                            ),
+                        ),
+                    ))
+                },
+                |_| Ok(()),
+                || Ok(healthy),
+                || {
+                    Err(classify_pg_transport(
+                        exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
+                            postberg_pg::PgError::new("failed to query WAL health for slot 'slot'"),
+                        ),
+                    ))
+                },
+                &mut wd,
+            )
+            .unwrap_err();
+        assert!(
+            is_transient_pg_disconnect(&err),
+            "WAL poll / marker PG restart disconnect must propagate PgTransportDisconnect: {err:?}"
+        );
+        Ok(())
     }
 
     #[test]

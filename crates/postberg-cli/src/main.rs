@@ -69,7 +69,6 @@ use crate::error::CliError;
 use crate::error::Result;
 use crate::error::failure;
 use crate::error::from_exn;
-use crate::error::to_engine;
 use crate::error::to_pg;
 
 struct Destination {
@@ -469,7 +468,9 @@ impl Config {
                         .as_deref()
                         .or_else(|| self.source.as_ref()?.table.as_deref())
                         .ok_or_raise(|| EngineError::new("missing table name"))?;
-                    let mut expected = self.binding(slot, name).map_err(to_engine)?;
+                    let Ok(mut expected) = self.binding(slot, name) else {
+                        continue;
+                    };
                     expected.table_uuid = binding.table_uuid.clone();
                     if expected == *binding {
                         return Ok(dest.catalog.clone());
@@ -496,7 +497,7 @@ impl Config {
         Ok(lock)
     }
 }
-fn bootstrap_fault(phase: &str) -> Result<()> {
+pub(crate) fn bootstrap_fault(phase: &str) -> Result<()> {
     #[cfg(debug_assertions)]
     ensure!(
         env::var("POSTBERG_TEST_SLOT_CRASH").as_deref() != Ok(phase),
@@ -681,6 +682,14 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         }
         let c = open(i, binding, None)?;
         ensure!(c.state().id != 0, CliError::new("missing initial copy"));
+        ensure!(
+            cp.table(&c.binding_id())
+                .is_some_and(|t| t.is_serving_complete()),
+            CliError::new(format!(
+                "table {} has incomplete backfill; run `postberg backfill` before `postberg run`",
+                names[i]
+            ))
+        );
         coordinators.push(Some(c));
     }
 
@@ -863,7 +872,9 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         let handle = rt.handle().clone();
         let mut lp = replication::ReplicationLoop::certified(coords, &config, move || {
             let current = verifier.lock().unwrap().clone();
-            handle.block_on(current.verify()).map_err(from_exn)
+            handle
+                .block_on(current.verify())
+                .map_err(replication::classify_pg_transport)
         })?
         .with_shutdown(shutdown.clone())
         .with_metrics(registry.clone())
@@ -949,7 +960,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                         &mut source_credits,
                     ));
                     match conn_res {
-                        Ok((next_pg, new_lineage)) => {
+                        Ok((mut next_pg, new_lineage)) => {
                             // Verify slot lineage and WAL coverage against the durable
                             // checkpoint OUTSIDE Tokio; fail closed immediately on any
                             // slot recreation or frontier mismatch (do not retry).
@@ -975,8 +986,20 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                                 .map_err(from_exn);
                             match cert_res {
                                 Ok(next_cert) => {
-                                    reconnected_state = Some((next_pg, next_cert, verified_slot));
-                                    break;
+                                    let start_lsn = cp.root().checkpointed_lsn;
+                                    match rt.block_on(next_pg.start(start_lsn)).map_err(from_exn) {
+                                        Ok(()) => {
+                                            reconnected_state =
+                                                Some((next_pg, next_cert, verified_slot));
+                                            break;
+                                        }
+                                        Err(s_err) => {
+                                            eprintln!(
+                                                "PostgreSQL reconnect attempt {} START_REPLICATION failed: {s_err}",
+                                                reconnect_backoff.attempts()
+                                            );
+                                        }
+                                    }
                                 }
                                 Err(c_err) => {
                                     eprintln!(
@@ -1001,7 +1024,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                     break Ok(());
                 }
                 match reconnected_state {
-                    Some((mut next_pg, next_cert, verified_slot)) => {
+                    Some((next_pg, next_cert, verified_slot)) => {
                         *certification.lock().unwrap() = Arc::new(next_cert);
                         let fresh_coords = (0..names.len())
                             .map(|i| {
@@ -1010,8 +1033,6 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                             })
                             .collect::<Result<Vec<_>>>()?;
                         replication = build_loop(fresh_coords, saved_rx)?;
-                        rt.block_on(next_pg.start(replication.acked_lsn()))
-                            .map_err(from_exn)?;
                         current_pg = next_pg;
                     }
                     None => break Err(err),
