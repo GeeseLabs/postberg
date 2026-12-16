@@ -794,11 +794,19 @@ impl IcebergCatalog for LocalFsCatalog {
                     }
                 }
                 Some("add-schema") => {
+                    let prev_last = meta["last-column-id"].as_u64().unwrap_or(0);
+                    let next_last = u["last-column-id"]
+                        .as_u64()
+                        .ok_or_raise(|| IcebergError::new("missing last-column-id"))?;
+                    ensure!(
+                        next_last >= prev_last,
+                        IcebergError::new("last-column-id regression")
+                    );
                     meta["schemas"]
                         .as_array_mut()
                         .ok_or_raise(|| IcebergError::new("missing schemas"))?
                         .push(u["schema"].clone());
-                    meta["last-column-id"] = u["last-column-id"].clone();
+                    meta["last-column-id"] = json!(next_last);
                 }
                 Some("set-current-schema") => {
                     meta["current-schema-id"] = if u["schema-id"] == -1 {

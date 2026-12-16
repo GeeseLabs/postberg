@@ -328,6 +328,8 @@ fn lifecycle(version: u8, service: &'static str) -> Result<()> {
                 oid: 20,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 id: 2,
@@ -335,8 +337,12 @@ fn lifecycle(version: u8, service: &'static str) -> Result<()> {
                 oid: 25,
                 typmod: -1,
                 key: false,
+                attnum: 0,
+                initial_default: None,
             },
         ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     let index = Arc::new(InMemoryPkIndex::default());
     let open = |source| -> Result<Coordinator> {
@@ -743,6 +749,8 @@ fn expired_intent_verification_bypasses_s3_puffin_cache() -> Result<()> {
                 oid: 25,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 id: 2,
@@ -750,8 +758,12 @@ fn expired_intent_verification_bypasses_s3_puffin_cache() -> Result<()> {
                 oid: 25,
                 typmod: -1,
                 key: false,
+                attnum: 0,
+                initial_default: None,
             },
         ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     let slot = SlotIncarnation {
         slot_name: "slot".into(),

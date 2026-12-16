@@ -230,6 +230,31 @@ impl SlotObservation {
         Ok(self.confirmed)
     }
 }
+/// Live PostgreSQL catalog metadata for one table column, used to prove
+/// `pg_attnum` identity and non-volatile `initial-default` values during
+/// online schema evolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogColumnInfo {
+    pub attnum: i16,
+    pub name: String,
+    pub oid: u32,
+    pub typmod: i32,
+    pub key: bool,
+    pub not_null: bool,
+    pub has_default: bool,
+    pub has_missing: bool,
+    pub missing_val_text: Option<String>,
+}
+
+/// Live PostgreSQL catalog metadata for one replicated relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogRelationInfo {
+    pub relid: u32,
+    pub relfilenode: u32,
+    pub identity: u8,
+    pub columns: Vec<CatalogColumnInfo>,
+}
+
 type Attributes = std::collections::BTreeMap<String, String>;
 pub struct Certification {
     pub(crate) client: tokio_postgres::Client,
@@ -244,7 +269,89 @@ impl Certification {
         &self.source
     }
     pub async fn verify(&self) -> Result<()> {
-        verify_contract(&self.client, &self.source, Some(&self.attributes)).await
+        verify_contract_mode(&self.client, &self.source, Some(&self.attributes), true).await
+    }
+    /// Fetch authoritative `pg_attribute` (`attnum`, type, PK membership,
+    /// `atthasmissing` / `attmissingval`) and `pg_relation_filenode` metadata
+    /// for one table in this certification's namespace.
+    pub async fn fetch_relation_catalog(&self, table_name: &str) -> Result<CatalogRelationInfo> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.oid,
+                        pg_relation_filenode(c.oid),
+                        c.relreplident::text,
+                        a.attnum,
+                        a.attname,
+                        a.atttypid,
+                        a.atttypmod,
+                        EXISTS(
+                            SELECT 1
+                            FROM pg_index i
+                            WHERE i.indrelid = c.oid
+                              AND i.indisprimary
+                              AND a.attnum = ANY(i.indkey[0:i.indnkeyatts-1])
+                        ),
+                        a.attnotnull,
+                        a.atthasdef,
+                        a.atthasmissing,
+                        CASE
+                            WHEN a.atthasmissing AND a.attmissingval IS NOT NULL
+                            THEN to_jsonb(a.attmissingval)->>0
+                            ELSE NULL
+                        END
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = c.oid
+                 WHERE n.nspname = $1
+                   AND c.relname = $2
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
+                   AND a.attgenerated = ''
+                 ORDER BY a.attnum",
+                &[&self.source.namespace, &table_name],
+            )
+            .await
+            .or_raise(|| {
+                PgError::new(format!(
+                    "failed to query catalog columns for \"{}\".\"{table_name}\"",
+                    self.source.namespace
+                ))
+            })?;
+        let first = rows.first().ok_or_raise(|| {
+            PgError::new(format!(
+                "source table \"{}\".\"{table_name}\" missing or has no visible columns",
+                self.source.namespace
+            ))
+        })?;
+        let relid: u32 = first.get(0);
+        let relfilenode: u32 = first.get(1);
+        let ident_str: String = first.get(2);
+        let identity = ident_str
+            .as_bytes()
+            .first()
+            .copied()
+            .ok_or_raise(|| PgError::new("empty relreplident"))?;
+        let mut columns = Vec::with_capacity(rows.len());
+        for row in rows {
+            columns.push(CatalogColumnInfo {
+                attnum: row.get(3),
+                name: row.get(4),
+                oid: row.get(5),
+                typmod: row.get(6),
+                key: row.get(7),
+                not_null: row.get(8),
+                has_default: row.get(9),
+                has_missing: row.get(10),
+                missing_val_text: row.get(11),
+            });
+        }
+        Ok(CatalogRelationInfo {
+            relid,
+            relfilenode,
+            identity,
+            columns,
+        })
     }
     pub async fn marker(&self) -> Result<(u64, Vec<u8>)> {
         let token = uuid::Uuid::new_v4().to_string();
@@ -259,6 +366,354 @@ impl Certification {
         Ok((parse_lsn(row.get(0))?, token.into_bytes()))
     }
 }
+
+/// Compare two serialized contract evidence payloads (`SlotIncarnation.attributes`).
+///
+/// Exact equality always succeeds. Otherwise, both payloads must be valid contract
+/// JSON arrays with identical publication, table OID, replica identity, and primary
+/// key constraint/index identities, and the column list (`cols.attrs`) may differ
+/// only by safe online schema evolution (non-PK `ADD`/`DROP`/`RENAME COLUMN` and
+/// lossless type widening). Any publication tampering, PK change, narrowing, or
+/// incompatible type rewrite fails closed.
+pub fn contract_evidence_compatible(saved: &str, live: &str) -> Result<()> {
+    if saved == live {
+        return Ok(());
+    }
+    let parse_arr = |raw: &str| -> Result<Vec<serde_json::Value>> {
+        let val: serde_json::Value = serde_json::from_str(raw).or_raise(|| {
+            PgError::new("source contract or publication identity changed, resnapshot required")
+        })?;
+        val.as_array()
+            .filter(|arr| arr.len() >= 15)
+            .cloned()
+            .ok_or_raise(|| {
+                PgError::new("source contract or publication identity changed, resnapshot required")
+            })
+    };
+    let old = parse_arr(saved)?;
+    let new = parse_arr(live)?;
+    // Indices 0..=7: p.oid, p.xmin, p.ctid, pr.oid, pr.xmin, pr.ctid, c.oid, c.relreplident.
+    ensure!(
+        old[..8] == new[..8],
+        PgError::new("publication or table identity changed, resnapshot required")
+    );
+    // Indices 9..=14: pk.oid, i.indexrelid, i.indkey, i.indclass, i.indcollation, i.indoption.
+    ensure!(
+        old[9..15] == new[9..15],
+        PgError::new("primary key constraint or index identity changed, resnapshot required")
+    );
+    let pk_attnums: std::collections::BTreeSet<i16> = match &old[11] {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_i64()
+                    .and_then(|n| i16::try_from(n).ok())
+                    .ok_or_raise(|| PgError::new("invalid primary key attnum"))
+            })
+            .collect::<Result<_>>()?,
+        serde_json::Value::String(s) => s
+            .split_whitespace()
+            .map(|tok| {
+                tok.parse::<i16>()
+                    .or_raise(|| PgError::new("invalid primary key attnum string"))
+            })
+            .collect::<Result<_>>()?,
+        _ => bail!(PgError::new("invalid primary key index attributes")),
+    };
+    let parse_u32 = |v: &serde_json::Value, label: &str| -> Result<u32> {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+            .ok_or_raise(|| PgError::new(format!("invalid {label}")))
+    };
+    let parse_i16 = |v: &serde_json::Value, label: &str| -> Result<i16> {
+        v.as_i64()
+            .and_then(|n| i16::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i16>().ok()))
+            .ok_or_raise(|| PgError::new(format!("invalid {label}")))
+    };
+    let parse_i32 = |v: &serde_json::Value, label: &str| -> Result<i32> {
+        v.as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i32>().ok()))
+            .ok_or_raise(|| PgError::new(format!("invalid {label}")))
+    };
+    let parse_attrs = |val: &serde_json::Value| -> Result<Vec<(i16, String, u32, i32)>> {
+        val.as_array()
+            .ok_or_raise(|| PgError::new("invalid contract attributes array"))?
+            .iter()
+            .map(|entry| {
+                let arr = entry
+                    .as_array()
+                    .filter(|a| a.len() == 4)
+                    .ok_or_raise(|| PgError::new("invalid contract attribute tuple"))?;
+                let attnum = parse_i16(&arr[0], "attnum")?;
+                let name = arr[1]
+                    .as_str()
+                    .ok_or_raise(|| PgError::new("invalid attname"))?
+                    .to_owned();
+                let oid = parse_u32(&arr[2], "atttypid")?;
+                let typmod = parse_i32(&arr[3], "atttypmod")?;
+                Ok((attnum, name, oid, typmod))
+            })
+            .collect()
+    };
+    let old_attrs = parse_attrs(&old[8])?;
+    let new_attrs = parse_attrs(&new[8])?;
+    let old_by_attnum: std::collections::BTreeMap<i16, &(i16, String, u32, i32)> =
+        old_attrs.iter().map(|a| (a.0, a)).collect();
+    let new_by_attnum: std::collections::BTreeMap<i16, &(i16, String, u32, i32)> =
+        new_attrs.iter().map(|a| (a.0, a)).collect();
+    let max_old_attnum = old_attrs.iter().map(|a| a.0).max().unwrap_or(0);
+
+    for &pk_att in &pk_attnums {
+        let Some(old_col) = old_by_attnum.get(&pk_att) else {
+            bail!(PgError::new(
+                "primary key column missing from saved contract, resnapshot required"
+            ));
+        };
+        let Some(new_col) = new_by_attnum.get(&pk_att) else {
+            bail!(PgError::new(
+                "primary key column dropped or altered, resnapshot required"
+            ));
+        };
+        ensure!(
+            old_col.2 == new_col.2 && old_col.3 == new_col.3,
+            PgError::new(format!(
+                "primary key column '{}' type changed, resnapshot required",
+                new_col.1
+            ))
+        );
+    }
+    for (attnum, name, new_oid, new_typmod) in &new_attrs {
+        if let Some(old_col) = old_by_attnum.get(attnum) {
+            ensure!(
+                crate::safe_type_evolution(old_col.2, old_col.3, *new_oid, *new_typmod)?,
+                PgError::new(format!(
+                    "incompatible column type change on '{name}' (OID {} -> {}), resnapshot required",
+                    old_col.2, new_oid
+                ))
+            );
+        } else {
+            ensure!(
+                *attnum > max_old_attnum && !pk_attnums.contains(attnum),
+                PgError::new(format!(
+                    "unsafe column attribute change on '{name}', resnapshot required"
+                ))
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an incoming `pgoutput` wire [`Relation`] against authoritative live
+/// PostgreSQL catalog metadata (`pg_attribute`, `attmissingval`, `relfilenode`),
+/// proving `pg_attnum` identity and non-volatile `initial_default` values.
+pub fn resolve_wire_relation(
+    wire: &Relation,
+    current: &Relation,
+    catalog: &CatalogRelationInfo,
+) -> Result<Relation> {
+    ensure!(
+        catalog.relid == wire.id,
+        PgError::new("source table OID mismatch during catalog resolution, resnapshot required")
+    );
+    ensure!(
+        matches!(wire.identity, b'd' | b'f'),
+        PgError::new("unsupported replica identity, resnapshot required")
+    );
+    let current_uses_attnum =
+        !current.columns.is_empty() && current.columns.iter().all(|c| c.attnum > 0);
+    let relfilenode_changed = current
+        .relfilenode
+        .is_some_and(|prev| prev != catalog.relfilenode);
+
+    let mut columns = Vec::with_capacity(wire.columns.len());
+    let mut last_attnum: i16 = 0;
+    for wire_col in &wire.columns {
+        let cat_col = catalog
+            .columns
+            .iter()
+            .find(|c| c.name == wire_col.name)
+            .ok_or_raise(|| {
+                PgError::new(format!(
+                    "column '{}' from replication stream no longer matches live catalog (concurrent drop/rename ahead of stream), resnapshot required",
+                    wire_col.name
+                ))
+            })?;
+        ensure!(
+            cat_col.attnum > last_attnum,
+            PgError::new(format!(
+                "non-monotonic pg_attnum ordering for column '{}', resnapshot required",
+                wire_col.name
+            ))
+        );
+        last_attnum = cat_col.attnum;
+        ensure!(
+            crate::safe_type_evolution(wire_col.oid, wire_col.typmod, cat_col.oid, cat_col.typmod)?,
+            PgError::new(format!(
+                "incompatible live catalog type for column '{}' (stream OID {} vs catalog OID {}), resnapshot required",
+                wire_col.name, wire_col.oid, cat_col.oid
+            ))
+        );
+        let is_existing = if current_uses_attnum {
+            current.columns.iter().any(|o| o.attnum == cat_col.attnum)
+        } else {
+            current.columns.iter().any(|o| o.name == wire_col.name)
+        };
+        let initial_default = if is_existing {
+            None
+        } else if cat_col.has_missing {
+            match &cat_col.missing_val_text {
+                Some(text) => {
+                    let parsed = wire_col.value(&Datum::Text(text.clone())).or_raise(|| {
+                        PgError::new(format!(
+                            "failed to decode initial default for added column '{}', resnapshot required",
+                            wire_col.name
+                        ))
+                    })?;
+                    if parsed == PgValue::Null {
+                        None
+                    } else {
+                        Some(crate::ColumnDefault(parsed))
+                    }
+                }
+                None => None,
+            }
+        } else {
+            if cat_col.has_default && (cat_col.not_null || relfilenode_changed) {
+                bail!(PgError::new(format!(
+                    "column '{}' was added with a volatile or table-rewriting default; manual resnapshot required",
+                    wire_col.name
+                )));
+            }
+            None
+        };
+        columns.push(Column {
+            name: wire_col.name.clone(),
+            oid: wire_col.oid,
+            typmod: wire_col.typmod,
+            key: cat_col.key,
+            id: 0,
+            attnum: cat_col.attnum,
+            initial_default,
+        });
+    }
+    Ok(Relation {
+        id: wire.id,
+        namespace: wire.namespace.clone(),
+        name: wire.name.clone(),
+        identity: wire.identity,
+        columns,
+        attnum_field_ids: current.attnum_field_ids.clone(),
+        relfilenode: Some(catalog.relfilenode),
+    })
+}
+
+/// Validate live PostgreSQL catalog state against the last checkpointed
+/// [`Relation`] on startup or reconnect. Catches offline destructive DDL
+/// (such as narrowing a previously widened column `int2 -> int8 -> int4` or
+/// adding a volatile-default column) before replication resumes.
+pub fn validate_live_catalog_against_relation(
+    current: &Relation,
+    catalog: &CatalogRelationInfo,
+) -> Result<()> {
+    ensure!(
+        catalog.relid == current.id && matches!(catalog.identity, b'd' | b'f'),
+        PgError::new("source table identity or replica identity changed, resnapshot required")
+    );
+    let current_uses_attnum =
+        !current.columns.is_empty() && current.columns.iter().all(|c| c.attnum > 0);
+    if current_uses_attnum {
+        let old_pks: Vec<(i16, u32, i32)> = current
+            .columns
+            .iter()
+            .filter(|c| c.key)
+            .map(|c| (c.attnum, c.oid, c.typmod))
+            .collect();
+        let new_pks: Vec<(i16, u32, i32)> = catalog
+            .columns
+            .iter()
+            .filter(|c| c.key)
+            .map(|c| (c.attnum, c.oid, c.typmod))
+            .collect();
+        ensure!(
+            old_pks == new_pks,
+            PgError::new("primary key change requires resnapshot")
+        );
+        let relfilenode_changed = current
+            .relfilenode
+            .is_some_and(|prev| prev != catalog.relfilenode);
+        for cat_col in &catalog.columns {
+            if let Some(old_col) = current.columns.iter().find(|c| c.attnum == cat_col.attnum) {
+                ensure!(
+                    crate::safe_type_evolution(
+                        old_col.oid,
+                        old_col.typmod,
+                        cat_col.oid,
+                        cat_col.typmod
+                    )?,
+                    PgError::new(format!(
+                        "incompatible type change for column '{}' (OID {} -> {}), resnapshot required",
+                        cat_col.name, old_col.oid, cat_col.oid
+                    ))
+                );
+            } else {
+                ensure!(
+                    !current.attnum_field_ids.contains_key(&cat_col.attnum),
+                    PgError::new(format!(
+                        "reused dropped pg_attnum {} for column '{}', resnapshot required",
+                        cat_col.attnum, cat_col.name
+                    ))
+                );
+                if cat_col.has_default
+                    && !cat_col.has_missing
+                    && (cat_col.not_null || relfilenode_changed)
+                {
+                    bail!(PgError::new(format!(
+                        "column '{}' was added with a volatile or table-rewriting default; manual resnapshot required",
+                        cat_col.name
+                    )));
+                }
+            }
+        }
+    } else {
+        let old_pks: Vec<(&str, u32, i32)> = current
+            .columns
+            .iter()
+            .filter(|c| c.key)
+            .map(|c| (c.name.as_str(), c.oid, c.typmod))
+            .collect();
+        let new_pks: Vec<(&str, u32, i32)> = catalog
+            .columns
+            .iter()
+            .filter(|c| c.key)
+            .map(|c| (c.name.as_str(), c.oid, c.typmod))
+            .collect();
+        ensure!(
+            old_pks == new_pks,
+            PgError::new("primary key change requires resnapshot")
+        );
+        for cat_col in &catalog.columns {
+            if let Some(old_col) = current.columns.iter().find(|c| c.name == cat_col.name) {
+                ensure!(
+                    crate::safe_type_evolution(
+                        old_col.oid,
+                        old_col.typmod,
+                        cat_col.oid,
+                        cat_col.typmod
+                    )?,
+                    PgError::new(format!(
+                        "incompatible type change for column '{}' (OID {} -> {}), resnapshot required",
+                        cat_col.name, old_col.oid, cat_col.oid
+                    ))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // Reserve the SQL driver's row buffers, table selection and parameter
 // encoding once for the lifetime of the writer. One row describes one
 // PostgreSQL relation (at most 1600 columns, 63-byte identifiers).
@@ -275,15 +730,39 @@ async fn verify_contract(
     s: &Source,
     expected: Option<&Attributes>,
 ) -> Result<()> {
+    verify_contract_mode(client, s, expected, false).await
+}
+
+async fn verify_contract_mode(
+    client: &tokio_postgres::Client,
+    s: &Source,
+    expected: Option<&Attributes>,
+    allow_evolution: bool,
+) -> Result<()> {
     let mut prior = expected.map(|attrs| attrs.iter());
     contract(client, s, |name, _, evidence| {
         if let Some(rows) = &mut prior {
+            let Some((k, v)) = rows.next() else {
+                bail!(PgError::new(
+                    "Mode B attribute or publication identity changed, resnapshot required"
+                ));
+            };
             ensure!(
-                rows.next().is_some_and(|(k, v)| k == name && v == evidence),
+                k == name,
                 PgError::new(
                     "Mode B attribute or publication identity changed, resnapshot required"
                 )
             );
+            if allow_evolution {
+                contract_evidence_compatible(v, evidence)?;
+            } else {
+                ensure!(
+                    v == evidence,
+                    PgError::new(
+                        "Mode B attribute or publication identity changed, resnapshot required"
+                    )
+                );
+            }
         }
         Ok(())
     })
@@ -920,15 +1399,15 @@ impl Replication {
     ) -> Result<(Relation, Vec<PgTuple>)> {
         let s = &self.source;
         let table = format!("\"{}\".\"{}\"", s.namespace, name);
-        let cols=client.query("SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod,
+        let cols=client.query("SELECT a.attrelid, pg_relation_filenode(a.attrelid), a.attnum, a.attname, a.atttypid, a.atttypmod,
           EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
           FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",&[&table]).await
           .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
+        let first = cols
+            .first()
+            .ok_or_raise(|| PgError::new("missing source table"))?;
         let rel = Relation {
-            id: cols
-                .first()
-                .ok_or_raise(|| PgError::new("missing source table"))?
-                .get(0),
+            id: first.get(0),
             namespace: s.namespace.clone(),
             name,
             identity: b'd',
@@ -936,13 +1415,17 @@ impl Replication {
                 .iter()
                 .enumerate()
                 .map(|(i, r)| Column {
-                    name: r.get(1),
-                    oid: r.get(2),
-                    typmod: r.get(3),
-                    key: r.get(4),
+                    name: r.get(3),
+                    oid: r.get(4),
+                    typmod: r.get(5),
+                    key: r.get(6),
                     id: i as i32 + 1,
+                    attnum: r.get(2),
+                    initial_default: None,
                 })
                 .collect(),
+            attnum_field_ids: std::collections::BTreeMap::new(),
+            relfilenode: Some(first.get(1)),
         };
         ensure!(
             rel.columns.iter().any(|c| c.key),
@@ -1159,18 +1642,18 @@ impl Replication {
         let table = format!("\"{}\".\"{}\"", s.namespace, name);
         let cols = client
             .query(
-                "SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod,
+                "SELECT a.attrelid, pg_relation_filenode(a.attrelid), a.attnum, a.attname, a.atttypid, a.atttypmod,
                   EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
                   FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",
                 &[&table],
             )
             .await
             .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
+        let first = cols
+            .first()
+            .ok_or_raise(|| PgError::new("missing source table"))?;
         let rel = Relation {
-            id: cols
-                .first()
-                .ok_or_raise(|| PgError::new("missing source table"))?
-                .get(0),
+            id: first.get(0),
             namespace: s.namespace.clone(),
             name,
             identity: b'd',
@@ -1178,13 +1661,17 @@ impl Replication {
                 .iter()
                 .enumerate()
                 .map(|(i, r)| Column {
-                    name: r.get(1),
-                    oid: r.get(2),
-                    typmod: r.get(3),
-                    key: r.get(4),
+                    name: r.get(3),
+                    oid: r.get(4),
+                    typmod: r.get(5),
+                    key: r.get(6),
                     id: i as i32 + 1,
+                    attnum: r.get(2),
+                    initial_default: None,
                 })
                 .collect(),
+            attnum_field_ids: std::collections::BTreeMap::new(),
+            relfilenode: Some(first.get(1)),
         };
         ensure!(
             rel.columns.iter().any(|c| c.key),
@@ -1519,6 +2006,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 1,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -1526,8 +2015,12 @@ mod tests {
                     oid: 17,
                     typmod: -1,
                     key: false,
+                    attnum: 2,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: std::collections::BTreeMap::new(),
+            relfilenode: None,
         };
         // Build a synthetic binary COPY stream totaling >136 MiB of decoded payload
         // (past the old 128 MiB full-table COPY cap), delivered in 64 KiB row chunks.

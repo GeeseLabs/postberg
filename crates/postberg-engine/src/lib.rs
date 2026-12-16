@@ -446,6 +446,9 @@ impl Coordinator {
     pub fn relation(&self) -> &Relation {
         &self.relation
     }
+    pub fn schema_dirty(&self) -> bool {
+        self.dirty
+    }
     pub fn index_metrics(&self) -> Option<postberg_index::IndexMetrics> {
         self.index.metrics()
     }
@@ -595,15 +598,22 @@ impl Coordinator {
         let mut next = self.state.clone();
         let rel = schema::evolve(&mut next, rel)?;
         if self.relation != rel {
-            ensure!(
-                self.buffer.is_empty() && self.publication.frozen.is_empty(),
-                EngineError::new("schema change inside a nonempty window")
-            );
+            let schema_changed = self.relation.columns != rel.columns
+                || self.relation.attnum_field_ids != rel.attnum_field_ids;
+            if schema_changed {
+                ensure!(
+                    self.publication.frozen.is_empty(),
+                    EngineError::new("schema change while a prior publication batch is in flight")
+                );
+                if !self.buffer.is_empty() {
+                    self.buffer.project_rows(&self.relation, &rel)?;
+                }
+                self.dirty = true;
+                self.active = None;
+            }
             self.resident = Self::reserve_state(&next, &rel)?;
             self.state = next;
             self.relation = rel;
-            self.dirty = true;
-            self.active = None;
         }
         Ok(())
     }
@@ -621,22 +631,32 @@ impl Coordinator {
         let id = self.relation.id;
         match event {
             Event::Relation(mut r) if r.id == id => {
-                // Mode B has no historical default or attribute-incarnation
-                // proof. Permit only an unchanged wire signature.
-                if r.identity == b'f' {
-                    for (c, old) in r.columns.iter_mut().zip(&self.relation.columns) {
-                        c.key = old.key;
+                // Catalog-resolved relations carry authoritative pg_attnum (> 0)
+                // and validated initial_default metadata, so they evolve safely.
+                // Raw unresolved wire relations (attnum == 0) have no incarnation
+                // or default proof and permit only an unchanged wire signature.
+                if !r.columns.is_empty() && r.columns.iter().all(|c| c.attnum > 0) {
+                    self.evolve(r)?;
+                } else {
+                    if r.identity == b'f' {
+                        for (c, old) in r.columns.iter_mut().zip(&self.relation.columns) {
+                            c.key = old.key;
+                        }
                     }
+                    for (c, old) in r.columns.iter_mut().zip(&self.relation.columns) {
+                        c.id = old.id;
+                        c.attnum = old.attnum;
+                        c.initial_default = old.initial_default.clone();
+                    }
+                    r.attnum_field_ids = self.relation.attnum_field_ids.clone();
+                    r.relfilenode = self.relation.relfilenode;
+                    let mut prior = self.relation.clone();
+                    prior.identity = r.identity;
+                    ensure!(
+                        r == prior && matches!(r.identity, b'd' | b'f'),
+                        EngineError::new("unproven DDL or identity change requires resnapshot")
+                    );
                 }
-                for (c, old) in r.columns.iter_mut().zip(&self.relation.columns) {
-                    c.id = old.id;
-                }
-                let mut prior = self.relation.clone();
-                prior.identity = r.identity;
-                ensure!(
-                    r == prior && matches!(r.identity, b'd' | b'f'),
-                    EngineError::new("unproven DDL or identity change requires resnapshot")
-                );
             }
             Event::Insert { rel, new } if rel == id => {
                 self.insert(self.relation.values(&new).map_err(from_exn)?)?

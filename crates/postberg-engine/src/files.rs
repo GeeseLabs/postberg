@@ -1169,7 +1169,11 @@ fn shared_puffin_get_and_footer_counts() -> Result<()> {
                 oid: 25,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             }],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let mut s = State {
             version: 3,

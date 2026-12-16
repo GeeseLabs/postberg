@@ -666,8 +666,8 @@ list_delete_granted = true
             assert noisy.poll() is None
             noisy.wait(timeout=10)
             before = table("bootstrap")["metadata"]["current-snapshot-id"]
-            sql("ALTER TABLE bootstrap DROP COLUMN payload; ALTER TABLE bootstrap ADD COLUMN payload text; "
-                "INSERT INTO bootstrap VALUES(2,'second','new incarnation')")
+            sql("ALTER TABLE bootstrap ALTER COLUMN id TYPE text; "
+                "INSERT INTO bootstrap VALUES('2','second','incompatible pk rewrite')")
             assert writer.wait(timeout=15) != 0
             assert table("bootstrap")["metadata"]["current-snapshot-id"] == before
             configure(5)

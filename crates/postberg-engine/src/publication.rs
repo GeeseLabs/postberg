@@ -1781,7 +1781,9 @@ impl Coordinator {
         ensure!(
             proof.table_binding_id == self.binding_id()
                 && proof.min_lsn > self.ack
-                && proof.generation == (self.state.epoch, self.state.reset_generation),
+                && (proof.generation == (self.state.epoch, self.state.reset_generation)
+                    || (proof.generation.0 < self.state.epoch
+                        && proof.generation.1 == self.state.reset_generation)),
             EngineError::new("deferred proof does not match the published generation")
         );
         // Preserve a separate predecessor proof across a reset.
@@ -1926,7 +1928,7 @@ impl Coordinator {
         self.ack = worker.ack;
         self.state = worker.state;
         self.resident = worker.resident;
-        if !self.truncate {
+        if !self.truncate && !self.dirty {
             self.active = worker.active;
         }
         Ok(())
@@ -1968,7 +1970,11 @@ fn truncate_releases_removed_descriptors_on_install() -> Result<()> {
                 oid: 23,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             }],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         }),
         "slot",
         3,

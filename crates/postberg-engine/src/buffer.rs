@@ -683,6 +683,73 @@ impl MemTable {
         }
         Ok(())
     }
+    pub fn project_rows(
+        &mut self,
+        old: &Relation,
+        new: &Relation,
+        spool: Option<&(SpillPool, usize)>,
+    ) -> Result<(usize, usize)> {
+        let project_entry = |entry: &mut Entry| -> Result<usize> {
+            match &mut entry.op {
+                Some(Mutation::Insert(row) | Mutation::Update(row)) => {
+                    *row = new.project_tuple(old, row).map_err(from_exn)?;
+                    Ok(row_bytes(row))
+                }
+                _ => Ok(0),
+            }
+        };
+        let entry_mem = |key: &EncodedPk, entry: &Entry| -> usize {
+            key.0.len()
+                + 256
+                + entry
+                    .op
+                    .as_ref()
+                    .and_then(Mutation::row)
+                    .map_or(0, row_bytes)
+                + entry.seqs.capacity() * 8
+        };
+        let mut largest = 0usize;
+        let mut payload = 0usize;
+        if self.spill.is_none() {
+            let mut total = 0usize;
+            for (k, entry) in &mut self.hot {
+                let sz = project_entry(entry)?;
+                largest = largest.max(sz);
+                payload = payload.saturating_add(sz);
+                total = total.saturating_add(entry_mem(k, entry));
+            }
+            if total > self.credits.bytes() {
+                self.credits.grow(total - self.credits.bytes())?;
+            } else if total < self.credits.bytes() {
+                drop(self.credits.split(self.credits.bytes() - total)?);
+            }
+            self.bytes = total;
+            return Ok((largest, payload));
+        }
+        let (pool, threshold) = spool.ok_or_raise(|| EngineError::new("missing spill pool"))?;
+        if !self.hot.is_empty() {
+            self.spill(pool)?;
+        }
+        let mut next = MemTable::default();
+        self.visit(None, |k, mut entry| {
+            let sz = project_entry(&mut entry)?;
+            largest = largest.max(sz);
+            payload = payload.saturating_add(sz);
+            let mem = entry_mem(&k, &entry);
+            next.credits.grow(mem)?;
+            next.bytes = next.bytes.saturating_add(mem);
+            next.hot.insert(k, entry);
+            if next.bytes >= *threshold {
+                next.spill(pool)?;
+            }
+            Ok(())
+        })?;
+        if !next.hot.is_empty() {
+            next.spill(pool)?;
+        }
+        *self = next;
+        Ok((largest, payload))
+    }
     pub fn consolidated(
         &self,
         lease: &crate::Credits,
@@ -725,6 +792,9 @@ impl crate::Coordinator {
     // Spooling must not reject an aborted or already durable transaction.
     // An unresolved key is conservatively charged at the maximum PK width.
     pub fn index_entry_bound(&self, tuple: &postberg_pg::Tuple) -> usize {
+        if tuple.len() != self.relation().columns.len() {
+            return crate::index_entry_bytes(MAX_KEY_BYTES);
+        }
         let pk = self
             .relation()
             .columns
@@ -773,6 +843,17 @@ impl Window {
             && self.tx.spill.is_none()
             && self.active.hot.is_empty()
             && self.active.spill.is_none()
+    }
+    pub fn project_rows(&mut self, old: &Relation, new: &Relation) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let spool = self.spool.clone();
+        let (l1, p1) = self.active.project_rows(old, new, spool.as_ref())?;
+        let (l2, p2) = self.tx.project_rows(old, new, spool.as_ref())?;
+        self.largest = self.largest.max(l1.max(l2));
+        self.payload = self.payload.max(p1.saturating_add(p2));
+        Ok(())
     }
     pub fn begin(&mut self, seq: u64, end: u64) {
         self.seq = seq;

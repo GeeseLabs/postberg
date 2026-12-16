@@ -55,6 +55,7 @@ struct Spool {
     file: Option<BufWriter<File>>,
     aborted: BTreeSet<u32>,
     truncates: BTreeMap<u32, BTreeSet<u32>>,
+    relations: BTreeMap<u32, BTreeSet<u32>>,
     index_bytes: BTreeMap<u32, usize>,
     count: u64,
     max_len: usize,
@@ -73,6 +74,7 @@ impl Spool {
             file: None,
             aborted: BTreeSet::new(),
             truncates: BTreeMap::new(),
+            relations: BTreeMap::new(),
             index_bytes: BTreeMap::new(),
             count: 0,
             max_len: 0,
@@ -112,7 +114,10 @@ impl Spool {
                 }
                 count(rel, &new);
             }
-            Event::Relation(_) => self.rel_epoch += 1,
+            Event::Relation(ref rel) => {
+                self.rel_epoch += 1;
+                self.relations.entry(subxid).or_default().insert(rel.id);
+            }
             Event::Truncate { relations, .. } => {
                 if self.bookkeeping_credits.is_none() {
                     self.bookkeeping_credits =
@@ -185,7 +190,13 @@ impl Spool {
                 .filter(|(sub, _)| !self.aborted.contains(sub))
                 .flat_map(|(_, ids)| ids)
                 .collect();
-            changes.begin(end, truncates, self.index_bytes)?;
+            let relations = self
+                .relations
+                .into_iter()
+                .filter(|(sub, _)| !self.aborted.contains(sub))
+                .flat_map(|(_, ids)| ids)
+                .collect();
+            changes.begin(end, truncates, relations, self.index_bytes)?;
         }
         let mut input: Box<dyn Read> = if let Some(mut f) = self.file.take() {
             f.rewind().map_err(failure)?;
@@ -256,6 +267,7 @@ pub trait CommittedChanges {
         &mut self,
         _end: u64,
         _truncates: BTreeSet<u32>,
+        _relations: BTreeSet<u32>,
         _index_bytes: BTreeMap<u32, usize>,
     ) -> Result<()> {
         Ok(())

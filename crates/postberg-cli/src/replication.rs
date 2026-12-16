@@ -217,8 +217,13 @@ type AdmissionGate = Box<dyn FnOnce(usize) -> postberg_engine::Result<()> + Send
 #[cfg(test)]
 type ReplayGate = Box<dyn FnOnce(usize) -> Result<()> + Send>;
 
+type RelationResolver = Box<
+    dyn Fn(&postberg_pg::Relation, &postberg_pg::Relation) -> Result<postberg_pg::Relation> + Send,
+>;
+
 pub struct ReplicationLoop {
     verify: Box<dyn Fn() -> Result<()> + Send>,
+    resolve_relation: RelationResolver,
     tables: Vec<Table>,
     routes: HashMap<u32, usize>,
     sequencer: Sequencer,
@@ -377,6 +382,12 @@ pub(crate) fn classify_pg_transport(err: exn::Exn<postberg_pg::PgError>) -> exn:
         "incompatible or active replication slot",
         "checkpoint regressed",
         "mode b attribute or publication identity changed",
+        "requires resnapshot",
+        "primary key change",
+        "incompatible type change",
+        "volatile or table-rewriting default",
+        "source contract or publication identity changed",
+        "publication or table identity changed",
         "missing pgoutput replication slot",
         "unsupported postgresql version",
     ];
@@ -499,6 +510,7 @@ impl CommittedChanges for &mut ReplicationLoop {
         &mut self,
         end: u64,
         truncates: BTreeSet<u32>,
+        relations: BTreeSet<u32>,
         index_bytes: BTreeMap<u32, usize>,
     ) -> Result<()> {
         ensure!(
@@ -506,7 +518,8 @@ impl CommittedChanges for &mut ReplicationLoop {
             CliError::new("non-monotonic transaction end")
         );
         // Replay destructively takes active entries on the first mutation.
-        // Drain the entire prior prefix here, before touching any table.
+        // Drain the entire prior prefix here, before touching any table or
+        // applying a schema-epoch Relation boundary.
         let overflow = index_bytes.iter().any(|(oid, bytes)| {
             self.routes.get(oid).is_some_and(|&i| {
                 let table = &self.tables[i];
@@ -515,7 +528,12 @@ impl CommittedChanges for &mut ReplicationLoop {
                     && table.coordinator.would_exceed_index(*bytes)
             })
         });
-        if overflow || truncates.iter().any(|oid| self.routes.contains_key(oid)) {
+        let relation_boundary = relations.iter().any(|oid| self.routes.contains_key(oid))
+            && (self.inflight.is_some() || self.first_dirty_at.is_some());
+        if overflow
+            || relation_boundary
+            || truncates.iter().any(|oid| self.routes.contains_key(oid))
+        {
             self.flush()?;
         }
         Ok(())
@@ -585,6 +603,15 @@ impl CommittedChanges for &mut ReplicationLoop {
             return Ok(());
         }
         let relation = matches!(event, Event::Relation(_));
+        let event = if let Event::Relation(wire_rel) = event {
+            let resolved = (self.resolve_relation)(&wire_rel, table.coordinator.relation())?;
+            if resolved.columns != table.coordinator.relation().columns {
+                table.shutdown_worker();
+            }
+            Event::Relation(resolved)
+        } else {
+            event
+        };
         if table.dirty_at != Some(end) && !relation {
             table
                 .coordinator
@@ -613,6 +640,14 @@ impl CommittedChanges for &mut ReplicationLoop {
             self.peak_overlay_bytes = self.peak_overlay_bytes.max(self.overlay_bytes);
         }
         if relation {
+            if table.coordinator.schema_dirty() {
+                if table.dirty_at != Some(end) {
+                    table
+                        .coordinator
+                        .begin_commit(self.sequencer.commit_seq + 1, end);
+                }
+                table.dirty_at = Some(end);
+            }
             return Ok(());
         }
         table.dirty_at = Some(end);
@@ -694,6 +729,7 @@ impl ReplicationLoop {
         );
         Ok(Self {
             verify: Box::new(verify),
+            resolve_relation: Box::new(|wire, _| Ok(wire.clone())),
             tables,
             routes,
             checkpoint,
@@ -766,6 +802,19 @@ impl ReplicationLoop {
 
     pub fn with_reload_rx(mut self, rx: std::sync::mpsc::Receiver<Vec<String>>) -> Self {
         self.reload_rx = Some(rx);
+        self
+    }
+
+    pub fn with_relation_resolver(
+        mut self,
+        resolver: impl Fn(
+            &postberg_pg::Relation,
+            &postberg_pg::Relation,
+        ) -> Result<postberg_pg::Relation>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.resolve_relation = Box::new(resolver);
         self
     }
 
@@ -1666,7 +1715,11 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 }],
+                attnum_field_ids: Default::default(),
+                relfilenode: None,
             }),
             "slot",
             3,
@@ -2163,6 +2216,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -2170,8 +2225,12 @@ mod tests {
                     oid,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         }
     }
     // These fixtures share the production credit pool. Run the jumbo rows
@@ -2508,7 +2567,11 @@ mod tests {
                 oid: 23,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             }],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let cat = Arc::new(LocalFsCatalog::new(dir.path().join("items"))?);
         let cp = checkpoint(dir.path())?;
@@ -5135,6 +5198,8 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -5142,8 +5207,12 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let mut c = Coordinator::open(
             cat.clone(),
@@ -5627,7 +5696,11 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 }],
+                attnum_field_ids: Default::default(),
+                relfilenode: None,
             }),
             "slot",
             3,
@@ -5957,6 +6030,205 @@ mod tests {
         );
         assert!(w.removed_tables.contains("beta"));
         assert!(w.pending_added_tables.contains("beta"));
+        Ok(())
+    }
+
+    #[test]
+    fn online_ddl_flushes_prior_epoch_and_rejects_destructive_ddl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp = checkpoint(dir.path())?;
+        let config = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(0),
+            flush_interval_ms: Some(60_000),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(config.spool_dir.as_ref().unwrap())?;
+        let cat = Arc::new(postberg_iceberg::LocalFsCatalog::new(
+            dir.path().join("table"),
+        )?);
+        let idx = Arc::new(postberg_index::InMemoryPkIndex::default());
+        let init = postberg_pg::Relation {
+            id: 1,
+            namespace: "public".into(),
+            name: "alpha".into(),
+            identity: b'd',
+            columns: vec![
+                postberg_pg::Column {
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    id: 1,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                postberg_pg::Column {
+                    name: "name".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                    id: 2,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: BTreeMap::new(),
+            relfilenode: Some(500),
+        };
+        let binding = postberg_engine::checkpoint::Binding {
+            source_relation_incarnation: postberg_engine::checkpoint::SourceRelationIncarnation {
+                source_system_id: "sys".into(),
+                database_oid: 2,
+                table_oid: 1,
+                topology_generation: 1,
+            },
+            membership_epoch: 1,
+            destination_catalog_id: "local".into(),
+            table_uuid: String::new(),
+            target_ref: "main".into(),
+            destination_generation: 1,
+            activation_id: "act".into(),
+        };
+        let mut coord = postberg_engine::Coordinator::open_managed(
+            cat.clone(),
+            idx,
+            Some(init),
+            "slot",
+            3,
+            cp.clone(),
+            binding,
+        )?;
+        coord.insert(vec![
+            postberg_pg::PgValue::I32(1),
+            postberg_pg::PgValue::Text("boot".into()),
+        ])?;
+        coord.flush(10, Crash::None)?;
+        cp.checkpoint_only(
+            10,
+            BTreeMap::from([(coord.binding_id(), coord.published_batch_id())]),
+        )?;
+
+        let mut w =
+            ReplicationLoop::new(vec![coord], &config)?.with_relation_resolver(|wire, current| {
+                // Simulate authoritative pg_attribute resolution:
+                // - id -> attnum 1 (PK)
+                // - title -> attnum 2 (RENAME name -> title, preserves field_id 2!)
+                // - status -> attnum 3 (ADD COLUMN DEFAULT 'active')
+                let mut resolved = wire.clone();
+                for col in &mut resolved.columns {
+                    match col.name.as_str() {
+                        "id" => {
+                            col.attnum = 1;
+                            col.key = true;
+                        }
+                        "title" => {
+                            col.attnum = 2;
+                            col.key = false;
+                        }
+                        "status" => {
+                            col.attnum = 3;
+                            col.key = false;
+                            col.initial_default = Some(postberg_pg::ColumnDefault(
+                                postberg_pg::PgValue::Text("active".into()),
+                            ));
+                        }
+                        _ => {
+                            col.attnum = 4;
+                        }
+                    }
+                }
+                resolved.attnum_field_ids = current.attnum_field_ids.clone();
+                resolved.relfilenode = current.relfilenode;
+                Ok(resolved)
+            });
+        let mut tx = Transactions::default();
+
+        // Tx1 (LSN 20): buffer an Epoch-0 insert (NOT flushed yet due to 60s flush_interval_ms).
+        let ins_epoch0 = b"I\0\0\0\x01N\0\x02t\0\0\0\x012t\0\0\0\x04old2";
+        for frame in [&begin()[..], &ins_epoch0[..], &commit(20)] {
+            w.accept(&mut tx, frame)?;
+        }
+        assert_eq!(w.acked_lsn(), 10);
+
+        // Tx2 (LSN 30): online DDL Relation (RENAME name->title + ADD status DEFAULT 'active') +
+        // Insert. ReplicationLoop::begin MUST automatically flush Tx1 under Epoch 0 first!
+        let mut rel_frame = vec![b'R'];
+        rel_frame.extend_from_slice(&1u32.to_be_bytes());
+        rel_frame.extend_from_slice(b"public\0alpha\0");
+        rel_frame.push(b'd');
+        rel_frame.extend_from_slice(&3u16.to_be_bytes());
+        for (k, name, oid) in [
+            (1u8, b"id\0".as_slice(), 23u32),
+            (0, b"title\0", 25),
+            (0, b"status\0", 25),
+        ] {
+            rel_frame.push(k);
+            rel_frame.extend_from_slice(name);
+            rel_frame.extend_from_slice(&oid.to_be_bytes());
+            rel_frame.extend_from_slice(&(-1i32).to_be_bytes());
+        }
+        let ins_epoch1 = b"I\0\0\0\x01N\0\x03t\0\0\0\x013t\0\0\0\x04new3t\0\0\0\x03vip";
+        for frame in [&begin()[..], &rel_frame[..], &ins_epoch1[..], &commit(30)] {
+            w.accept(&mut tx, frame)?;
+        }
+        // Tx1 was auto-flushed at boundary; schema_dirty forces immediate remaining()==0.
+        assert_eq!(w.acked_lsn(), 20);
+        assert_eq!(w.remaining(), Some(Duration::ZERO));
+        w.flush()?;
+        assert_eq!(w.acked_lsn(), 30);
+
+        let coord = &w.tables[0].coordinator;
+        assert_eq!(coord.state().epoch, 1);
+        assert_eq!(coord.relation().columns[1].name, "title");
+        assert_eq!(coord.relation().columns[1].id, 2);
+        assert_eq!(coord.relation().columns[2].name, "status");
+        assert_eq!(coord.relation().columns[2].id, 3);
+        let live = coord.live()?;
+        assert_eq!(
+            live[&postberg_index::EncodedPk::default().i32(1)],
+            vec![
+                postberg_pg::PgValue::I32(1),
+                postberg_pg::PgValue::Text("boot".into()),
+                postberg_pg::PgValue::Text("active".into()),
+            ]
+        );
+        assert_eq!(
+            live[&postberg_index::EncodedPk::default().i32(2)],
+            vec![
+                postberg_pg::PgValue::I32(2),
+                postberg_pg::PgValue::Text("old2".into()),
+                postberg_pg::PgValue::Text("active".into()),
+            ]
+        );
+        assert_eq!(
+            live[&postberg_index::EncodedPk::default().i32(3)],
+            vec![
+                postberg_pg::PgValue::I32(3),
+                postberg_pg::PgValue::Text("new3".into()),
+                postberg_pg::PgValue::Text("vip".into()),
+            ]
+        );
+
+        // Tx3 (LSN 40): destructive PK type change (id int4 -> int8) MUST fail closed!
+        let mut bad_rel = vec![b'R'];
+        bad_rel.extend_from_slice(&1u32.to_be_bytes());
+        bad_rel.extend_from_slice(b"public\0alpha\0");
+        bad_rel.push(b'd');
+        bad_rel.extend_from_slice(&1u16.to_be_bytes());
+        bad_rel.push(1);
+        bad_rel.extend_from_slice(b"id\0");
+        bad_rel.extend_from_slice(&20u32.to_be_bytes());
+        bad_rel.extend_from_slice(&(-1i32).to_be_bytes());
+        w.accept(&mut tx, &begin())?;
+        w.accept(&mut tx, &bad_rel)?;
+        let err = w.accept(&mut tx, &commit(40)).unwrap_err();
+        assert!(
+            !is_transient_pg_disconnect(&err),
+            "destructive DDL must never trigger transient reconnect: {err}"
+        );
+        assert_eq!(w.acked_lsn(), 30);
         Ok(())
     }
 }
