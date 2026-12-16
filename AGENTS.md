@@ -7,14 +7,14 @@
 - **Single-Process, Zero External Coordination**: Never introduce Kafka, Flink, or an external state database. Durable commit state lives in Iceberg snapshots plus conditional-write (`If-Match` / `If-None-Match`) `CheckpointRoot` objects; local disk (`directory` / `spool_dir`) holds only rebuildable state.
 - **Converge Shared Foundations**:
   - Migrate `postberg-iceberg` onto shared `GeeseLabs/goose-iceberg` rather than expanding parallel Iceberg / S3 client code.
-  - Align error handling and time crates with GooseDB conventions (`anyhow` -> `exn`, `chrono` -> `jiff`).
-  - Plan replacement of generic `fjall` KV with a dedicated WAL-less SST index (`postberg-index`) tuned for Postberg's checkpoint-bound workload.
+  - Keep error handling on `exn` and time handling on `jiff` across all crates (never add `anyhow` or `chrono`).
+  - Keep local primary-key indexing and spill storage on the native WAL-less SST engine (`postberg-index`: `LsmPkIndex` and `SpillStore`); do not reintroduce generic external KV stores.
 - **Bounded Resources**: Large transactions, compaction remapping, and local index maintenance must enforce hard memory/disk hysteresis caps and never OOM or starve source WAL feedback.
 
 ## Toolchain & Crate Conventions
 
 - Edition `2024`, MSRV `1.98` (`resolver = "3"`), workspace lints enforced (`unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, `allow_attributes_without_reason = "deny"`, `dbg_macro = "deny"`, `disallowed_methods/types = "deny"`).
-- Do not add new `chrono` or `tokio::sync::*` usages; prefer `jiff` and migrate existing calls as part of dependency convergence.
+- Do not add `chrono`, `anyhow`, or new `tokio::sync::*` usages; use `jiff` and `exn`, and migrate remaining `tokio::sync::*` calls as part of dependency convergence.
 - Keep `Cargo.lock` locked in CI (`--locked`).
 
 ## Engineering Standards

@@ -12,22 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Local persistent primary-key index. Use a separate directory for each table.
-checkpoint_location = "s3://my-protected-bucket/checkpoints/items"
-directory = "./postberg-data/items"
-
-max_wire_frame_bytes = 67108864
-spool_dir = "./postberg-data/spool"
-tx_spool_threshold_bytes = 8388608
-writer_epoch = 1
-
-# Enable only after enforcing maintenance exclusion from inception.
-# Use verified_cutover only after a documented administrative drain.
-# A Disabled status alone cannot establish exclusive retention ownership.
-# [retention]
-# exclusion = "inception_exclusion"
-# list_delete_granted = false
-# retention_owner = "postberg"
+# Declarative Postberg configuration for AWS RDS PostgreSQL -> AWS S3 Tables.
+# Supply PGPASSWORD via your secret manager and AWS credentials via IAM role,
+# environment variables, or `destination.aws_profile`.
 
 [source]
 database = "app"
@@ -41,12 +28,34 @@ sslrootcert = "./global-bundle.pem"
 table = "items"
 user = "postberg"
 
-[s3_tables]
+[destination]
+checkpoint_location = "s3://my-protected-bucket/checkpoints/items"
 iceberg_version = 2
+kind = "s3-tables"
 namespace = "analytics"
 table = "items"
 table_bucket_arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket"
-# region = "us-east-1"  # inferred from the ARN
 # aws_profile = "postberg"
-# signing_service = "s3tables"  # or "glue" for an integrated table bucket
 # endpoint = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+# region = "us-east-1"  # inferred from table_bucket_arn when omitted
+# signing_service = "s3tables"  # or "glue" for an integrated table bucket
+
+# S3 Tables requires an explicit retention policy before running replication.
+# Enable `retention_owner = "postberg"` only after enforcing maintenance
+# exclusion from inception (`inception_exclusion`) or a documented
+# administrative drain (`verified_cutover`).
+# [destination.retention]
+# exclusion = "inception_exclusion"
+# list_delete_granted = false
+# retention_owner = "postberg"
+
+[sync]
+# Local persistent primary-key index. Use a separate directory per deployment.
+directory = "./postberg-data/items"
+metrics_addr = "127.0.0.1:9108"
+spool_dir = "./postberg-data/spool"
+
+[advanced]
+max_wire_frame_bytes = 67108864
+tx_spool_threshold_bytes = 8388608
+writer_epoch = 1

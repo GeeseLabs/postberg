@@ -12,14 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# checkpoint_location = "s3://warehouse/checkpoints/items"
-directory = "./postberg-data"
-iceberg_version = 3
-
-max_wire_frame_bytes = 67108864
-spool_dir = "./postberg-data/spool"
-tx_spool_threshold_bytes = 8388608
-writer_epoch = 1
+# Declarative Postberg configuration for a local Apache Iceberg destination.
+# Set PGPASSWORD in the environment if PostgreSQL requires password auth.
+# For multi-table replication, replace `source.table` with `tables = [...]`.
 
 [source]
 database = "postgres"
@@ -31,10 +26,26 @@ slot = "postberg_items"
 table = "items"
 user = "postgres"
 
-# Uncomment to publish to an existing REST namespace and S3 bucket.
-# [remote]
-# tables_url = "http://127.0.0.1:58185/v1/namespaces/demo/tables"
-# table = "items"
-# location = "s3://warehouse/demo/items"
+[destination]
+iceberg_version = 3
+kind = "local"
+# To publish to an existing Iceberg REST catalog + S3-compatible store instead,
+# change `kind = "rest"` and set:
+# checkpoint_location = "s3://warehouse/checkpoints/items"
 # endpoint = "http://127.0.0.1:59085"
+# location = "s3://warehouse/demo/items"
 # region = "us-east-1"
+# table = "items"  # omit when using `source.tables`
+# tables_url = "http://127.0.0.1:58185/v1/namespaces/demo/tables"
+
+[sync]
+directory = "./postberg-data"
+metrics_addr = "127.0.0.1:9108"
+spool_dir = "./postberg-data/spool"
+# flush_interval_ms = 1000
+# flush_max_events = 10000
+
+[advanced]
+max_wire_frame_bytes = 67108864
+tx_spool_threshold_bytes = 8388608
+writer_epoch = 1

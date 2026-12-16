@@ -1,10 +1,13 @@
 # RFC-0001: Postberg — Zero-Extension PostgreSQL to Apache Iceberg v3 Real-Time CDC Engine
 
-- **Status**: Draft (Architecture Alignment)
+- **Status**: Implemented (with runtime extensions in [RFC-0002](./rfc-0002-runtime-scheduling.md))
 - **Date**: 2026-12-14
 - **Target**: Standalone Apache-2.0 Rust engine (`postberg`)
 
-> **Historical Note:** References in this RFC to `Fjall` (`FjallPkIndex`) reflect the initial storage backend. The current implementation in `postberg-index` replaces Fjall with the native WAL-less SST primary-key index (`LsmPkIndex`) and `SpillStore`.
+> **Implementation Alignment Note:** This RFC documents the foundational CDC architecture. Subsequent implementation on `main` evolved three areas:
+> 1. **Primary-Key Index**: `postberg-index` replaces the original `Fjall` (`FjallPkIndex`) proposal with a native, WAL-less SST index (`LsmPkIndex`) and `SpillStore`.
+> 2. **Durable Checkpoints & Fencing**: Authoritative recovery uses the fixed-size sharded CAS `CheckpointRoot` and write-ahead `PREPARED` intents specified in [RFC-0002](./rfc-0002-runtime-scheduling.md), rather than Iceberg snapshot summary properties alone.
+> 3. **Configuration & CLI**: Postberg ships a declarative 3-section `postberg.toml` (`[source]`, `[destination]`, `[sync]`, plus optional `[advanced]`) alongside legacy flat compatibility, and operational commands (`init`, `doctor`, `apply`, `run`, `preflight`, `backfill`, `status`, `compact`, `gc`, `demo`).
 
 ---
 
@@ -50,7 +53,7 @@ The entire difficulty of real-time OLTP-to-Iceberg replication reduces to **one 
   │  ┌──────────────────────┐    ┌────────────────────────┐    ┌───────────────────┐  │
   │  │ Coalescing Write Buf │───▶│  PK -> (file, pos, lsn)│───▶│  DV / Parquet     │  │
   │  │ (per-commit window   │    │  Disk-First LSM Index  │    │  Flush Pipeline   │  │
-  │  │  I+U+D collapse)     │    │  (Fjall + S3 ckpt)     │    │  (1 Parquet +     │  │
+  │  │  I+U+D collapse)     │    │  (LsmPkIndex + ckpt)   │    │  (1 Parquet +     │  │
   │  └──────────────────────┘    └───────────▲────────────┘    │   1 Multi-DV      │  │
   │                                          │                 │   Puffin blob)    │  │
   │                                          │ CAS-by-LSN      └─────────┬─────────┘  │
@@ -143,8 +146,8 @@ pub trait PkIndex: Send + Sync {
     fn flush_checkpoint(&self, lsn: u64) -> Result<CheckpointId>;
 }
 ```
-- **Default Engine (Phase 1)**: **Fjall** (pure-Rust LSM-tree, zero C++ RocksDB build pain, native LZ4/Zstd block compression, partitioned Bloom filters, fast point reads & batch writes) on local NVMe, with periodic incremental SSTable upload to S3 (`_postberg/index-checkpoints/<lsn>/`).
-- **Stateless Cloud Engine (Phase 2 option)**: **SlateDB** (S3-native Rust LSM with local NVMe disk cache) for instant pod failover without waiting for SSTable download.
+- **Default Engine (Shipped)**: **`LsmPkIndex`** in `postberg-index` (pure-Rust, WAL-less SST primary-key index with bounded LRU block/filter cache, Zstd/prefix encoding, and `export`/`restore` checkpointing) on local NVMe, paired with `SpillStore` for bounded-memory overlays. *(Originally prototyped with Fjall; see the Implementation Alignment Note above.)*
+- **Stateless Cloud Engine (Future option)**: **SlateDB** (S3-native Rust LSM with local NVMe disk cache) for instant pod failover without waiting for SSTable download.
 - **Cold Rebuild Fallback**: Even if S3 index checkpoints are deleted, `postberg` can deterministically rebuild the entire `PkIndex` solely by scanning the live PK columns of the current Iceberg snapshot's Parquet files (applying existing DVs)! **Iceberg remains the sole source of truth.**
 
 ### 4.3 Resource Budget (Empirical Design Targets)
@@ -249,7 +252,7 @@ All commits flow through a single lightweight **Commit Coordinator** actor (whic
 ### Commit Sequence (Strict Ordering)
 1. Upload new Parquet file(s) and Puffin DV file to S3.
 2. Execute Iceberg Catalog atomic CAS commit with `summary["postberg.lsn"] = batch_end_lsn`.
-3. Commit corresponding `PkIndex` write batch (tagged with `batch_end_lsn`) to local Fjall WAL.
+3. Commit corresponding `PkIndex` write batch (tagged with `batch_end_lsn`) to the local `LsmPkIndex` generation.
 4. Send `StandbyStatusUpdate(confirmed_flush_lsn = batch_end_lsn)` to PostgreSQL.
 
 ### Failure Analysis
@@ -275,34 +278,34 @@ All commits flow through a single lightweight **Commit Coordinator** actor (whic
 
 ---
 
-## 9. Crate Layout & Implementation Plan
+## 9. Crate Layout & Roadmap
 
 ```text
 postberg/
-├── Cargo.toml                  # Rust 2024 workspace
+├── Cargo.toml                  # Rust 2024 workspace (MSRV 1.98)
 ├── docs/
-│   └── rfc-0001-architecture.md
+│   ├── rfc-0001-architecture.md
+│   └── rfc-0002-runtime-scheduling.md
 ├── crates/
-│   ├── postberg-pg/            # PG replication protocol, pgoutput v2 binary decoder, COPY BINARY & DBLog snapshotter
-│   ├── postberg-index/         # PkIndex trait, InMemoryPkIndex, FjallPkIndex + S3 SSTable checkpointing
-│   ├── postberg-iceberg/       # Arrow->Parquet writer, Iceberg v3 Puffin Multi-DV & v2 PosDel writer, REST/S3 Catalog CAS
-│   ├── postberg-engine/        # Coalescing write buffer, TOAST resolver, Lock-free Compactor + RowRemap, Commit Coordinator
-│   └── postberg-cli/           # CLI (`postberg run`, `postberg status`, `postberg compact`), TOML config, Prometheus metrics
+│   ├── postberg-pg/            # PG replication protocol, pgoutput v2 binary decoder, COPY BINARY & fenced backfill queries
+│   ├── postberg-index/         # PkIndex trait, InMemoryPkIndex, native WAL-less LsmPkIndex & SpillStore
+│   ├── postberg-iceberg/       # Arrow->Parquet writer, Iceberg v3 Puffin Multi-DV & v2 PosDel writer, Local/REST/S3 Tables catalogs & S3 AIMD
+│   ├── postberg-engine/        # Coalescing write buffer, TOAST resolver, Lock-free Compactor + RowRemap, CheckpointRoot, Backfill & Cutover
+│   └── postberg-cli/           # CLI (`init`, `doctor`, `apply`, `run`, `preflight`, `backfill`, `status`, `compact`, `gc`, `demo`), TOML config, HTTP `/healthz`/`/readyz`/`/metrics`
 └── tests/
-    └── e2e/                    # Docker Compose: PG 16 + Iceberg REST Catalog + MinIO + GooseDB/DuckDB read verification
+    └── e2e/                    # Docker Compose: PG 14–17 + Iceberg REST Catalog + MinIO + DuckDB/GooseDB verification, TLS & 2 GiB RSS gates
 ```
 
-### Milestones
-- **Milestone 1 (Core End-to-End MVP)**:
-  - `postberg-pg` (PG 16 logical replication + `pgoutput` binary + `COPY BINARY` snapshot)
-  - `postberg-index` (`Fjall` disk-first LSM `PK -> (file_id, row_pos, lsn)`)
-  - `postberg-iceberg` (Parquet + Iceberg v3 Puffin Multi-DV + v2 PosDel fallback + Iceberg REST Catalog)
-  - `postberg-engine` (coalescing buffer + TOAST `'u'` resolution + Exactly-Once `postberg.lsn` recovery + lock-free compaction)
-  - Full E2E integration test verifying `INSERT` / `UPDATE` / `DELETE` / TOAST / crash-restart / concurrent compaction against real PostgreSQL 16 + Iceberg REST Catalog + MinIO, queried live by **GooseDB** and **DuckDB** for bit-exact equivalence with PG.
-- **Milestone 2 (Scale & Benchmark Showdown)**:
-  - DBLog watermarked chunked snapshot + S3 index checkpointing + DDL schema evolution.
-  - Benchmark harness: Sysbench / TPC-C sustained **10k–50k TPS UPDATE/DELETE** on 100M rows, comparing `postberg` vs OLake / Flink Equality Deletes / Moonlink on:
+### Delivery Progression
+- **Core End-to-End Engine**:
+  - `postberg-pg` (PG 14–17 logical replication + `pgoutput` binary + `COPY BINARY` snapshot)
+  - `postberg-index` (`LsmPkIndex` WAL-less SST index `PK -> (file_id, row_pos, lsn)` and `SpillStore`)
+  - `postberg-iceberg` (Parquet + Iceberg v3 Puffin Multi-DV + v2 PosDel fallback + Local / REST / S3 Tables catalogs)
+  - `postberg-engine` (coalescing buffer + TOAST `'u'` resolution + Exactly-Once `CheckpointRoot` recovery + lock-free compaction)
+  - Full E2E integration suite verifying `INSERT` / `UPDATE` / `DELETE` / TOAST / crash-restart / concurrent compaction against live PostgreSQL + Iceberg REST Catalog + MinIO, queried by **DuckDB** and **GooseDB** for exact equivalence with PostgreSQL.
+- **Scale & Production Runtime (see [RFC-0002](./rfc-0002-runtime-scheduling.md))**:
+  - MVCC `xid8`-fenced online chunked backfill, tiered compaction with `RowRemapTable`, sharded CAS checkpoints, resource admission controllers, and TPC-CH freshness/throughput verification comparing:
     1. End-to-end p50/p99 freshness lag,
     2. S3 `PUT` calls & write amplification,
-    3. Analytical query latency in GooseDB & DuckDB (proving zero Equality-Delete tax!),
-    4. Memory & disk footprint.
+    3. Analytical query latency in DuckDB & GooseDB (zero Equality-Delete penalty),
+    4. Bounded memory & disk footprint.
