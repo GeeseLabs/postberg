@@ -1,0 +1,61 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Elastic License 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.elastic.co/licensing/elastic-license
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Declarative Postberg configuration for AWS RDS PostgreSQL -> AWS S3 Tables.
+# Supply PGPASSWORD via your secret manager and AWS credentials via IAM role,
+# environment variables, or `destination.aws_profile`.
+
+[source]
+database = "app"
+host = "mydb.abcdefghijkl.us-east-1.rds.amazonaws.com"
+namespace = "public"
+port = 5432
+publication = "postberg_pub"
+slot = "postberg_items"
+sslmode = "verify-full"
+sslrootcert = "./global-bundle.pem"
+table = "items"
+user = "postberg"
+
+[destination]
+checkpoint_location = "s3://my-protected-bucket/checkpoints/items"
+iceberg_version = 2
+kind = "s3-tables"
+namespace = "analytics"
+table = "items"
+table_bucket_arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket"
+# aws_profile = "postberg"
+# endpoint = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+# region = "us-east-1"  # inferred from table_bucket_arn when omitted
+# signing_service = "s3tables"  # or "glue" for an integrated table bucket
+
+# S3 Tables requires an explicit retention policy before running replication.
+# Enable `retention_owner = "postberg"` only after enforcing maintenance
+# exclusion from inception (`inception_exclusion`) or a documented
+# administrative drain (`verified_cutover`).
+# [destination.retention]
+# exclusion = "inception_exclusion"
+# list_delete_granted = false
+# retention_owner = "postberg"
+
+[sync]
+# Local persistent primary-key index. Use a separate directory per deployment.
+directory = "./postberg-data/items"
+metrics_addr = "127.0.0.1:9108"
+spool_dir = "./postberg-data/spool"
+
+[advanced]
+max_wire_frame_bytes = 67108864
+tx_spool_threshold_bytes = 8388608
+writer_epoch = 1

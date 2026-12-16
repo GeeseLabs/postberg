@@ -1,0 +1,386 @@
+// Copyright 2026 Postberg Developers
+//
+// Licensed under the Elastic License 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.elastic.co/licensing/elastic-license
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use postberg_engine::EngineError;
+use postberg_engine::backfill::*;
+use postberg_pg::PgValue as V;
+use tempfile::tempdir;
+
+type Result<T = ()> = std::result::Result<T, exn::Exn>;
+
+fn key(n: i32) -> EncodedPkKey {
+    EncodedPkKey(n.to_be_bytes().to_vec())
+}
+fn encode(row: &[V]) -> postberg_engine::Result<EncodedPkKey> {
+    match row.first() {
+        Some(V::I32(n)) => Ok(key(*n)),
+        _ => exn::bail!(EngineError::new("invalid PK")),
+    }
+}
+fn row(n: i32, v: i32) -> Vec<V> {
+    vec![V::I32(n), V::I32(v)]
+}
+fn tx(end: u64, changes: Vec<Change>) -> Transaction {
+    Transaction {
+        end_lsn: Lsn(end),
+        changes,
+    }
+}
+fn update(from: i32, to: i32) -> Change {
+    Change::Update {
+        old_pk: key(from),
+        before: None,
+        after: vec![V::I32(to), V::Unchanged],
+    }
+}
+fn start() -> postberg_engine::Result<Backfill> {
+    Backfill::recover(
+        DurableCursor(PartialCoverageDescriptor {
+            committed_pk: None,
+            committed_cut_lsn: Lsn(0),
+            complete: false,
+            mandatory_future_scan_obligation: true,
+            reset_generation: 1,
+            membership_epoch: 2,
+        }),
+        Rows::new(),
+    )
+}
+fn window(
+    state: &Backfill,
+    dir: &Path,
+    high: u64,
+    rows: Vec<Vec<V>>,
+    eof: bool,
+) -> Result<Attempt> {
+    let mut a = Attempt::register("C".into(), 1, high, state.working.clone(), dir, 1)?;
+    let id = a.id.clone();
+    let mut stale = id.clone();
+    stale.token = uuid::Uuid::new_v4();
+    assert!(!a.signal(&stale, Signal::Low(Lsn(0))));
+    assert!(a.signal(&id, Signal::High(Lsn(high))));
+    assert!(!a.signal(&id, Signal::High(Lsn(high + 1))));
+    assert!(a.signal(&id, Signal::Page { rows, eof }));
+    assert!(!a.ready());
+    assert!(a.signal(&id, Signal::Low(Lsn(high - 10))));
+    assert!(a.ready());
+    Ok(a)
+}
+
+// The oracle has no cursor, TOAST, tombstone or range logic.
+fn parity(rows: &Rows, expected: &BTreeMap<i32, i32>) {
+    assert_eq!(rows.len(), expected.len());
+    for (&n, &v) in expected {
+        assert_eq!(rows[&key(n)].values, row(n, v));
+    }
+}
+#[test]
+fn staged_prefix_rekey_crash_and_eof() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = start()?;
+    let mut oracle = BTreeMap::from([(50, 7), (60, 8)]);
+    s.install(
+        window(&s, dir.path(), 80, vec![row(50, 7)], false)?,
+        &encode,
+    )?;
+    s.install(
+        window(&s, dir.path(), 95, vec![row(60, 8)], false)?,
+        &encode,
+    )?;
+    assert_eq!(s.durable.0.committed_cut_lsn, Lsn(0));
+    parity(&s.rows, &oracle);
+    let rekey = tx(100, vec![update(50, 500)]);
+    let delete = tx(110, vec![Change::Delete(key(50))]);
+    s.commit(rekey.clone(), &encode)?;
+    s.commit(delete.clone(), &encode)?;
+    oracle.remove(&50);
+    s.commit(
+        tx(
+            120,
+            vec![Change::Update {
+                old_pk: key(60),
+                before: None,
+                after: vec![V::Unchanged, V::I32(9)],
+            }],
+        ),
+        &encode,
+    )?;
+    oracle.insert(60, 9);
+    parity(&s.rows, &oracle);
+    assert!(
+        s.publish(|_, _| exn::bail!(EngineError::new("CAS failed")))
+            .is_err()
+    );
+    assert_eq!(s.durable.0.committed_cut_lsn, Lsn(0));
+    let mut disk = vec![];
+    s.publish(|cut, rows| {
+        disk = serde_json::to_vec(&(&cut.0, rows.iter().collect::<Vec<_>>()))
+            .map_err(|e| exn::Exn::new(e).raise(EngineError::new("serialize")))?;
+        Ok(())
+    })?;
+    assert!(s.durable.0.should_suppress_on_replay(&key(50), Lsn(100)));
+    assert!(!s.durable.0.should_suppress_on_replay(&key(500), Lsn(100)));
+    s.install(
+        window(&s, dir.path(), 140, vec![row(500, 7)], true)?,
+        &encode,
+    )?;
+    drop(s);
+    let (durable, rows): (PartialCoverageDescriptor, Vec<(EncodedPkKey, FullRow)>) =
+        serde_json::from_slice(&disk)?;
+    let mut s = Backfill::recover(DurableCursor(durable), rows.into_iter().collect())?;
+    s.commit(rekey, &encode)?;
+    s.commit(delete, &encode)?;
+    assert!(s.working.0.mandatory_future_scan_obligation);
+    parity(&s.rows, &oracle);
+    oracle.insert(500, 7);
+    let mut a = window(&s, dir.path(), 140, vec![row(500, 7)], true)?;
+    a.hold(&tx(139, vec![Change::Insert(row(800, 10))]))?;
+    oracle.insert(800, 10);
+    s.install(a, &encode)?;
+    assert!(s.working.0.complete);
+    parity(&s.rows, &oracle);
+    s.commit(tx(141, vec![update(800, 900)]), &encode)?;
+    oracle.remove(&800);
+    oracle.insert(900, 10);
+    parity(&s.rows, &oracle);
+    Ok(())
+}
+
+#[test]
+fn spill_tombstones_truncate_and_attempt_failure() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = start()?;
+    let mut a = window(&s, dir.path(), 20, vec![row(1, 2), row(2, 3)], false)?;
+    a.hold(&tx(10, vec![Change::Delete(key(1))]))?;
+    a.hold(&tx(
+        11,
+        vec![Change::Insert(row(2, 3)), Change::Delete(key(2))],
+    ))?;
+    for n in 12..20 {
+        a.hold(&tx(
+            n,
+            vec![Change::Insert(row(1, n as i32)), Change::Delete(key(1))],
+        ))?;
+    }
+    a.hold(&tx(20, vec![Change::Insert(row(1, 99))]))?;
+    s.install(a, &encode)?;
+    parity(&s.rows, &BTreeMap::from([(1, 99)]));
+    assert_eq!(s.rows[&key(1)].origins, vec![Lsn(20); 2]);
+    for bad in [update(500, 1), Change::SchemaBarrier { compatible: false }] {
+        let mut a = window(&s, dir.path(), 40, vec![], true)?;
+        a.hold(&tx(32, vec![Change::Delete(key(1)), bad]))?;
+        assert!(s.install(a, &encode).is_err());
+        assert_eq!(s.working.0.committed_cut_lsn, Lsn(20));
+        parity(&s.rows, &BTreeMap::from([(1, 99)]));
+    }
+    assert!(
+        s.install(
+            window(&s, dir.path(), 40, vec![row(5, 1), row(5, 2)], true)?,
+            &encode
+        )
+        .is_err()
+    );
+    let mut a = window(&s, dir.path(), 40, vec![row(3, 4)], true)?;
+    a.hold(&tx(
+        31,
+        vec![
+            Change::Insert(row(6, 1)),
+            Change::Truncate,
+            Change::Insert(row(7, 2)),
+            update(7, 8),
+        ],
+    ))?;
+    s.install(a, &encode)?;
+    parity(&s.rows, &BTreeMap::from([(8, 2)]));
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn reverse_rekey_full_and_empty_final_page() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = start()?;
+    s.install(
+        window(&s, dir.path(), 20, vec![row(10, 1)], false)?,
+        &encode,
+    )?;
+    let mut a = window(&s, dir.path(), 40, vec![row(20, 3)], false)?;
+    a.hold(&tx(
+        31,
+        vec![
+            Change::Update {
+                old_pk: key(500),
+                before: Some(row(500, 42)),
+                after: vec![V::I32(1), V::Unchanged],
+            },
+            update(10, 15),
+        ],
+    ))?;
+    s.install(a, &encode)?;
+    let mut a = window(&s, dir.path(), 60, vec![], true)?;
+    a.hold(&tx(59, vec![Change::Insert(row(999, 4))]))?;
+    s.install(a, &encode)?;
+    parity(
+        &s.rows,
+        &BTreeMap::from([(1, 42), (15, 1), (20, 3), (999, 4)]),
+    );
+    Ok(())
+}
+
+#[test]
+fn handoff_single_owner_and_recovery_at_four_cuts() -> Result<()> {
+    use Stream::Boot;
+    use Stream::Main;
+    let history = [
+        (Boot, tx(11, vec![Change::Insert(row(2, 4))])),
+        (Main, tx(12, vec![update(1, 3)])),
+        (Boot, tx(13, vec![Change::Delete(key(2))])),
+        (
+            Boot,
+            tx(14, vec![Change::SchemaBarrier { compatible: true }]),
+        ),
+        (Main, tx(15, vec![Change::Truncate])),
+        (Boot, tx(16, vec![Change::Insert(row(4, 8))])),
+        (Main, tx(17, vec![update(4, 5)])),
+    ];
+    let copy = || {
+        BootstrapHandoffCoordinator::copied(
+            Rows::from([(key(1), FullRow::new(row(1, 9), Lsn(10))?)]),
+            Lsn(10),
+            Lsn(18),
+            history
+                .iter()
+                .map(|(owner, t)| (t.end_lsn, *owner))
+                .collect(),
+        )
+    };
+    assert!(
+        BootstrapHandoffCoordinator::copied(
+            Rows::new(),
+            Lsn(10),
+            Lsn(18),
+            vec![(Lsn(12), Boot), (Lsn(12), Main)]
+        )
+        .is_err()
+    );
+    for crash in 0..4 {
+        let mut root = None;
+        let mut c = copy()?;
+        assert!(c.apply(Main, history[0].1.clone(), &encode).is_err());
+        assert!(c.apply(Main, history[1].1.clone(), &encode).is_err());
+        assert!(c.handoff(|_, _| Ok(())).is_err());
+        let catch_up = |c: &mut BootstrapHandoffCoordinator| -> Result<()> {
+            for (owner, t) in &history {
+                c.apply(*owner, t.clone(), &encode)?;
+                assert!(c.apply(*owner, t.clone(), &encode).is_err());
+            }
+            Ok(())
+        };
+        if crash >= 1 {
+            catch_up(&mut c)?;
+        }
+        if crash == 2 {
+            assert!(
+                c.handoff(|_, _| exn::bail!(EngineError::new("CAS unavailable")))
+                    .is_err()
+            );
+        }
+        assert!(c.drop_boot(|| Ok(())).is_err());
+        if crash == 3 {
+            c.handoff(|cut, rows| {
+                root = Some((cut, rows.clone()));
+                Ok(())
+            })?;
+        }
+        drop(c);
+        let recovered = BootstrapHandoffCoordinator::recover_installed(Lsn(18), || Ok(root));
+        let c = if crash == 3 {
+            recovered?
+        } else {
+            assert!(recovered.is_err());
+            let mut retry = copy()?;
+            catch_up(&mut retry)?;
+            retry.handoff(|cut, rows| {
+                assert_eq!(cut, Lsn(18));
+                parity(rows, &BTreeMap::from([(5, 8)]));
+                Ok(())
+            })?;
+            retry
+        };
+        c.drop_boot(|| Ok(()))?;
+        let mut live = c.main_after_handoff()?;
+        parity(&live.rows, &BTreeMap::from([(5, 8)]));
+        live.commit(tx(19, vec![update(5, 6)]), &encode)?;
+        parity(&live.rows, &BTreeMap::from([(6, 8)]));
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_stall_and_window_deadlines() -> Result<()> {
+    for fallback in [
+        BackfillEscalation::BootstrapSlotHandoff,
+        BackfillEscalation::FullRebootstrap,
+        BackfillEscalation::DiagnosedStop,
+    ] {
+        let bounds = BackfillBounds {
+            window_timeout: Duration::from_secs(5),
+            max_stall: Duration::from_secs(60),
+            max_retries: 2,
+            fallback,
+        };
+        assert_eq!(bounds.check(Duration::ZERO, Duration::ZERO, 2)?, None);
+        assert!(
+            bounds
+                .check(bounds.window_timeout, Duration::ZERO, 0)
+                .is_err()
+        );
+        assert_eq!(
+            bounds.check(Duration::ZERO, bounds.max_stall, 0)?,
+            Some(fallback)
+        );
+        assert_eq!(
+            bounds.check(Duration::ZERO, Duration::ZERO, 3)?,
+            Some(fallback)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_low_replay_and_cancel_do_not_publish_mixed_state() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = start()?;
+    s.install(
+        window(&s, dir.path(), 20, vec![row(10, 7)], false)?,
+        &encode,
+    )?;
+    let mut a = window(&s, dir.path(), 40, vec![row(15, 6)], false)?;
+    // A pre-LOW truncate must reset the old prefix but leave the fenced SQL page intact.
+    a.hold(&tx(29, vec![Change::Truncate, Change::Insert(row(1, 2))]))?;
+    a.hold(&tx(30, vec![Change::Insert(row(15, 6))]))?;
+    a.hold(&tx(31, vec![update(1, 12)]))?;
+    s.install(a, &encode)?;
+    parity(&s.rows, &BTreeMap::from([(12, 2), (15, 6)]));
+    let mut a = window(&s, dir.path(), 60, vec![], true)?;
+    a.hold(&tx(61, vec![Change::Delete(key(12))]))?;
+    assert!(s.install(a, &encode).is_err());
+    parity(&s.rows, &BTreeMap::from([(12, 2), (15, 6)]));
+    assert_eq!(s.working.0.committed_cut_lsn, Lsn(40));
+    Ok(())
+}

@@ -1,0 +1,39 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Elastic License 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.elastic.co/licensing/elastic-license
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-07-16T23-46-41Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: postberg
+      MINIO_ROOT_PASSWORD: postberg-local
+    ports: ["127.0.0.1:59085:9000"]
+  rest:
+    image: apache/iceberg-rest-fixture:latest
+    environment:
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: postberg
+      AWS_SECRET_ACCESS_KEY: postberg-local
+      AWS_REGION: us-east-1
+    ports: ["127.0.0.1:58185:8181"]
+  pg:
+    image: ${POSTBERG_PG_IMAGE:-postgres:16.3-bullseye}
+    command: ["postgres", "-c", "wal_level=logical", "-c", "logical_decoding_work_mem=64kB"]
+    environment:
+      POSTGRES_PASSWORD: postberg-local
+    ports: ["127.0.0.1:55485:5432"]

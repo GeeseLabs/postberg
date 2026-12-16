@@ -1,0 +1,71 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Elastic License 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.elastic.co/licensing/elastic-license
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+description = "Single-binary PostgreSQL to Apache Iceberg v2/v3 real-time CDC engine in Rust"
+edition = "2024"
+homepage = "https://github.com/GeeseLabs/postberg"
+license-file = "LICENSE"
+readme = "README.md"
+repository = "https://github.com/GeeseLabs/postberg"
+rust-version = "1.98"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unknown_lints = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[workspace.dependencies]
+arrow-array = "60"
+arrow-schema = "60"
+bytes = "1"
+crc32fast = "1"
+datasketches = { version = "0.7.1", default-features = false, features = [
+  "xor",
+  "bloom",
+] }
+exn = "0.4.0-rc.1"
+jiff = { version = "1", default-features = false, features = ["std"] }
+postberg-engine = { version = "0.1.0", path = "crates/postberg-engine" }
+postberg-iceberg = { version = "0.1.0", path = "crates/postberg-iceberg" }
+postberg-index = { version = "0.1.0", path = "crates/postberg-index" }
+postberg-pg = { version = "0.1.0", path = "crates/postberg-pg" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "net",
+  "io-util",
+  "time",
+  "signal",
+] }
+uuid = { version = "1", features = ["v4"] }

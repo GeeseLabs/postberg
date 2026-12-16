@@ -1,0 +1,135 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Elastic License 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.elastic.co/licensing/elastic-license
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin postberg
+
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/postberg dist/
+          cp LICENSE README.md postberg.example.toml postberg.rds-s3tables.example.toml dist/
+          tar -C dist -czf postberg-${{ github.ref_name }}-${{ matrix.target }}.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postberg-${{ matrix.target }}
+          path: postberg-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+
+  verify:
+    name: Verify M2-A on the packaged Linux binary
+    needs: build
+    runs-on: [self-hosted, linux, x64, postberg-benchmark]
+    timeout-minutes: 90
+    outputs:
+      commit: ${{ steps.gates.outputs.commit }}
+      archives: ${{ steps.gates.outputs.archives }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: postberg-*
+          path: packages
+          merge-multiple: true
+      - name: Run recovery faults, live replication, both huge transactions and full matrix
+        id: gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir receipts candidate
+          (cd packages && sha256sum *.tar.gz) > receipts/archives.sha256
+          tar -C candidate -xzf packages/*-x86_64-unknown-linux-gnu.tar.gz ./postberg
+          export POSTBERG_RELEASE_BINARY="$PWD/candidate/postberg"
+          cargo +stable test --locked --workspace 2>&1 | tee receipts/workspace.log
+          python3 -B tests/e2e/run.py 2>&1 | tee receipts/pg16.log
+          POSTBERG_PG_IMAGE=postgres:14-alpine python3 -B tests/e2e/run.py 2>&1 | tee receipts/pg14.log
+          python3 -B tests/e2e/tls.py 2>&1 | tee receipts/tls.log
+          bash tests/e2e/release.sh receipts
+          git diff --exit-code HEAD
+          echo "$GITHUB_SHA" > receipts/commit
+          echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "archives=$(sha256sum receipts/archives.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verification-${{ github.sha }}-${{ github.run_attempt }}
+          path: receipts/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: postberg-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: artifacts
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+          VERIFIED_ARCHIVES: ${{ needs.verify.outputs.archives }}
+        run: |
+          set -euo pipefail
+          test "$VERIFIED_COMMIT" = "$GITHUB_SHA"
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          test "$VERIFIED_ARCHIVES" = "$(sha256sum SHA256SUMS.txt | cut -d' ' -f1)"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

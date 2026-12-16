@@ -1,0 +1,5 @@
+.git
+target
+receipts
+tests/e2e/__pycache__
+*.log

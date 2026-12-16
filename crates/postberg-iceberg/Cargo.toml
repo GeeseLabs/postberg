@@ -1,0 +1,56 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Elastic License 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.elastic.co/licensing/elastic-license
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+description = "Apache Iceberg v2/v3 Parquet, Puffin deletion vector, manifest, and catalog writer for Postberg"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+name = "postberg-iceberg"
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apache-avro = { version = "0.23", features = ["snappy", "zstandard"] }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select = "60"
+bytes.workspace = true
+crc32fast = "1"
+exn.workspace = true
+hex = "0.4"
+hmac = "0.13"
+jiff.workspace = true
+parquet = { version = "60", default-features = false, features = [
+  "arrow",
+  "zstd",
+] }
+parquet-format-safe = "0.2.4"
+quick-xml = { version = "0.42", features = ["serialize"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "json",
+  "rustls-tls",
+] }
+roaring = "0.11"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tempfile.workspace = true
+uuid.workspace = true

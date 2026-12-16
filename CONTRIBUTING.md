@@ -1,0 +1,37 @@
+# Contributing to Postberg
+
+Thank you for your interest in contributing to Postberg!
+
+## Development Prerequisites
+
+- Rust toolchain (Edition 2024, MSRV `1.98`; `stable` for builds/tests, `nightly` for `rustfmt`)
+- See [README.md](README.md) for usage, [docs/](docs/) for architecture RFCs, and [AGENTS.md](AGENTS.md) for architecture boundaries, crate conventions, and anti-drift rules.
+- Optional for local lint parity with CI:
+  - `taplo-cli` (`taplo format --check`)
+  - `hawkeye` (`hawkeye check` for Elastic License 2.0 license headers)
+  - `typos-cli` (`typos`)
+  - `cargo-deny` (`cargo deny --all-features check advisories licenses bans sources`)
+- Optional for live integration tests: PostgreSQL 14–17 (or Docker) and OpenSSL
+
+## Local Quality Gates
+
+Run these checks before opening a pull request:
+
+```bash
+hawkeye check
+taplo format --check
+typos
+cargo +nightly fmt --all -- --check
+cargo deny --all-features check advisories licenses bans sources
+cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo +stable doc --locked --workspace --no-deps
+cargo +1.98.0 check --locked --workspace --all-targets
+cargo +stable test --locked --workspace --all-targets
+cargo +stable test --locked --workspace --doc
+```
+
+## Pull Request Conventions
+
+- Use Conventional Commits for PR titles (`feat:`, `fix:`, `docs:`, `refactor:`, `perf:`, `test:`, `ci:`, `chore:`).
+- Keep changes focused and backed by unit or integration tests.
+- All source files require the Elastic License 2.0 (ELv2) license header (`Copyright 2026 Postberg Developers`); run `hawkeye format` to apply it automatically.
