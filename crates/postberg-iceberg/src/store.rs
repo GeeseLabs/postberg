@@ -775,7 +775,9 @@ impl S3Store {
                                 err,
                             ));
                         }
-                        std::thread::sleep(backoff);
+                        if !self.aimd.sleep_backoff(backoff) {
+                            return Err(crate::error::failure(err));
+                        }
                         attempt += 1;
                         continue;
                     }
@@ -812,7 +814,13 @@ impl S3Store {
                         detail: format!("S3 {method} {path} backoff after HTTP {code}"),
                     }));
                 }
-                std::thread::sleep(backoff);
+                if !self.aimd.sleep_backoff(backoff) {
+                    return Err(crate::error::failure(AimdError::Throttled {
+                        pool,
+                        semantics,
+                        status: code,
+                    }));
+                }
                 attempt += 1;
                 continue;
             }

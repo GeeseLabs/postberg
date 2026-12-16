@@ -834,6 +834,10 @@ impl LsmPkIndex {
 }
 
 impl PkIndex for LsmPkIndex {
+    fn metrics(&self) -> Option<IndexMetrics> {
+        Some(LsmPkIndex::metrics(self))
+    }
+
     fn visit(
         &self,
         table: u32,

@@ -14,21 +14,29 @@
 
 //! Live PostgreSQL M2-D preflight and fenced online chunk backfill commands.
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
+use std::sync::Arc;
 
 use exn::OptionExt;
 use exn::ResultExt;
 use exn::ensure;
+use postberg_engine::Coordinator;
+use postberg_engine::Crash;
 use postberg_engine::backfill::Attempt;
 use postberg_engine::backfill::Backfill;
 use postberg_engine::backfill::DurableCursor;
 use postberg_engine::backfill::EncodedPkKey;
+use postberg_engine::backfill::FullRow;
 use postberg_engine::backfill::Lsn;
 use postberg_engine::backfill::PartialCoverageDescriptor;
+use postberg_engine::backfill::PublishedCut;
 use postberg_engine::backfill::Signal;
+use postberg_engine::checkpoint::Checkpoint;
 use postberg_engine::cutover::PartialCoverage;
 use postberg_pg::ChunkRowCollector;
 use postberg_pg::ChunkSelectSpec;
+use postberg_pg::Column;
 use postberg_pg::DEFAULT_CHUNK_LOCK_TIMEOUT_MS;
 use postberg_pg::DEFAULT_CHUNK_STATEMENT_TIMEOUT_MS;
 use postberg_pg::PartitionTopology;
@@ -38,6 +46,7 @@ use postberg_pg::PkColumnCatalogInfo;
 use postberg_pg::PkColumnSpec;
 use postberg_pg::PrimaryKeyIndexInfo;
 use postberg_pg::PublicationCoverage;
+use postberg_pg::Relation;
 use postberg_pg::RelationScope;
 use postberg_pg::ReplicaIdentity;
 use postberg_pg::RlsStatus;
@@ -613,26 +622,157 @@ fn build_cursor_literal_sql(
     Ok(sql)
 }
 
+fn relation_from_preflight(source: &Source, table: &str, info: &LiveTablePreflight) -> Relation {
+    let pk_names: BTreeSet<&str> = info.pk_specs.iter().map(|pk| pk.name.as_str()).collect();
+    Relation {
+        id: info.validated.relid,
+        namespace: source.namespace.clone(),
+        name: table.to_owned(),
+        identity: b'd',
+        columns: info
+            .all_columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| Column {
+                id: idx as i32 + 1,
+                name: col.name.clone(),
+                oid: col.type_oid,
+                typmod: col.typmod,
+                key: pk_names.contains(col.name.as_str()),
+            })
+            .collect(),
+    }
+}
+
+/// Materialize a reconciled backfill chunk into the target Iceberg table and
+/// persist its durable [`PartialCoverage`] cutover state when managed by a
+/// [`Checkpoint`]. Only keys strictly greater than `previous_committed_pk` are
+/// appended so multi-chunk backfills never rewrite already-published prefixes.
+pub fn publish_backfill_chunk(
+    coordinator: &mut Coordinator,
+    checkpoint: Option<&Arc<Checkpoint>>,
+    binding_key: &str,
+    previous_committed_pk: Option<&EncodedPkKey>,
+    cut: &PublishedCut,
+    rows: &BTreeMap<EncodedPkKey, FullRow>,
+) -> Result<PartialCoverage> {
+    let mut target_lsn = cut.0.committed_cut_lsn.0;
+    if target_lsn <= coordinator.acknowledged() {
+        target_lsn = coordinator.acknowledged().saturating_add(1);
+    }
+    let mut inserted = 0usize;
+    let range = match previous_committed_pk {
+        Some(prev) => (std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded),
+        None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+    };
+    for (_, full) in rows.range::<EncodedPkKey, _>(range) {
+        coordinator.insert(full.values.clone()).map_err(from_exn)?;
+        inserted += 1;
+    }
+    if inserted > 0 || coordinator.state().id == 0 {
+        coordinator
+            .flush(target_lsn, Crash::None)
+            .map_err(from_exn)?;
+    }
+    let cov = PartialCoverage::from(cut.0.clone());
+    if let Some(cp) = checkpoint
+        && let Some(prior) = cp.table(binding_key)
+    {
+        cp.record_coverage(prior, cov.clone()).map_err(from_exn)?;
+    }
+    Ok(cov)
+}
+
 /// Run `postberg backfill --config FILE`: executes live MVCC `xid8`-fenced chunk scans with
-/// `postberg.wm` LOW/HIGH markers, routing chunks through `postberg_engine::backfill::Backfill`.
+/// `postberg.wm` LOW/HIGH markers, routing chunks through `postberg_engine::backfill::Backfill`
+/// and committing each reconciled chunk into the destination Iceberg table.
 pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usize) -> Result<()> {
+    let _lock = config.writer_lock()?;
     let spool_dir = config
         .spool_dir
         .clone()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_raise(|| CliError::new("backfill requires explicit spool_dir"))?;
     std::fs::create_dir_all(&spool_dir).map_err(failure)?;
+    let _ = postberg_engine::sweep_stale_spool_dirs(&spool_dir).map_err(from_exn)?;
     let source = config
         .source
         .as_ref()
         .ok_or_raise(|| CliError::new("missing [source]"))?;
     let tables = source.table_names().map_err(from_exn)?;
+    let destinations = config.destinations()?;
+    let index_budget = config.index_budget(destinations.len())?;
+    let version = config.version();
+    let spill_pool = postberg_engine::SpillPool::new(&spool_dir).map_err(from_exn)?;
+    let store = config.protected_store()?;
     let password = env::var("PGPASSWORD").unwrap_or_default();
     let rt = tokio::runtime::Runtime::new().map_err(failure)?;
     rt.block_on(async {
+        let managed = if Checkpoint::exists(&*store).map_err(from_exn)? {
+            let mut source_credits = postberg_engine::Credits::default();
+            let (_, lineage) =
+                crate::connect_source(source, &password, config.wire_limit(), &mut source_credits)
+                    .await?;
+            let (mut slot, observation) = crate::live_slot(source, lineage)?;
+            ensure!(
+                Checkpoint::verify_slot(&*store, observation.as_ref(), &mut slot)
+                    .map_err(from_exn)?,
+                CliError::new("lost checkpoint")
+            );
+            let epoch = config.checkpoint_epoch(&*store)?;
+            let cp = config.acquire(store, &slot, epoch, &destinations, observation.as_ref())?;
+            Some((cp, slot))
+        } else {
+            None
+        };
         let client = source.connect_sql(&password).await.map_err(from_exn)?;
         for table in &tables {
             let info = live_preflight(&client, source, table, "postberg").await?;
+            let rel = relation_from_preflight(source, table, &info);
+            let dest = destinations
+                .iter()
+                .find(|d| d.name.as_deref() == Some(table.as_str()))
+                .or_else(|| (destinations.len() == 1).then(|| &destinations[0]))
+                .ok_or_raise(|| CliError::new(format!("missing destination for table {table}")))?;
+            let index = dest.index(index_budget)?;
+            let mut coordinator = if let Some((cp, slot)) = &managed {
+                if slot.tables.contains_key(table) {
+                    let binding = config.binding(slot, table)?;
+                    Coordinator::open_managed_with_spool(
+                        dest.catalog.clone(),
+                        index,
+                        Some(rel),
+                        &slot.slot_name,
+                        version,
+                        cp.clone(),
+                        binding,
+                        Some((spill_pool.clone(), config.spool_threshold())),
+                    )
+                    .map_err(from_exn)?
+                } else {
+                    let mut c = Coordinator::open(
+                        dest.catalog.clone(),
+                        index,
+                        Some(rel),
+                        &source.slot,
+                        version,
+                    )
+                    .map_err(from_exn)?;
+                    c.use_spill_pool(spill_pool.clone(), config.spool_threshold());
+                    c
+                }
+            } else {
+                let mut c = Coordinator::open(
+                    dest.catalog.clone(),
+                    index,
+                    Some(rel),
+                    &source.slot,
+                    version,
+                )
+                .map_err(from_exn)?;
+                c.use_spill_pool(spill_pool.clone(), config.spool_threshold());
+                c
+            };
             let pk_positions: Vec<usize> = info
                 .pk_specs
                 .iter()
@@ -643,21 +783,31 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                         .ok_or_raise(|| CliError::new(format!("PK column {} missing", pk.name)))
                 })
                 .collect::<Result<_>>()?;
-            let mut bf = Backfill::recover(
-                DurableCursor(PartialCoverageDescriptor {
+            let binding_id = coordinator.binding_id();
+            let checkpoint_ref = coordinator.checkpoint();
+            let existing_cov = checkpoint_ref
+                .as_ref()
+                .and_then(|cp| cp.table(&binding_id))
+                .and_then(|t| t.partial_coverage);
+            let initial_descriptor = existing_cov
+                .as_ref()
+                .map(|c| PartialCoverageDescriptor::from(c.clone()))
+                .unwrap_or(PartialCoverageDescriptor {
                     committed_pk: None,
                     committed_cut_lsn: Lsn(0),
                     mandatory_future_scan_obligation: true,
                     reset_generation: 1,
                     membership_epoch: 1,
                     complete: false,
-                }),
-                BTreeMap::new(),
-            )
-            .map_err(from_exn)?;
+                });
+            let mut cursor_values: Option<Vec<PgValue>> = match &initial_descriptor.committed_pk {
+                Some(pk) => Some(decode_pk_v1(&info.pk_specs, &pk.0).map_err(from_exn)?),
+                None => None,
+            };
+            let mut bf = Backfill::recover(DurableCursor(initial_descriptor), BTreeMap::new())
+                .map_err(from_exn)?;
             let mut chunk_index = 0u64;
             let mut total_rows = 0usize;
-            let mut cursor_values: Option<Vec<PgValue>> = None;
             let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
                 let pk_vals: Vec<PgValue> = pk_positions.iter().map(|&p| row[p].clone()).collect();
                 Ok(EncodedPkKey(
@@ -666,7 +816,6 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             };
 
             loop {
-                let binding_id = format!("{}:1", info.validated.relid);
                 let mut attempt = Attempt::register(
                     binding_id.clone(),
                     1,
@@ -773,7 +922,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                 let high_marker = WatermarkMarker {
                     kind: WatermarkKind::High,
                     attempt_token: attempt_id.token,
-                    table_binding_id: binding_id,
+                    table_binding_id: binding_id.clone(),
                     backfill_gen: 1,
                     chunk_index,
                 };
@@ -786,12 +935,25 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                 );
 
                 bf.install(attempt, &encode).map_err(from_exn)?;
+                let prev_pk = bf.durable.0.committed_pk.clone();
                 let mut persisted: Option<PartialCoverage> = None;
-                bf.publish(|cut, _rows| {
-                    persisted = Some(PartialCoverage::from(cut.0.clone()));
+                bf.publish(|cut, rows| {
+                    let cov = publish_backfill_chunk(
+                        &mut coordinator,
+                        checkpoint_ref.as_ref(),
+                        &binding_id,
+                        prev_pk.as_ref(),
+                        cut,
+                        rows,
+                    )
+                    .map_err(to_engine)?;
+                    persisted = Some(cov);
                     Ok(())
                 })
                 .map_err(from_exn)?;
+                // Release already-published chunk rows from RAM so large tables
+                // stay O(chunk_size) across arbitrarily many chunks.
+                bf.rows.clear();
                 let cov = persisted
                     .ok_or_raise(|| CliError::new("missing published partial coverage"))?;
                 chunk_index += 1;
@@ -803,12 +965,13 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                             CliError::new("EOF chunk must mark coverage complete")
                         );
                         println!(
-                            "backfill ok: table={}.{} chunks={} rows={} complete=true cut_lsn={}",
+                            "backfill ok: table={}.{} chunks={} rows={} complete=true cut_lsn={} snapshot={}",
                             quote_ident(&source.namespace),
                             quote_ident(table),
                             chunk_index,
                             total_rows,
-                            cov.committed_cut_lsn
+                            cov.committed_cut_lsn,
+                            coordinator.state().id
                         );
                         break;
                     }
@@ -821,4 +984,124 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use postberg_iceberg::IcebergCatalog;
+    use postberg_iceberg::LocalFsCatalog;
+    use postberg_index::LsmPkIndex;
+    use postberg_pg::PkColumnType;
+
+    use super::*;
+
+    #[test]
+    fn publish_backfill_chunk_commits_real_queryable_rows_to_iceberg() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).map_err(failure)?;
+        let cat = Arc::new(LocalFsCatalog::new(dir.path().join("table")).map_err(from_exn)?);
+        let idx = Arc::new(LsmPkIndex::open(dir.path().join("index")).map_err(from_exn)?);
+        let rel = Relation {
+            id: 42,
+            namespace: "public".into(),
+            name: "bf_tbl".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                },
+                Column {
+                    id: 2,
+                    name: "val".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                },
+            ],
+        };
+        let mut coordinator =
+            Coordinator::open(cat.clone(), idx, Some(rel), "slot", 3).map_err(from_exn)?;
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(
+                encode_pk_v1(&pk_specs, &row[..1]).map_err(to_engine)?,
+            ))
+        };
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(0),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 1,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+
+        for (chunk_idx, range, eof, lsn) in
+            [(0u64, 1..=50i32, false, 100u64), (1, 51..=100, true, 200)]
+        {
+            let mut attempt = Attempt::register(
+                "42:1".into(),
+                1,
+                chunk_idx,
+                bf.working.clone(),
+                &spool,
+                1 << 20,
+            )
+            .map_err(from_exn)?;
+            let aid = attempt.id.clone();
+            assert!(attempt.signal(&aid, Signal::Low(Lsn(lsn - 10))));
+            let page_rows: Vec<Vec<PgValue>> = range
+                .map(|id| vec![PgValue::I32(id), PgValue::Text(format!("row-{id}"))])
+                .collect();
+            assert!(attempt.signal(
+                &aid,
+                Signal::Page {
+                    rows: page_rows,
+                    eof,
+                }
+            ));
+            assert!(attempt.signal(&aid, Signal::High(Lsn(lsn))));
+            bf.install(attempt, &encode).map_err(from_exn)?;
+            let prev_pk = bf.durable.0.committed_pk.clone();
+            bf.publish(|cut, rows| {
+                let cov = publish_backfill_chunk(
+                    &mut coordinator,
+                    None,
+                    "42:1",
+                    prev_pk.as_ref(),
+                    cut,
+                    rows,
+                )
+                .map_err(to_engine)?;
+                assert_eq!(cov.complete, eof);
+                Ok(())
+            })
+            .map_err(from_exn)?;
+        }
+
+        // Verify Iceberg snapshots and Parquet data files hold all 100 queryable rows.
+        assert_ne!(coordinator.state().id, 0);
+        assert!(coordinator.state().files.len() >= 2);
+        let loaded = cat
+            .load()
+            .map_err(from_exn)?
+            .ok_or_raise(|| CliError::new("expected committed Iceberg state"))?;
+        let total_file_rows: u64 = loaded.files.values().map(|f| f.count).sum();
+        assert_eq!(total_file_rows, 100);
+        let live = coordinator.live().map_err(from_exn)?;
+        assert_eq!(live.len(), 100);
+        Ok(())
+    }
 }

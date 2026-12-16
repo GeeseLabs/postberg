@@ -801,8 +801,14 @@ impl Window {
             None => self.active.take(&key)?,
         };
         let (prev, _decode) = prev.unzip();
-        let prior_seq_bytes = if from_tx && _decode.as_ref().is_some_and(|c| c.is_empty()) {
-            prev.as_ref().map_or(0, |e| e.seqs.capacity() * 8)
+        let in_tx_ram = from_tx && _decode.as_ref().is_some_and(|c| c.is_empty());
+        let prior_entry_bytes = if in_tx_ram {
+            prev.as_ref().map_or(0, |e| {
+                key.0.len()
+                    + 256
+                    + e.op.as_ref().and_then(Mutation::row).map_or(0, row_bytes)
+                    + e.seqs.capacity() * 8
+            })
         } else {
             0
         };
@@ -830,10 +836,6 @@ impl Window {
         ensure!(size <= MAX_ROW_BYTES, EngineError::new("oversized row"));
         self.largest = self.largest.max(size);
         self.payload = self.payload.saturating_add(size);
-        let charge =
-            key.0.len() + 256 + size + (entry.seqs.capacity() * 8).saturating_sub(prior_seq_bytes);
-        self.tx.credits.grow(charge)?;
-        self.tx.bytes += charge;
         use Mutation::*;
         entry.op = match (entry.op, op) {
             (Some(Insert(_)), Delete) => None,
@@ -841,6 +843,28 @@ impl Window {
             (Some(Delete | Update(_)), Insert(row)) => Some(Update(row)),
             (_, op) => Some(op),
         };
+        let new_entry_bytes = key.0.len()
+            + 256
+            + entry
+                .op
+                .as_ref()
+                .and_then(Mutation::row)
+                .map_or(0, row_bytes)
+            + entry.seqs.capacity() * 8;
+        if new_entry_bytes >= prior_entry_bytes {
+            let delta = new_entry_bytes - prior_entry_bytes;
+            self.tx.credits.grow(delta)?;
+            self.tx.bytes += delta;
+        } else {
+            let release = (prior_entry_bytes - new_entry_bytes).min(self.tx.credits.bytes());
+            if release > 0 {
+                drop(self.tx.credits.split(release)?);
+            }
+            self.tx.bytes = self
+                .tx
+                .bytes
+                .saturating_sub(prior_entry_bytes - new_entry_bytes);
+        }
         self.tx.hot.insert(key, entry);
         if let Some((pool, limit)) = &self.spool
             && self.tx.bytes >= *limit
@@ -1141,6 +1165,35 @@ mod tests {
         assert!(
             leftover_staging.is_empty(),
             "spool_dir must have zero leftover Postberg staging dirs after drop, found {leftover_staging:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_hot_key_updates_do_not_double_count_tx_credits() -> Result<()> {
+        let mut window = Window::default();
+        window.begin(1, 10);
+        let key = EncodedPk::default().i32(42);
+        window.push(
+            key.clone(),
+            Mutation::Insert(vec![V::Text("a".repeat(1024))]),
+        )?;
+        let after_first = window.tx.bytes;
+        let first_credits = window.tx.credits.bytes();
+        for _ in 0..1_000 {
+            window.push(
+                key.clone(),
+                Mutation::Update(vec![V::Text("b".repeat(1024))]),
+            )?;
+        }
+        assert_eq!(
+            window.tx.bytes, after_first,
+            "updating the same hot key 1,000 times must not inflate tx.bytes"
+        );
+        assert_eq!(
+            window.tx.credits.bytes(),
+            first_credits,
+            "updating the same hot key 1,000 times must not inflate tx.credits"
         );
         Ok(())
     }

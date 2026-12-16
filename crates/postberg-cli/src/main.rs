@@ -203,9 +203,52 @@ fn status(catalog: &dyn IcebergCatalog) -> Result<()> {
     }
     Ok(())
 }
-fn compact(c: &mut Coordinator) -> Result<()> {
-    let ready = c.plan().map_err(from_exn)?.execute().map_err(from_exn)?;
-    c.finish(ready, Crash::None).map_err(from_exn)
+const MAX_COMPACT_PASSES: usize = 64;
+
+fn compact(c: &mut Coordinator) -> Result<usize> {
+    let mut passes = 0usize;
+    while passes < MAX_COMPACT_PASSES && c.fits_compaction() {
+        let plan = match c.plan() {
+            Ok(plan) => plan,
+            Err(err)
+                if postberg_engine::find_error::<postberg_engine::NoDebtProgress>(&err)
+                    .is_some() =>
+            {
+                break;
+            }
+            Err(_) if passes > 0 => break,
+            Err(err) => return Err(from_exn(err)),
+        };
+        let ready = match plan.execute() {
+            Ok(ready) => ready,
+            Err(err)
+                if passes > 0
+                    && postberg_engine::find_error::<postberg_engine::CompactionCapacity>(&err)
+                        .is_some() =>
+            {
+                c.cancel_compaction();
+                break;
+            }
+            Err(err) => {
+                c.cancel_compaction();
+                return Err(from_exn(err));
+            }
+        };
+        match c.finish(ready, Crash::None) {
+            Ok(()) => passes += 1,
+            Err(err)
+                if postberg_engine::find_error::<postberg_engine::NoDebtProgress>(&err)
+                    .is_some() =>
+            {
+                break;
+            }
+            Err(err) => return Err(from_exn(err)),
+        }
+        if c.compactions().is_empty() && !c.fits_compaction() {
+            break;
+        }
+    }
+    Ok(passes)
 }
 fn demo(dir: &Path, version: u8) -> Result<()> {
     let catalog = Arc::new(LocalFsCatalog::new(dir.join("table")).map_err(from_exn)?);
@@ -635,49 +678,66 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         coordinators.push(Some(c));
     }
 
-    // One export for all tables. The per-table COPY scratch (at most
-    // 384 MiB) expires inside the reader, before any publication.
-    let (lsn, snapshots) = if needed.is_empty() {
-        (0, vec![])
-    } else {
-        rt.block_on(pg.copy_snapshot_admitted(
+    // Stream initial COPY in bounded chunks directly into Parquet slices and
+    // external sorted PK runs so large tables bootstrap well within memory caps.
+    if !needed.is_empty() {
+        let mut active: Option<(usize, postberg_engine::OwnedBootstrapWriter)> = None;
+        let mut pending: Vec<Option<(usize, Binding)>> =
+            unpublished.into_iter().map(Some).collect();
+        rt.block_on(pg.copy_snapshot_streaming(
             &password,
             export,
             &needed,
             Some(&slot.attributes),
+            16 << 20,
+            32_768,
             |n| Credits::reserve(n).map_err(to_pg),
+            |idx, lsn, schema, rows, is_final| {
+                if active.as_ref().is_none_or(|(cur, _)| *cur != idx) {
+                    let (orig_i, binding) = pending[idx].take().ok_or_else(|| {
+                        to_pg(exn::Exn::new(CliError::new("duplicate bootstrap table")))
+                    })?;
+                    let c = open(orig_i, binding, Some(schema.clone())).map_err(to_pg)?;
+                    if c.state().id != 0 {
+                        return Err(to_pg(exn::Exn::new(CliError::new(
+                            "destination changed during COPY",
+                        ))));
+                    }
+                    let writer = c.into_bootstrap(lsn).map_err(from_exn).map_err(to_pg)?;
+                    active = Some((idx, writer));
+                }
+                let (_, writer) = active.as_mut().unwrap();
+                writer.push_chunk(rows).map_err(from_exn).map_err(to_pg)?;
+                if is_final {
+                    let (_, writer) = active.take().unwrap();
+                    let orig_i = names
+                        .iter()
+                        .position(|n| n == &needed[idx])
+                        .ok_or_else(|| {
+                            to_pg(exn::Exn::new(CliError::new("missing bootstrap table")))
+                        })?;
+                    let crash = if cfg!(debug_assertions)
+                        && env::var("POSTBERG_TEST_CRASH_AFTER_LEASE").as_ref()
+                            == Ok(&names[orig_i])
+                    {
+                        Crash::AfterLease
+                    } else {
+                        Crash::None
+                    };
+                    let (c, _) = writer.finish(crash).map_err(from_exn).map_err(to_pg)?;
+                    coordinators[orig_i] = Some(c);
+                }
+                Ok(())
+            },
         ))
-        .map_err(from_exn)?
-    };
-    // Certify the shared snapshot before publication and recheck the
-    // contract before advancing the global checkpoint.
-    let certification = rt
-        .block_on(pg.certification(&password, slot.attributes))
         .map_err(from_exn)?;
-    ensure!(
-        snapshots.len() == unpublished.len(),
-        CliError::new("missing initial copy")
-    );
-    for ((i, binding), (schema, rows, row_credits)) in unpublished.into_iter().zip(snapshots) {
-        let mut c = open(i, binding, Some(schema))?;
-        ensure!(
-            c.state().id == 0,
-            CliError::new("destination changed during COPY")
-        );
-        for row in rows {
-            c.insert(row).map_err(from_exn)?;
-        }
-        drop(row_credits);
-        let crash = if cfg!(debug_assertions)
-            && env::var("POSTBERG_TEST_CRASH_AFTER_LEASE").as_ref() == Ok(&names[i])
-        {
-            Crash::AfterLease
-        } else {
-            Crash::None
-        };
-        c.flush(lsn, crash).map_err(from_exn)?;
-        coordinators[i] = Some(c);
     }
+    // Certify the shared snapshot and recheck the contract before advancing
+    // the global checkpoint.
+    let slot_attributes = slot.attributes;
+    let certification = rt
+        .block_on(pg.certification(&password, slot_attributes.clone()))
+        .map_err(from_exn)?;
     let coordinators = coordinators
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -698,10 +758,12 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         )
         .map_err(from_exn)?;
     }
-    let certification = Arc::new(certification);
+    let certification = Arc::new(std::sync::Mutex::new(Arc::new(certification)));
     let verifier = certification.clone();
     let handle = rt.handle().clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    aimd.set_shutdown(shutdown.clone());
+    cp.set_shutdown(shutdown.clone());
     let registry = metrics::MetricsRegistry::default();
     registry.update(|s| {
         s.healthy = true;
@@ -715,22 +777,39 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
     if let Some(h) = &metrics_handle {
         eprintln!("metrics listening on http://{}", h.local_addr());
     }
-    install_signal_handlers(&rt, shutdown.clone(), registry.clone(), config_path);
+    let (reload_tx, reload_rx) = std::sync::mpsc::channel();
+    install_signal_handlers(
+        &rt,
+        shutdown.clone(),
+        registry.clone(),
+        config_path,
+        reload_tx,
+    );
     let mut replication =
         replication::ReplicationLoop::certified(coordinators, &config, move || {
-            handle.block_on(verifier.verify()).map_err(from_exn)
+            let current = verifier.lock().unwrap().clone();
+            handle.block_on(current.verify()).map_err(from_exn)
         })?
         .with_shutdown(shutdown.clone())
-        .with_metrics(registry.clone());
+        .with_metrics(registry.clone())
+        .with_aimd(aimd.clone())
+        .with_reload_rx(reload_rx);
     let mut watchdog = ProgressWatchdog::new(
         replication.acked_lsn(),
         config.max_no_progress_replays.unwrap_or(3),
+    );
+    let mut reconnect_backoff = replication::ReconnectBackoff::new(
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_secs(5),
+        10,
     );
     rt.block_on(pg.start(replication.acked_lsn()))
         .map_err(from_exn)?;
     let mut current_pg = pg;
     let result = loop {
-        match replication.stream(&rt, current_pg, &certification, &mut watchdog) {
+        let cert_snapshot = certification.lock().unwrap().clone();
+        let before_lsn = replication.acked_lsn();
+        match replication.stream(&rt, current_pg, &cert_snapshot, &mut watchdog) {
             Ok(()) => break Ok(()),
             Err(err) if error::find_error::<replication::RedDrainDisconnect>(&err).is_some() => {
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
@@ -748,6 +827,59 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                     .map_err(from_exn)?;
                 current_pg = reconnected;
             }
+            Err(err) if replication::is_transient_pg_disconnect(&err) => {
+                if replication.acked_lsn() > before_lsn {
+                    reconnect_backoff.reset();
+                }
+                eprintln!(
+                    "transient PostgreSQL disconnect ({err}); attempting exponential-backoff reconnect"
+                );
+                let mut reconnected_pair = None;
+                while let Some(should_continue) = reconnect_backoff.wait_or_shutdown(&shutdown) {
+                    if !should_continue {
+                        break;
+                    }
+                    match rt.block_on(async {
+                        let (mut next_pg, _) = connect_source(
+                            source,
+                            &password,
+                            config.wire_limit(),
+                            &mut Credits::default(),
+                        )
+                        .await?;
+                        let next_cert = next_pg
+                            .certification(&password, slot_attributes.clone())
+                            .await
+                            .map_err(from_exn)?;
+                        next_pg
+                            .start(replication.acked_lsn())
+                            .await
+                            .map_err(from_exn)?;
+                        Ok::<_, exn::Exn<CliError>>((next_pg, next_cert))
+                    }) {
+                        Ok(pair) => {
+                            reconnected_pair = Some(pair);
+                            break;
+                        }
+                        Err(reconnect_err) => {
+                            eprintln!(
+                                "PostgreSQL reconnect attempt {} failed: {reconnect_err}",
+                                reconnect_backoff.attempts()
+                            );
+                        }
+                    }
+                }
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break Ok(());
+                }
+                match reconnected_pair {
+                    Some((next_pg, next_cert)) => {
+                        *certification.lock().unwrap() = Arc::new(next_cert);
+                        current_pg = next_pg;
+                    }
+                    None => break Err(err),
+                }
+            }
             Err(err) => break Err(err),
         }
     };
@@ -763,6 +895,7 @@ fn install_signal_handlers(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     registry: metrics::MetricsRegistry,
     config_path: Option<PathBuf>,
+    reload_tx: std::sync::mpsc::Sender<Vec<String>>,
 ) {
     #[cfg(unix)]
     {
@@ -815,6 +948,7 @@ fn install_signal_handlers(
                             .map(|name| (name.clone(), reconcile_tables::TableState::Active))
                             .collect();
                         let plan = reconcile_tables::plan(&desired, &current);
+                        let _ = reload_tx.send(desired);
                         eprintln!(
                             "SIGHUP reloaded {}: add={:?} resume={:?} cutover={:?} remove={:?} unchanged={}",
                             path.display(),
@@ -833,7 +967,7 @@ fn install_signal_handlers(
         });
     }
     #[cfg(not(unix))]
-    let _ = (config_path, registry);
+    let _ = (config_path, registry, reload_tx);
 }
 
 fn run_status(config: &Config, json_output: bool) -> Result<()> {
@@ -1189,7 +1323,7 @@ fn run_maintenance_with_checkpoint(
             ..Default::default()
         })
         .map_err(from_exn)?;
-        compact(&mut c)?;
+        let _passes = compact(&mut c)?;
         dest.status()?;
     }
     if cmd == "gc"
@@ -1630,5 +1764,61 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
             "manual `{cmd}` must leave zero Postberg staging leftovers in spool_dir, found {leftovers:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn exhaustive_compact_drains_multiple_batches_in_one_call() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool)?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path().join("table"))?);
+    let idx = Arc::new(LsmPkIndex::open(dir.path().join("index"))?);
+    let rel = Relation {
+        id: 1,
+        namespace: "public".into(),
+        name: "many_files".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                id: 1,
+                name: "id".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+            },
+            Column {
+                id: 2,
+                name: "val".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+            },
+        ],
+    };
+    let mut c = Coordinator::open(cat, idx, Some(rel), "slot", 3)?;
+    c.configure_spill(&spool, 4 << 20)?;
+    c.configure_compaction(postberg_engine::CompactionLimits {
+        memory: 16 << 20,
+        l0_trigger: 4,
+        ..Default::default()
+    })?;
+    // Commit 24 separate small L0 files (6x the single-pass batch cap).
+    for batch in 1..=24i32 {
+        c.insert(vec![V::I32(batch), V::Text(format!("v{batch}"))])?;
+        c.flush(batch as u64 * 10, Crash::None)?;
+    }
+    assert_eq!(c.state().files.len(), 24);
+    let passes = compact(&mut c)?;
+    assert!(
+        passes >= 2,
+        "exhaustive compact must loop across multiple batches, ran {passes}"
+    );
+    assert_eq!(
+        c.state().files.len(),
+        1,
+        "all 24 small L0 files must consolidate down to 1 clean file"
+    );
+    assert_eq!(c.live()?.len(), 24);
     Ok(())
 }

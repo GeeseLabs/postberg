@@ -957,6 +957,240 @@ impl Replication {
         ensure!(done, PgError::new("truncated COPY"));
         Ok((rel, rows))
     }
+
+    /// Stream initial COPY for all `names` under one consistent exported snapshot
+    /// in bounded chunks, invoking `on_chunk(table_idx, lsn, &rel, rows, is_final)`
+    /// so arbitrarily large tables bootstrap within a tight memory ceiling.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streaming snapshot bootstrap passes explicit snapshot guard, chunk caps, and callbacks"
+    )]
+    pub async fn copy_snapshot_streaming<T>(
+        &mut self,
+        password: &str,
+        owned: Option<LockedSnapshot>,
+        names: &[String],
+        expected: Option<&Attributes>,
+        chunk_max_bytes: usize,
+        chunk_max_rows: usize,
+        reserve: impl Fn(usize) -> Result<T>,
+        mut on_chunk: impl FnMut(usize, u64, &Relation, Vec<PgTuple>, bool) -> Result<()>,
+    ) -> Result<u64> {
+        ensure!(
+            chunk_max_bytes > 0 && chunk_max_rows > 0,
+            PgError::new("streaming COPY chunk limits must be positive")
+        );
+        let s = &self.source;
+        let client = self.sql(password).await?;
+        let exists = client
+            .query_opt(
+                "SELECT active, plugin, database FROM pg_replication_slots WHERE slot_name=$1",
+                &[&s.slot],
+            )
+            .await
+            .or_raise(|| PgError::new(format!("failed to query replication slot '{}'", s.slot)))?;
+        let persistent_export = owned.is_some() || exists.is_none();
+        let mut temporary;
+        let LockedSnapshot {
+            export: (lsn, id),
+            guard,
+        } = if let Some(snapshot) = owned {
+            snapshot
+        } else if let Some(row) = exists {
+            let plugin: String = row
+                .try_get(1)
+                .or_raise(|| PgError::new("failed to decode slot plugin"))?;
+            let database: String = row
+                .try_get(2)
+                .or_raise(|| PgError::new("failed to decode slot database"))?;
+            ensure!(
+                !row.get::<_, bool>(0) && plugin == "pgoutput" && database == s.database,
+                PgError::new("incompatible or active replication slot")
+            );
+            temporary = Self::connect_limited(s.clone(), password, self.reader.limit).await?;
+            temporary
+                .guarded_export(
+                    password,
+                    &format!("postberg_{} TEMPORARY", uuid::Uuid::new_v4().simple()),
+                )
+                .await?
+        } else {
+            self.create_owned_slot(password).await?
+        };
+        client
+            .batch_execute(&format!(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{id}'"
+            ))
+            .await
+            .or_raise(|| PgError::new("failed to import exported snapshot"))?;
+        let s = &self.source;
+        client
+            .batch_execute("SET LOCAL row_security = off")
+            .await
+            .or_raise(|| PgError::new("failed to disable row_security for COPY"))?;
+        for name in names {
+            identifier(name)?;
+            client
+                .batch_execute(&format!(
+                    "LOCK TABLE \"{}\".\"{}\" IN ACCESS SHARE MODE NOWAIT",
+                    s.namespace, name
+                ))
+                .await
+                .or_raise(|| {
+                    PgError::new(format!(
+                        "failed to lock table \"{}\".\"{name}\" before COPY",
+                        s.namespace
+                    ))
+                })?;
+        }
+        verify_contract(&client, s, expected)
+            .await
+            .or_raise(|| PgError::new("source contract changed before COPY"))?;
+        for (idx, name) in names.iter().enumerate() {
+            self.copy_table_streaming(
+                &client,
+                name.clone(),
+                idx,
+                lsn,
+                chunk_max_bytes,
+                chunk_max_rows,
+                &reserve,
+                &mut on_chunk,
+            )
+            .await?;
+        }
+        guard
+            .client
+            .batch_execute("COMMIT")
+            .await
+            .or_raise(|| PgError::new("failed to commit snapshot guard transaction"))?;
+        client
+            .batch_execute("COMMIT")
+            .await
+            .or_raise(|| PgError::new("failed to commit COPY transaction"))?;
+        if persistent_export {
+            self.feedback
+                .send(Some(b'Q'), b"RESET lock_timeout\0")
+                .await?;
+            while self.reader.recv().await?.0 != b'Z' {}
+        }
+        Ok(lsn)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal COPY chunk streamer threads table metadata, chunk bounds, and callbacks"
+    )]
+    async fn copy_table_streaming<T>(
+        &self,
+        client: &tokio_postgres::Client,
+        name: String,
+        table_idx: usize,
+        lsn: u64,
+        chunk_max_bytes: usize,
+        chunk_max_rows: usize,
+        reserve: &impl Fn(usize) -> Result<T>,
+        on_chunk: &mut impl FnMut(usize, u64, &Relation, Vec<PgTuple>, bool) -> Result<()>,
+    ) -> Result<()> {
+        let s = &self.source;
+        let table = format!("\"{}\".\"{}\"", s.namespace, name);
+        let cols = client
+            .query(
+                "SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod,
+                  EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
+                  FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",
+                &[&table],
+            )
+            .await
+            .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
+        let rel = Relation {
+            id: cols
+                .first()
+                .ok_or_raise(|| PgError::new("missing source table"))?
+                .get(0),
+            namespace: s.namespace.clone(),
+            name,
+            identity: b'd',
+            columns: cols
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Column {
+                    name: r.get(1),
+                    oid: r.get(2),
+                    typmod: r.get(3),
+                    key: r.get(4),
+                    id: i as i32 + 1,
+                })
+                .collect(),
+        };
+        ensure!(
+            rel.columns.iter().any(|c| c.key),
+            PgError::new("primary key required")
+        );
+        let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
+        let framing = 2 + 4 * rel.columns.len();
+        let query = format!(
+            "SELECT coalesce(max(octet_length(pg_catalog.record_send(t.*))), 0) FROM ONLY {table} t"
+        );
+        let largest = usize::try_from(
+            client
+                .query_one(&query, &[])
+                .await
+                .or_raise(|| PgError::new(format!("failed to estimate COPY row size for {table}")))?
+                .get::<_, i32>(0),
+        )
+        .or_raise(|| PgError::new("negative or overflowing COPY row size"))?;
+        let row = largest.saturating_sub(framing);
+        ensure!(
+            4 + 19 + row <= self.reader.limit as usize,
+            PgError::new("initial COPY exceeds pre-allocation limit (max_wire_frame_bytes)")
+        );
+        let stream = client
+            .copy_out(&*format!("COPY {table} TO STDOUT (FORMAT binary)"))
+            .await
+            .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
+        pin_mut!(stream);
+
+        let _chunk_scratch = reserve(chunk_max_bytes.saturating_mul(2).max(1 << 20))?;
+        let mut rows = Vec::new();
+        let mut chunk_bytes = 0usize;
+        let mut header = true;
+        let mut done = false;
+        while let Some(chunk) = stream
+            .try_next()
+            .await
+            .or_raise(|| PgError::new(format!("failed reading binary COPY stream for {table}")))?
+        {
+            ensure!(
+                chunk.len() + 4 <= self.reader.limit as usize,
+                PgError::new("COPY exceeds max_wire_frame_bytes")
+            );
+            let mut r = Reader(&chunk);
+            if header {
+                copy_header(&mut r)?;
+                header = false;
+            }
+            while !r.0.is_empty() {
+                ensure!(!done, PgError::new("COPY trailing data"));
+                match copy_row(&rel, &mut r)? {
+                    Some(decoded) => {
+                        chunk_bytes = chunk_bytes
+                            .saturating_add(chunk.len())
+                            .saturating_add(overhead);
+                        rows.push(decoded);
+                        if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
+                            on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
+                            chunk_bytes = 0;
+                        }
+                    }
+                    None => done = true,
+                }
+            }
+        }
+        ensure!(done, PgError::new("truncated COPY"));
+        on_chunk(table_idx, lsn, &rel, rows, true)?;
+        Ok(())
+    }
     pub async fn start(&mut self, lsn: u64) -> Result<()> {
         let q = format!(
             "START_REPLICATION SLOT {} LOGICAL {} (proto_version '2', publication_names '{}', binary 'true', streaming 'on', messages 'true')\0",

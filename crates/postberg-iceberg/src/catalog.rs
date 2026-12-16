@@ -1096,7 +1096,9 @@ impl RestCatalog {
                                 err,
                             ));
                         }
-                        std::thread::sleep(backoff);
+                        if !self.aimd.sleep_backoff(backoff) {
+                            return Err(crate::error::failure(err));
+                        }
                         attempt += 1;
                         continue;
                     }
@@ -1125,7 +1127,13 @@ impl RestCatalog {
                         detail: format!("catalog GET {} backoff after HTTP {code}", self.url()),
                     }));
                 }
-                std::thread::sleep(backoff);
+                if !self.aimd.sleep_backoff(backoff) {
+                    return Err(crate::error::failure(AimdError::Throttled {
+                        pool,
+                        semantics,
+                        status: code,
+                    }));
+                }
                 attempt += 1;
                 continue;
             }

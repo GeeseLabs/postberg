@@ -936,6 +936,69 @@ impl Coordinator {
         let upload = self.freeze(lsn)?;
         self.publish_uploaded(upload.execute(crash)?, crash)
     }
+
+    /// Begin streaming initial table bootstrap, taking ownership of `self` and
+    /// returning it from [`OwnedBootstrapWriter::finish`].
+    pub fn into_bootstrap(mut self, lsn: u64) -> Result<OwnedBootstrapWriter> {
+        let state = self.init_bootstrap_state(lsn)?;
+        Ok(OwnedBootstrapWriter {
+            coord: Some(Box::new(self)),
+            state,
+        })
+    }
+
+    /// Begin streaming initial table bootstrap for an empty destination (`state.id == 0`).
+    ///
+    /// Rows are sorted, encoded to Parquet, uploaded to object storage, and spilled into
+    /// bounded external sorted runs in chunks well below the 128 MiB / 256 MiB limits,
+    /// then committed atomically as one Iceberg snapshot in [`BootstrapWriter::finish`].
+    pub fn begin_bootstrap(&mut self, lsn: u64) -> Result<BootstrapWriter<'_>> {
+        let state = self.init_bootstrap_state(lsn)?;
+        Ok(BootstrapWriter { coord: self, state })
+    }
+
+    fn init_bootstrap_state(&mut self, lsn: u64) -> Result<BootstrapState> {
+        ensure!(
+            !self.failed && self.publication.frozen.is_empty() && self.state.id == 0,
+            EngineError::new("streaming bootstrap requires an empty, healthy destination")
+        );
+        self.catalog.acquire(self.state.id).map_err(from_exn)?;
+        let lease = self
+            .publication
+            .checkpoint
+            .as_ref()
+            .map(|(cp, b)| {
+                cp.staging(
+                    b,
+                    self.catalog.store().root().into(),
+                    None,
+                    self.catalog.retention(),
+                    self.catalog.is_exclusive_local(),
+                )
+            })
+            .transpose()?;
+        let dir = if let Some((pool, _)) = &self.buffer.spool {
+            crate::LockedTempDir::new_in(&pool.dir)?
+        } else {
+            crate::LockedTempDir::new()?
+        };
+        let pk_runs = crate::runs::Runs::new(dir.path(), 32 << 20);
+        let mut next = self.state.successor();
+        next.lsn = lsn;
+        next.staging_id = lease.clone();
+        Ok(BootstrapState {
+            lsn,
+            lease,
+            next,
+            _dir: dir,
+            pk_runs: Some(pk_runs),
+            chunk_rows: Vec::new(),
+            chunk_bytes: 0,
+            chunk_bytes_limit: CHUNK_BYTES,
+            chunk_rows_limit: 32_768,
+            total_rows: 0,
+        })
+    }
     pub(crate) fn publish(
         &mut self,
         next: State,
@@ -1132,6 +1195,332 @@ impl Coordinator {
         self.resident = successor_credits;
         self.failed = false;
         Ok(())
+    }
+}
+
+struct BootstrapState {
+    lsn: u64,
+    lease: Option<String>,
+    next: State,
+    _dir: crate::LockedTempDir,
+    pk_runs: Option<crate::runs::Runs>,
+    chunk_rows: Vec<(EncodedPk, PgTuple)>,
+    chunk_bytes: usize,
+    chunk_bytes_limit: usize,
+    chunk_rows_limit: usize,
+    total_rows: u64,
+}
+
+impl BootstrapState {
+    fn push_row(&mut self, coord: &Coordinator, row: PgTuple) -> Result<()> {
+        let pk = key(&coord.relation, &row)?;
+        let rb = row_bytes(&row)
+            .saturating_add(pk.0.len())
+            .saturating_add(64);
+        self.chunk_rows.push((pk, row));
+        self.chunk_bytes = self.chunk_bytes.saturating_add(rb);
+        if self.chunk_bytes >= self.chunk_bytes_limit
+            || self.chunk_rows.len() >= self.chunk_rows_limit
+        {
+            self.flush_chunk(coord)?;
+        }
+        Ok(())
+    }
+
+    fn flush_chunk(&mut self, coord: &Coordinator) -> Result<()> {
+        if self.chunk_rows.is_empty() {
+            return Ok(());
+        }
+        let mut batch = std::mem::take(&mut self.chunk_rows);
+        self.chunk_bytes = 0;
+        batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for pair in batch.windows(2) {
+            ensure!(
+                pair[0].0 != pair[1].0,
+                EngineError::new("duplicate primary key in initial bootstrap")
+            );
+        }
+        let mut keys = Vec::with_capacity(batch.len());
+        let mut rows = Vec::with_capacity(batch.len());
+        for (pk, row) in batch {
+            keys.push(pk);
+            rows.push(row);
+        }
+        let store = coord.catalog.store();
+        let mut file = write_data(
+            &*store,
+            &coord.relation,
+            &rows,
+            &keys,
+            None,
+            self.lease.as_deref(),
+        )?;
+        drop(rows);
+        self.next.next_file = self
+            .next
+            .next_file
+            .checked_add(1)
+            .ok_or_raise(|| EngineError::new("file ID overflow"))?;
+        let file_id = self.next.next_file;
+        file.snapshot = self.next.id;
+        file.lsn = self.lsn;
+        self.next.stats.insert(
+            file_id,
+            postberg_iceberg::FileStats {
+                tier: postberg_iceberg::Tier::L0,
+                min_pk: keys[0].0.clone(),
+                max_pk: keys.last().unwrap().0.clone(),
+                ..Default::default()
+            },
+        );
+        self.next.files.insert(file_id, file);
+
+        let runs = self
+            .pk_runs
+            .as_mut()
+            .ok_or_raise(|| EngineError::new("bootstrap already finished"))?;
+        for (row_pos, pk) in keys.into_iter().enumerate() {
+            let loc = RowLocation {
+                file_id,
+                row_pos: u32::try_from(row_pos).map_err(failure)?,
+                commit_lsn: self.lsn,
+            };
+            runs.push(pk.0, loc.encode().to_vec())?;
+            self.total_rows += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, coord: &mut Coordinator, crash: Crash) -> Result<u64> {
+        self.flush_chunk(coord)?;
+        ensure!(
+            crash != Crash::AfterLease,
+            EngineError::new("injected crash after lease")
+        );
+        let lease = self.lease.take();
+        let mut pk_runs = self
+            .pk_runs
+            .take()
+            .ok_or_raise(|| EngineError::new("bootstrap already finished"))?;
+        pk_runs.flush()?;
+        let mut next = std::mem::take(&mut self.next);
+        let lsn = self.lsn;
+        let total_rows = self.total_rows;
+
+        coord.failed = true;
+        let _worker = Credits::worker(CATALOG_BYTES)?;
+        let mut meta = coord.catalog.metadata().map_err(from_exn)?;
+        next.allocate(&meta).map_err(from_exn)?;
+        next.catalog_retention = matches!(
+            coord.catalog.retention(),
+            Some(postberg_iceberg::Retention::Catalog { .. })
+        );
+        if let Some((cp, binding)) = &coord.publication.checkpoint {
+            next.pinned = cp.pins(binding);
+        }
+        let successor_credits = Coordinator::reserve_state(&next, &coord.relation)?;
+        let prepared = if let Some((cp, binding)) = &coord.publication.checkpoint {
+            ensure!(
+                meta["table-uuid"] == binding.table_uuid,
+                EngineError::new("catalog UUID changed")
+            );
+            let predecessor = coord.publication.predecessor();
+            let successor = predecessor
+                .checked_add(1)
+                .ok_or_raise(|| EngineError::new("batch ID overflow"))?;
+            let mut proposal = Proposal {
+                key: binding.key(),
+                lease: lease.ok_or_raise(|| EngineError::new("missing staging lease"))?,
+                parent: coord.state.id,
+                predecessor,
+                successor,
+                commits: vec![],
+                cancellations: vec![],
+            };
+            let mut retries = 0;
+            loop {
+                let p = cp.prepare_with(proposal.clone(), &next, || {
+                    postberg_iceberg::commit_request(
+                        &*coord.catalog.store(),
+                        &meta,
+                        coord.state.id,
+                        &next,
+                        "overwrite",
+                    )
+                    .map_err(from_exn)
+                })?;
+                ensure!(
+                    crash != Crash::BeforeCatalog,
+                    EngineError::new("injected crash after PREPARED")
+                );
+                let outcome = cp.post(&p, &*coord.catalog)?;
+                if outcome == Outcome::Rejected && retries < 8 {
+                    meta = coord.catalog.metadata().map_err(from_exn)?;
+                    if p.allocation_lost(&meta) {
+                        proposal.lease = cp.retry_allocation(&p, &meta)?;
+                        next.staging_id = Some(proposal.lease.clone());
+                        next.allocate(&meta).map_err(from_exn)?;
+                        next.pinned = cp.pins(binding);
+                        retries += 1;
+                        continue;
+                    }
+                }
+                if outcome != Outcome::Committed {
+                    cp.finish(&p, outcome)?;
+                    bail!(EngineError::new("catalog rejected proposal"));
+                }
+                break Some((cp, p));
+            }
+        } else {
+            ensure!(
+                crash != Crash::BeforeCatalog,
+                EngineError::new("injected crash before catalog")
+            );
+            coord
+                .catalog
+                .commit(coord.state.id, &next, "overwrite")
+                .map_err(from_exn)?;
+            None
+        };
+        bind_dictionary(
+            &mut next,
+            &meta,
+            prepared
+                .as_ref()
+                .map_or(0, |(_, p)| p.successor.dict_generation),
+        )?;
+        ensure!(
+            crash != Crash::AfterCatalog,
+            EngineError::new("injected crash after catalog")
+        );
+        let table = coord.relation.id;
+        let mut runs_slot = Some(pk_runs);
+        coord
+            .index
+            .rebuild(table, cursor(&next), &mut |emit| {
+                let runs = runs_slot.take().ok_or_else(|| {
+                    exn::Exn::new(postberg_index::IndexError::new("runs consumed"))
+                })?;
+                let mut prev: Option<Vec<u8>> = None;
+                runs.merge(None, |(k, v)| {
+                    ensure!(
+                        prev.as_ref() != Some(&k),
+                        EngineError::new("duplicate primary key in initial bootstrap")
+                    );
+                    let loc = RowLocation::decode(&v).map_err(from_exn)?;
+                    prev = Some(k.clone());
+                    emit(EncodedPk(k), loc).map_err(from_exn)
+                })
+                .map_err(to_index)
+            })
+            .map_err(from_exn)?;
+        ensure!(
+            crash != Crash::AfterIndex,
+            EngineError::new("injected crash after index")
+        );
+        if let Some((cp, p)) = prepared {
+            cp.finish(&p, Outcome::Committed)?;
+            coord.publication.current_published_batch_id = p.successor_batch_id;
+        }
+        coord.ack = coord.ack.max(lsn);
+        next.removed = Vec::new();
+        next.pinned.clear();
+        next.inherited.clear();
+        coord.state = next;
+        coord.resident = successor_credits;
+        coord.failed = false;
+        Ok(total_rows)
+    }
+
+    fn abandon_if_active(&mut self, coord: &Coordinator) {
+        if let Some(lease) = self.lease.take()
+            && let Some((cp, _)) = &coord.publication.checkpoint
+        {
+            let _ = cp.abandon(lease);
+        }
+    }
+}
+
+/// Borrowed chunked streaming writer for initial table bootstrap.
+pub struct BootstrapWriter<'a> {
+    coord: &'a mut Coordinator,
+    state: BootstrapState,
+}
+
+impl BootstrapWriter<'_> {
+    /// Override per-chunk memory and row flush thresholds.
+    pub fn with_chunk_limits(mut self, max_bytes: usize, max_rows: usize) -> Self {
+        self.state.chunk_bytes_limit = max_bytes.max(1);
+        self.state.chunk_rows_limit = max_rows.max(1);
+        self
+    }
+
+    pub fn push_row(&mut self, row: PgTuple) -> Result<()> {
+        self.state.push_row(self.coord, row)
+    }
+
+    pub fn push_chunk(&mut self, rows: impl IntoIterator<Item = PgTuple>) -> Result<()> {
+        for row in rows {
+            self.push_row(row)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_chunk(&mut self) -> Result<()> {
+        self.state.flush_chunk(self.coord)
+    }
+
+    pub fn finish(mut self, crash: Crash) -> Result<u64> {
+        self.state.finish(self.coord, crash)
+    }
+}
+
+impl Drop for BootstrapWriter<'_> {
+    fn drop(&mut self) {
+        self.state.abandon_if_active(self.coord);
+    }
+}
+
+/// Owned chunked streaming writer for initial table bootstrap that returns its
+/// [`Coordinator`] once committed.
+pub struct OwnedBootstrapWriter {
+    coord: Option<Box<Coordinator>>,
+    state: BootstrapState,
+}
+
+impl OwnedBootstrapWriter {
+    pub fn with_chunk_limits(mut self, max_bytes: usize, max_rows: usize) -> Self {
+        self.state.chunk_bytes_limit = max_bytes.max(1);
+        self.state.chunk_rows_limit = max_rows.max(1);
+        self
+    }
+
+    pub fn push_chunk(&mut self, rows: impl IntoIterator<Item = PgTuple>) -> Result<()> {
+        let coord = self
+            .coord
+            .as_ref()
+            .ok_or_raise(|| EngineError::new("bootstrap already finished"))?;
+        for row in rows {
+            self.state.push_row(coord, row)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, crash: Crash) -> Result<(Coordinator, u64)> {
+        let mut coord = self
+            .coord
+            .take()
+            .ok_or_raise(|| EngineError::new("bootstrap already finished"))?;
+        let rows = self.state.finish(&mut coord, crash)?;
+        Ok((*coord, rows))
+    }
+}
+
+impl Drop for OwnedBootstrapWriter {
+    fn drop(&mut self) {
+        if let Some(coord) = &self.coord {
+            self.state.abandon_if_active(coord);
+        }
     }
 }
 impl Coordinator {

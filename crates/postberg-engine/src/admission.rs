@@ -287,6 +287,9 @@ impl SpoolQuota {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes
+    }
     pub fn reserve(
         &mut self,
         xid: u32,

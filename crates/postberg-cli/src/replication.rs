@@ -248,6 +248,8 @@ pub struct ReplicationLoop {
     mem_disk: MemDiskController,
     wal_lag: WalLagLevel,
     wal_headroom: Option<u64>,
+    wal_lag_bytes: u64,
+    wal_tte_seconds: Option<u64>,
     spool_limits: SpoolLimits,
     allow_tmp_spool: bool,
     heartbeat_interval: Duration,
@@ -259,6 +261,117 @@ pub struct ReplicationLoop {
     max_no_progress_replays: u32,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     metrics: Option<crate::metrics::MetricsRegistry>,
+    aimd: Arc<postberg_iceberg::S3AimdLimiter>,
+    last_memory_used_bytes: u64,
+    last_disk_used_bytes: u64,
+    last_disk_limit_bytes: u64,
+    reload_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    removed_tables: std::collections::BTreeSet<String>,
+    pending_added_tables: std::collections::BTreeSet<String>,
+}
+
+/// Bounded exponential backoff controller for transient reconnects (PG walsender
+/// disconnects, transient transport drops) that aborts immediately on shutdown.
+pub struct ReconnectBackoff {
+    initial: Duration,
+    max_delay: Duration,
+    max_attempts: u32,
+    attempts: u32,
+}
+
+impl ReconnectBackoff {
+    pub fn new(initial: Duration, max_delay: Duration, max_attempts: u32) -> Self {
+        Self {
+            initial: initial.max(Duration::from_millis(1)),
+            max_delay: max_delay.max(initial),
+            max_attempts: max_attempts.max(1),
+            attempts: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Compute the next backoff delay, or `None` once `max_attempts` is exhausted.
+    pub fn next_delay(&mut self) -> Option<Duration> {
+        if self.attempts >= self.max_attempts {
+            return None;
+        }
+        let shift = self.attempts.min(16);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let delay = self.initial.saturating_mul(factor).min(self.max_delay);
+        self.attempts += 1;
+        Some(delay)
+    }
+
+    /// Sleep for the next backoff interval, aborting immediately and returning `false`
+    /// if `shutdown` becomes `true` or the retry budget is exhausted.
+    pub fn wait_or_shutdown(&mut self, shutdown: &std::sync::atomic::AtomicBool) -> Option<bool> {
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return Some(false);
+        }
+        let delay = self.next_delay()?;
+        let step = Duration::from_millis(25);
+        let mut remaining = delay;
+        while !remaining.is_zero() {
+            if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                return Some(false);
+            }
+            let chunk = remaining.min(step);
+            std::thread::sleep(chunk);
+            remaining = remaining.saturating_sub(chunk);
+        }
+        Some(!shutdown.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Classify whether a replication error is a transient PostgreSQL transport /
+/// walsender disconnect eligible for bounded exponential-backoff reconnect.
+pub fn is_transient_pg_disconnect(err: &exn::Exn<CliError>) -> bool {
+    let msg = format!("{err:?}").to_ascii_lowercase();
+    let fatal = [
+        "writer fenced",
+        "checkpoint regressed",
+        "unproven ddl",
+        "poisoned",
+        "slot regressed",
+        "slot disappeared",
+        "slot incarnation changed",
+        "source lineage or membership changed",
+        "incompatible or active replication slot",
+        "authentication failed",
+        "password authentication",
+        "permission denied",
+        "primary key required",
+        "replay without checkpoint progress",
+    ];
+    if fatal.iter().any(|needle| msg.contains(needle)) {
+        return false;
+    }
+    [
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "replication heartbeat failed",
+        "heartbeat stopped",
+        "heartbeat disconnected",
+        "heartbeat write timed out",
+        "connection closed",
+        "connection refused",
+        "connection aborted",
+        "terminating connection",
+        "adminshutdown",
+        "crashshutdown",
+        "cannotconnectnow",
+        "timed out",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
 }
 
 const REPLAY_ALLOWANCE: usize = MUTATION_HEADROOM + (32 << 20) + (128 << 20);
@@ -556,6 +669,8 @@ impl ReplicationLoop {
             mem_disk,
             wal_lag: WalLagLevel::Normal,
             wal_headroom: None,
+            wal_lag_bytes: 0,
+            wal_tte_seconds: None,
             spool_limits,
             allow_tmp_spool,
             heartbeat_interval: Duration::from_millis(
@@ -571,6 +686,13 @@ impl ReplicationLoop {
             max_no_progress_replays: config.max_no_progress_replays.unwrap_or(3),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metrics: None,
+            aimd: Arc::new(postberg_iceberg::S3AimdLimiter::default()),
+            last_memory_used_bytes: 0,
+            last_disk_used_bytes: 0,
+            last_disk_limit_bytes: spool_limits.max_bytes,
+            reload_rx: None,
+            removed_tables: std::collections::BTreeSet::new(),
+            pending_added_tables: std::collections::BTreeSet::new(),
         })
     }
 
@@ -584,26 +706,171 @@ impl ReplicationLoop {
         self
     }
 
+    pub fn with_aimd(mut self, aimd: Arc<postberg_iceberg::S3AimdLimiter>) -> Self {
+        self.aimd = aimd;
+        self
+    }
+
+    pub fn with_reload_rx(mut self, rx: std::sync::mpsc::Receiver<Vec<String>>) -> Self {
+        self.reload_rx = Some(rx);
+        self
+    }
+
+    /// Reconcile live table routing against a reloaded declarative table list (e.g. `SIGHUP`).
+    /// Removed tables are flushed and unrouted without deleting destination data; re-added
+    /// known tables are re-enabled and newly declared tables are tracked for activation.
+    pub fn apply_table_reload(
+        &mut self,
+        desired: &[String],
+    ) -> Result<crate::reconcile_tables::ReconcilePlan> {
+        use crate::reconcile_tables::TableState;
+
+        let mut current = BTreeMap::new();
+        for table in &self.tables {
+            let name = table.coordinator.relation().name.clone();
+            let state = if self.removed_tables.contains(&name) {
+                TableState::Retired
+            } else {
+                TableState::Active
+            };
+            current.insert(name, state);
+        }
+        let plan = crate::reconcile_tables::plan(desired, &current);
+
+        if !plan.to_remove.is_empty() {
+            // Drain any buffered events for removed tables before detaching their routes.
+            if self.inflight.is_some()
+                || self.tables.iter().any(|t| {
+                    plan.to_remove.contains(&t.coordinator.relation().name) && t.dirty_at.is_some()
+                })
+            {
+                self.flush()?;
+            }
+            for name in &plan.to_remove {
+                for table in &mut self.tables {
+                    if table.coordinator.relation().name == *name {
+                        let oid = table.coordinator.relation().id;
+                        self.routes.remove(&oid);
+                        table.shutdown_worker();
+                        self.removed_tables.insert(name.clone());
+                    }
+                }
+            }
+        }
+
+        for name in &plan.to_add {
+            if let Some((idx, table)) = self
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.coordinator.relation().name == *name)
+            {
+                let oid = table.coordinator.relation().id;
+                self.removed_tables.remove(name);
+                self.routes.insert(oid, idx);
+                self.pending_added_tables.remove(name);
+            } else {
+                self.pending_added_tables.insert(name.clone());
+            }
+        }
+        self.pending_added_tables
+            .retain(|name| desired.contains(name));
+
+        if let Some(reg) = &self.metrics {
+            let removed = self.removed_tables.clone();
+            reg.update(|status| {
+                for name in &removed {
+                    status.tables.remove(name);
+                }
+            });
+        }
+        self.publish_metrics("streaming", true);
+        Ok(plan)
+    }
+
+    fn poll_reload(&mut self) -> Result<()> {
+        let mut latest = None;
+        if let Some(rx) = &self.reload_rx {
+            while let Ok(desired) = rx.try_recv() {
+                latest = Some(desired);
+            }
+        }
+        if let Some(desired) = latest {
+            let plan = self.apply_table_reload(&desired)?;
+            eprintln!(
+                "SIGHUP applied table reconciliation: add={:?} remove={:?} pending_add={:?} unchanged={}",
+                plan.to_add,
+                plan.to_remove,
+                self.pending_added_tables,
+                plan.unchanged.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn record_sample(&mut self, sample: Sample, spool_used_bytes: u64) {
+        let live_mem = sample.cgroup.max(sample.rss);
+        if live_mem > 0 {
+            self.last_memory_used_bytes = live_mem;
+        }
+        self.last_disk_used_bytes = spool_used_bytes;
+        self.last_disk_limit_bytes = if sample.disk.bytes > 0 {
+            self.spool_limits.max_bytes.min(sample.disk.bytes)
+        } else {
+            self.spool_limits.max_bytes
+        };
+    }
+
     fn publish_metrics(&self, phase: &str, ready: bool) {
         let Some(reg) = &self.metrics else {
             return;
         };
         let shutting_down = self.shutdown.load(std::sync::atomic::Ordering::Acquire);
         let mem_limit = PROCESS_CREDIT_CEILING as u64;
-        let mem_used = mem_limit.saturating_sub(Credits::available() as u64);
-        let table_updates: Vec<(String, u64, u64, u64)> = self
-            .tables
-            .iter()
-            .map(|t| {
-                let s = t.coordinator.state();
-                (
-                    t.coordinator.relation().name.clone(),
-                    s.lsn,
-                    s.id,
-                    s.files.len() as u64,
-                )
-            })
-            .collect();
+        let mut index_cache_bytes = 0u64;
+        let mut index_sst_bytes = 0u64;
+        let mut index_live_mem = 0u64;
+        let mut seen_indexes = Vec::new();
+        let mut table_updates: Vec<(String, u64, u64, u64, u64)> = Vec::new();
+        for t in &self.tables {
+            let name = t.coordinator.relation().name.clone();
+            if self.removed_tables.contains(&name) {
+                continue;
+            }
+            let ptr = t.coordinator.index_identity_ptr();
+            if !seen_indexes.contains(&ptr) {
+                seen_indexes.push(ptr);
+                if let Some(m) = t.coordinator.index_metrics() {
+                    index_cache_bytes =
+                        index_cache_bytes.saturating_add(m.cache_bytes_used() as u64);
+                    index_sst_bytes = index_sst_bytes.saturating_add(m.total_sst_bytes);
+                    index_live_mem = index_live_mem.saturating_add(m.live_memory_bytes() as u64);
+                }
+            }
+            let s = t.coordinator.state();
+            let rows: u64 = s.files.values().map(|f| f.count).sum();
+            table_updates.push((name, s.lsn, s.id, rows, s.files.len() as u64));
+        }
+        // Prefer live OS RSS / cgroup anon memory; fall back to tracked resident
+        // memory (never inflated speculative admission reservations).
+        let mem_used = if self.last_memory_used_bytes > 0 {
+            self.last_memory_used_bytes
+        } else if let Ok(sample) = Sample::capture(&self.spool_dir)
+            && sample.cgroup.max(sample.rss) > 0
+        {
+            sample.cgroup.max(sample.rss)
+        } else {
+            (self.overlay_bytes as u64).saturating_add(index_live_mem)
+        };
+        let disk_used = self.last_disk_used_bytes.saturating_add(index_sst_bytes);
+        let disk_limit = self.last_disk_limit_bytes.max(1);
+        let data_snap = self.aimd.snapshot(postberg_iceberg::PermitPool::DataPut);
+        let ctrl_snap = self.aimd.snapshot(postberg_iceberg::PermitPool::Control);
+        let wal_lag_bytes = self
+            .wal_lag_bytes
+            .max(self.pending_lsn.saturating_sub(self.acked_lsn()));
+        let wal_tte_seconds = self.wal_tte_seconds;
+        let removed = &self.removed_tables;
         reg.update(|status| {
             status.healthy = !self.poisoned;
             status.ready = ready && !self.poisoned && !shutting_down;
@@ -611,10 +878,24 @@ impl ReplicationLoop {
             status.phase = phase.to_owned();
             status.memory_used_bytes = mem_used;
             status.memory_limit_bytes = mem_limit;
-            for (name, lsn, snap_id, files) in table_updates {
+            status.disk_used_bytes = disk_used;
+            status.disk_limit_bytes = disk_limit;
+            status.index_cache_bytes = index_cache_bytes;
+            status.index_sst_bytes = index_sst_bytes;
+            status.s3_data_limit = data_snap.limit;
+            status.s3_data_in_flight = data_snap.in_flight;
+            status.s3_control_limit = ctrl_snap.limit;
+            status.s3_control_in_flight = ctrl_snap.in_flight;
+            status.wal_lag_bytes = wal_lag_bytes;
+            status.wal_tte_seconds = wal_tte_seconds;
+            for name in removed {
+                status.tables.remove(name);
+            }
+            for (name, lsn, snap_id, rows, files) in table_updates {
                 let entry = status.tables.entry(name).or_default();
                 entry.committed_lsn = lsn;
                 entry.snapshot_id = (snap_id != 0).then_some(snap_id);
+                entry.rows = rows;
                 entry.files = files;
             }
         });
@@ -1098,8 +1379,14 @@ impl ReplicationLoop {
                     return Ok(());
                 }
                 heartbeat(None)?;
+                self.poll_reload()?;
                 if Instant::now() >= next_mem_sample {
-                    let level = self.mem_disk.sample(sample_mem_disk()?);
+                    let sample = sample_mem_disk()?;
+                    let spool_used = transactions
+                        .quota()
+                        .map_or(0, postberg_engine::admission::SpoolQuota::bytes_used);
+                    self.record_sample(sample, spool_used);
+                    let level = self.mem_disk.sample(sample);
                     self.update_closure();
                     self.publish_metrics("streaming", true);
                     next_mem_sample = Instant::now() + Duration::from_secs(1);
@@ -1143,6 +1430,8 @@ impl ReplicationLoop {
                 if Instant::now() >= next_wal_poll {
                     let snap = poll_wal()?;
                     self.wal_lag = snap.level;
+                    self.wal_lag_bytes = snap.retained_bytes.max(snap.confirmed_lag_bytes);
+                    self.wal_tte_seconds = snap.tte.map(|d| d.as_secs());
                     self.wal_headroom = match (
                         snap.sample
                             .slot
@@ -5251,6 +5540,193 @@ mod tests {
             w.tables[0].worker.is_none(),
             "shutdown flush must not dispatch new background compaction workers"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_publish_real_gauges_and_live_memory_accounting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let spool_dir = dir.path().join("spool");
+        std::fs::create_dir_all(&spool_dir)?;
+        let cp = checkpoint(dir.path())?;
+        let config = Config {
+            spool_dir: Some(spool_dir.clone()),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(0),
+            ..Config::default()
+        };
+        let cat = Arc::new(LocalFsCatalog::new(dir.path().join("table_m"))?);
+        let idx = Arc::new(postberg_index::LsmPkIndex::open(dir.path().join("idx_m"))?);
+        let mut c = Coordinator::open(
+            cat.clone(),
+            idx,
+            Some(Relation {
+                id: 1,
+                namespace: "public".into(),
+                name: "alpha".into(),
+                identity: b'd',
+                columns: vec![Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                }],
+            }),
+            "slot",
+            3,
+        )?;
+        c.bind(
+            cp.clone(),
+            Binding {
+                source_relation_incarnation: SourceRelationIncarnation {
+                    source_system_id: "pg".into(),
+                    database_oid: 1,
+                    table_oid: 1,
+                    topology_generation: 1,
+                },
+                membership_epoch: 1,
+                destination_catalog_id: "alpha".into(),
+                table_uuid: cat.metadata()?["table-uuid"].as_str().unwrap().into(),
+                target_ref: "main".into(),
+                destination_generation: 1,
+                activation_id: "initial".into(),
+            },
+        )?;
+        for id in 0..200i32 {
+            c.insert(vec![postberg_pg::PgValue::I32(id)])?;
+        }
+        c.flush(10, Crash::None)?;
+
+        let aimd = Arc::new(postberg_iceberg::S3AimdLimiter::new(
+            postberg_iceberg::AimdConfig {
+                data_initial_limit: 12,
+                control_initial_limit: 6,
+                ..Default::default()
+            },
+        ));
+        let _data_permit = aimd.acquire_with_deadline(
+            postberg_iceberg::PermitPool::DataPut,
+            postberg_iceberg::RequestSemantics::Idempotent,
+            aimd.deadline(),
+        )?;
+        let _ctrl_permit = aimd.acquire_with_deadline(
+            postberg_iceberg::PermitPool::Control,
+            postberg_iceberg::RequestSemantics::Idempotent,
+            aimd.deadline(),
+        )?;
+
+        let reg = crate::metrics::MetricsRegistry::default();
+        let mut w = ReplicationLoop::new(vec![c], &config)?
+            .with_metrics(reg.clone())
+            .with_aimd(aimd);
+        let sample = Sample {
+            rss: 64 << 20,
+            cgroup: 72 << 20,
+            disk: postberg_engine::admission::Space {
+                bytes: 20 << 30,
+                free_bytes: 15 << 30,
+                inodes: 1_000_000,
+                free_inodes: 900_000,
+            },
+        };
+        w.record_sample(sample, 128 << 10);
+        w.wal_lag_bytes = 4096;
+        w.wal_tte_seconds = Some(600);
+        w.publish_metrics("streaming", true);
+
+        let snap = reg.snapshot();
+        assert_eq!(snap.memory_used_bytes, 72 << 20);
+        assert_eq!(snap.disk_limit_bytes, config.spool_limits().max_bytes);
+        assert!(
+            snap.index_sst_bytes > 0,
+            "index_sst_bytes must reflect real LSM SST files"
+        );
+        assert_eq!(snap.disk_used_bytes, (128 << 10) + snap.index_sst_bytes);
+        assert_eq!(snap.s3_data_limit, 12);
+        assert_eq!(snap.s3_data_in_flight, 1);
+        assert_eq!(snap.s3_control_limit, 6);
+        assert_eq!(snap.s3_control_in_flight, 1);
+        assert_eq!(snap.wal_lag_bytes, 4096);
+        assert_eq!(snap.wal_tte_seconds, Some(600));
+        assert_eq!(snap.tables["alpha"].rows, 200);
+        assert!(snap.tables["alpha"].files >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_backoff_exponential_and_aborts_on_shutdown() {
+        let mut backoff =
+            ReconnectBackoff::new(Duration::from_millis(10), Duration::from_millis(35), 4);
+        assert_eq!(backoff.next_delay(), Some(Duration::from_millis(10)));
+        assert_eq!(backoff.next_delay(), Some(Duration::from_millis(20)));
+        assert_eq!(backoff.next_delay(), Some(Duration::from_millis(35)));
+        assert_eq!(backoff.next_delay(), Some(Duration::from_millis(35)));
+        assert_eq!(backoff.next_delay(), None);
+        backoff.reset();
+        assert_eq!(backoff.attempts(), 0);
+
+        let shutdown = std::sync::atomic::AtomicBool::new(true);
+        let start = Instant::now();
+        assert_eq!(backoff.wait_or_shutdown(&shutdown), Some(false));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        assert!(is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
+            "replication heartbeat failed: Connection reset by peer"
+        ))));
+        assert!(!is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
+            "unproven DDL or identity change requires resnapshot"
+        ))));
+        assert!(!is_transient_pg_disconnect(&exn::Exn::new(CliError::new(
+            "writer fenced"
+        ))));
+    }
+
+    #[test]
+    fn sighup_live_table_reload_unroutes_removed_and_tracks_added_tables() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp = checkpoint(dir.path())?;
+        let config = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(0),
+            ..Config::default()
+        };
+        let reg = crate::metrics::MetricsRegistry::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut w = ReplicationLoop::new(
+            vec![
+                open(dir.path(), 1, "alpha", &cp)?,
+                open(dir.path(), 2, "beta", &cp)?,
+            ],
+            &config,
+        )?
+        .with_metrics(reg.clone())
+        .with_reload_rx(rx);
+        w.publish_metrics("streaming", true);
+        assert!(reg.snapshot().tables.contains_key("alpha"));
+        assert!(reg.snapshot().tables.contains_key("beta"));
+
+        // Send a SIGHUP reload removing `beta` and adding `gamma`.
+        tx.send(vec!["alpha".into(), "gamma".into()]).unwrap();
+        w.poll_reload()?;
+
+        assert!(w.routes.contains_key(&1));
+        assert!(
+            !w.routes.contains_key(&2),
+            "removed table OID must be unrouted"
+        );
+        assert!(w.removed_tables.contains("beta"));
+        assert!(w.pending_added_tables.contains("gamma"));
+        assert!(!reg.snapshot().tables.contains_key("beta"));
+
+        // Re-adding `beta` restores live routing immediately.
+        let plan = w.apply_table_reload(&["alpha".into(), "beta".into()])?;
+        assert_eq!(plan.to_add, vec!["beta"]);
+        assert!(w.routes.contains_key(&2));
+        assert!(!w.removed_tables.contains("beta"));
+        assert!(w.pending_added_tables.is_empty());
+        assert!(reg.snapshot().tables.contains_key("beta"));
         Ok(())
     }
 }

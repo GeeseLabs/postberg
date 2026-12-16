@@ -1296,6 +1296,7 @@ pub struct Checkpoint {
     queue: Mutex<Vec<Pending>>,
     writer: Mutex<()>,
     prune_guard: std::sync::RwLock<()>,
+    shutdown: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     admission: std::sync::RwLock<bool>,
     uncertain: std::sync::atomic::AtomicBool,
     durability_failed: std::sync::atomic::AtomicBool,
@@ -1621,6 +1622,7 @@ impl Checkpoint {
             queue: Mutex::default(),
             writer: Mutex::default(),
             prune_guard: std::sync::RwLock::new(()),
+            shutdown: Mutex::new(None),
             admission: std::sync::RwLock::new(true),
             uncertain: std::sync::atomic::AtomicBool::new(false),
             durability_failed: Default::default(),
@@ -1658,6 +1660,104 @@ impl Checkpoint {
         );
         Ok(())
     }
+    pub fn set_shutdown(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *self.shutdown.lock().unwrap() = Some(flag);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn sleep_backoff(&self, duration: std::time::Duration) -> bool {
+        let step = std::time::Duration::from_millis(25);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if self.is_shutting_down() {
+                return false;
+            }
+            let chunk = remaining.min(step);
+            std::thread::sleep(chunk);
+            remaining = remaining.saturating_sub(chunk);
+        }
+        !self.is_shutting_down()
+    }
+
+    fn is_transient_store_err(err: &exn::Exn<EngineError>) -> bool {
+        if crate::find_error::<postberg_iceberg::DurabilityFailure>(err).is_some()
+            || crate::find_error::<postberg_iceberg::PreconditionConflict>(err).is_some()
+        {
+            return false;
+        }
+        if crate::find_error::<postberg_iceberg::AimdError>(err).is_some() {
+            return true;
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        let fatal = [
+            "writer fenced",
+            "checkpoint regressed",
+            "invalid checkpoint",
+            "corrupt checkpoint",
+            "oversized",
+            "memory budget",
+            "insufficient cold recovery",
+            "immutable object changed",
+            "missing object",
+        ];
+        if fatal.iter().any(|needle| msg.contains(needle)) {
+            return false;
+        }
+        [
+            "error sending request",
+            "connection reset",
+            "connection refused",
+            "timed out",
+            "timeout",
+            "broken pipe",
+            "unexpected eof",
+            "service unavailable",
+            "throttled",
+            "503",
+            "502",
+            "504",
+            "500",
+            "transient",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+    }
+
+    fn retry_transient<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let start = std::time::Instant::now();
+        let max_total = std::time::Duration::from_secs(15);
+        let mut delay = std::time::Duration::from_millis(100);
+        let max_delay = std::time::Duration::from_secs(2);
+        let mut attempt = 0usize;
+        loop {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if !Self::is_transient_store_err(&err)
+                        || attempt >= 10
+                        || start.elapsed() >= max_total
+                        || self.is_shutting_down()
+                    {
+                        return Err(err);
+                    }
+                    let wait = delay.min(max_total.saturating_sub(start.elapsed()));
+                    if wait.is_zero() || !self.sleep_backoff(wait) {
+                        return Err(err);
+                    }
+                    delay = (delay.saturating_mul(2)).min(max_delay);
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     pub fn root(&self) -> CheckpointRoot {
         self.view.lock().unwrap().root.clone()
     }
@@ -1757,7 +1857,9 @@ impl Checkpoint {
             }
             next.root.checkpoint_version += 1;
             next.root.transition_id = uuid();
-            next.save_with_donor(&*self.store, &old, donor.map(Arc::as_ref))?;
+            self.retry_transient(|| {
+                next.save_with_donor(&*self.store, &old, donor.map(Arc::as_ref))
+            })?;
             if attempt > 0
                 && next.root.table_manifest_sha256 == old.root.table_manifest_sha256
                 && next.root.lease_manifest_sha256 == old.root.lease_manifest_sha256
@@ -1801,7 +1903,7 @@ impl Checkpoint {
                     return Err(from_exn(err));
                 }
                 Err(err) => {
-                    let Some(fresh) = View::read(&*self.store)? else {
+                    let Some(fresh) = self.retry_transient(|| View::read(&*self.store))? else {
                         return Err(from_exn(err));
                     };
                     ensure!(
@@ -3519,6 +3621,104 @@ mod tests {
         }
         assert!(cp.checkpoint_only(19, participants()).is_err());
         assert!(cp.checkpoint_only(21, participants()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn transient_s3_outage_retries_and_aborts_promptly_on_shutdown() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+
+        struct OutageStore {
+            inner: MemoryStore,
+            fail_reads: AtomicUsize,
+            fail_puts: AtomicUsize,
+        }
+        impl Store for OutageStore {
+            fn root(&self) -> &str {
+                self.inner.root()
+            }
+            fn get(&self, path: &str) -> postberg_iceberg::Result<Bytes> {
+                self.inner.get(path)
+            }
+            fn get_with_etag(
+                &self,
+                path: &str,
+                limit: usize,
+            ) -> postberg_iceberg::Result<Option<(Bytes, ETag)>> {
+                let left = self.fail_reads.load(Ordering::SeqCst);
+                if left > 0
+                    && self
+                        .fail_reads
+                        .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    bail!(postberg_iceberg::IcebergError::new(
+                        "error sending request for url (http://127.0.0.1/root.json)"
+                    ));
+                }
+                self.inner.get_with_etag(path, limit)
+            }
+            fn put(&self, path: &str, b: Vec<u8>) -> postberg_iceberg::Result<()> {
+                self.inner.put(path, b)
+            }
+            fn put_if_match(
+                &self,
+                path: &str,
+                b: Vec<u8>,
+                tag: &str,
+            ) -> postberg_iceberg::Result<ETag> {
+                let left = self.fail_puts.load(Ordering::SeqCst);
+                if left > 0
+                    && self
+                        .fail_puts
+                        .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    bail!(postberg_iceberg::IcebergError::new(
+                        "error sending request for url (http://127.0.0.1/root.json)"
+                    ));
+                }
+                self.inner.put_if_match(path, b, tag)
+            }
+            fn put_if_none_match(&self, path: &str, b: Vec<u8>) -> postberg_iceberg::Result<ETag> {
+                self.inner.put_if_none_match(path, b)
+            }
+            fn list_prefix(&self, prefix: &str) -> postberg_iceberg::Result<Vec<String>> {
+                self.inner.list_prefix(prefix)
+            }
+            fn delete(&self, path: &str) -> postberg_iceberg::Result<()> {
+                self.inner.delete(path)
+            }
+        }
+
+        let store = Arc::new(OutageStore {
+            inner: MemoryStore::default(),
+            fail_reads: AtomicUsize::new(0),
+            fail_puts: AtomicUsize::new(0),
+        });
+        let cp = Checkpoint::acquire_after_drain(store.clone(), &slot(), 1)?;
+        cp.register(binding(1))?;
+
+        // Simulate a brief S3 outage where initial PUT fails and 2 readbacks fail before recovery.
+        store.fail_puts.store(1, Ordering::SeqCst);
+        store.fail_reads.store(2, Ordering::SeqCst);
+        let root = cp.checkpoint_only(10, [("1:1".into(), 0)].into())?;
+        assert_eq!(root.checkpointed_lsn, 10);
+        assert_eq!(store.fail_puts.load(Ordering::SeqCst), 0);
+        assert_eq!(store.fail_reads.load(Ordering::SeqCst), 0);
+
+        // When shutdown is active, transient outage retry aborts immediately without sleeping.
+        let shutdown = Arc::new(AtomicBool::new(true));
+        cp.set_shutdown(shutdown);
+        store.fail_puts.store(1, Ordering::SeqCst);
+        store.fail_reads.store(5, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        assert!(cp.checkpoint_only(20, [("1:1".into(), 0)].into()).is_err());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "shutdown must abort checkpoint retry backoff immediately"
+        );
         Ok(())
     }
     #[test]

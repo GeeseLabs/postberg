@@ -837,3 +837,75 @@ fn committed_toast_uses_successor_before_flight_install() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn streaming_initial_bootstrap_scales_past_old_256_mib_index_and_128_mib_copy_caps() -> Result<()> {
+    use postberg_pg::Column;
+    use postberg_pg::Relation;
+    let dir = tempfile::tempdir()?;
+    let spool = dir.path().join("spool");
+    std::fs::create_dir_all(&spool)?;
+    let catalog = Arc::new(LocalFsCatalog::new(dir.path().join("table"))?);
+    let index = Arc::new(LsmPkIndex::open(dir.path().join("index"))?);
+    let rel = Relation {
+        id: 99,
+        name: "big_bootstrap".into(),
+        namespace: "public".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                id: 1,
+                name: "id".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+            },
+            Column {
+                id: 2,
+                name: "payload".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+            },
+        ],
+    };
+    let mut c = Coordinator::open(catalog.clone(), index.clone(), Some(rel), "slot", 3)?;
+    c.configure_spill(&spool, 4 << 20)?;
+
+    // 360,000 rows would require >288 MiB under the old 256 MiB atomic index working-set
+    // cap (360,000 * ~800 B). Streaming bootstrap chunks Parquet + external sorted PK runs
+    // cleanly within a tight chunk budget and commits one atomic Iceberg snapshot.
+    let total_rows = 360_000i32;
+    let mut writer = c.begin_bootstrap(100)?.with_chunk_limits(4 << 20, 45_000);
+    for id in 0..total_rows {
+        writer.push_row(vec![V::I32(id), V::Text("payload".into())])?;
+    }
+    let written = writer.finish(Crash::None)?;
+    assert_eq!(written, total_rows as u64);
+    assert_ne!(c.state().id, 0);
+    assert_eq!(c.acknowledged(), 100);
+    assert!(
+        c.state().files.len() >= 8,
+        "expected multiple streamed Parquet slices, got {}",
+        c.state().files.len()
+    );
+    let sum_counts: u64 = c.state().files.values().map(|f| f.count).sum();
+    assert_eq!(sum_counts, total_rows as u64);
+
+    // Spot-check PK index lookups across the first, middle, and final streamed slices.
+    let probes = [
+        EncodedPk::default().i32(0),
+        EncodedPk::default().i32(180_000),
+        EncodedPk::default().i32(total_rows - 1),
+    ];
+    let locs = index.get_batch(99, &probes)?;
+    assert!(locs.iter().all(Option::is_some));
+
+    // Verify spool_dir has zero leftover `.tmp*` directories after bootstrap completion.
+    let leftovers: Vec<_> = std::fs::read_dir(&spool)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "leftover spool dirs: {leftovers:?}");
+    Ok(())
+}

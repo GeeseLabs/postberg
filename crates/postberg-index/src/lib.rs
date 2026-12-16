@@ -203,6 +203,10 @@ pub trait PkIndex: Send + Sync {
     }
     /// Reset replaces the entire table range, for truncate and cold recovery.
     fn apply_batch(&self, table: u32, ops: &[IndexOp], cursor: Cursor, reset: bool) -> Result<()>;
+    /// Live index memory and SST footprint metrics, when supported by the backend.
+    fn metrics(&self) -> Option<IndexMetrics> {
+        None
+    }
 }
 
 type Changes = BTreeMap<Vec<u8>, Option<RowLocation>>;

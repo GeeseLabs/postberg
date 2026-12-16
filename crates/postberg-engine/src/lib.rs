@@ -407,6 +407,12 @@ impl Coordinator {
     pub fn relation(&self) -> &Relation {
         &self.relation
     }
+    pub fn index_metrics(&self) -> Option<postberg_index::IndexMetrics> {
+        self.index.metrics()
+    }
+    pub fn index_identity_ptr(&self) -> usize {
+        Arc::as_ptr(&self.index).cast::<()>() as usize
+    }
     pub fn live(&self) -> Result<BTreeMap<EncodedPk, PgTuple>> {
         self.catalog.acquire(self.state.id).map_err(from_exn)?;
         let mut rows = BTreeMap::new();

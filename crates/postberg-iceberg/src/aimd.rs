@@ -31,6 +31,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -170,7 +172,7 @@ impl Default for AimdConfig {
             request_deadline: Duration::from_secs(30),
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_secs(2),
-            max_idempotent_retries: 4,
+            max_idempotent_retries: 7,
         }
     }
 }
@@ -246,6 +248,7 @@ pub struct S3AimdLimiter {
     clock: Arc<dyn AimdClock>,
     data_put: Arc<Pool>,
     control: Arc<Pool>,
+    shutdown: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Default for S3AimdLimiter {
@@ -278,7 +281,42 @@ impl S3AimdLimiter {
             clock,
             data_put,
             control,
+            shutdown: Mutex::new(None),
         }
+    }
+
+    /// Register a cooperative shutdown flag so retry backoff sleeps abort immediately
+    /// when `SIGTERM` or `SIGINT` is received.
+    pub fn set_shutdown(&self, shutdown: Arc<AtomicBool>) {
+        *self.shutdown.lock().unwrap() = Some(shutdown);
+    }
+
+    /// Returns `true` if the cooperative shutdown flag has been triggered.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Sleep up to `duration` for retry backoff, returning `false` immediately if
+    /// shutdown is triggered.
+    pub fn sleep_backoff(&self, duration: Duration) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let step = Duration::from_millis(25);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if self.is_shutting_down() {
+                return false;
+            }
+            let chunk = remaining.min(step);
+            std::thread::sleep(chunk);
+            remaining = remaining.saturating_sub(chunk);
+        }
+        !self.is_shutting_down()
     }
 
     pub fn config(&self) -> &AimdConfig {
