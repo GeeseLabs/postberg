@@ -102,6 +102,8 @@ pub struct State {
     pub pinned: std::collections::BTreeSet<u64>,
     #[serde(skip)]
     pub catalog_retention: bool,
+    #[serde(skip)]
+    pub expire_policy: Option<crate::ExpirePolicy>,
     #[serde(default)]
     pub reset_generation: u64,
     pub epoch: u32,
@@ -230,7 +232,7 @@ pub(crate) fn catalog_json(reader: impl std::io::Read) -> Result<Value> {
     serde_json::from_slice(&crate::store::read_bounded(reader, METADATA_LIMIT)?)
         .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))
 }
-const METADATA_LIMIT: usize = 16 << 20;
+pub const METADATA_LIMIT: usize = 16 << 20;
 
 // Both REST transports use this decoder. A gateway status alone says
 // nothing about a request that may already have reached the catalog.
@@ -746,6 +748,7 @@ impl IcebergCatalog for LocalFsCatalog {
     fn submit(&self, body: &Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut meta = self.metadata()?;
+        let prev_updated = meta["last-updated-ms"].as_u64().unwrap_or(0);
         ensure!(
             body["requirements"] == requirements(&meta, current(&meta)),
             crate::error::failure(CatalogRejection("catalog CAS conflict".into()))
@@ -858,6 +861,13 @@ impl IcebergCatalog for LocalFsCatalog {
                 _ => bail!(IcebergError::new("unknown update")),
             }
         }
+        if meta["last-updated-ms"].as_u64().unwrap_or(0) <= prev_updated {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .or_raise(|| IcebergError::new("invalid system time"))?
+                .as_millis() as u64;
+            meta["last-updated-ms"] = json!(now.max(prev_updated.saturating_add(1)));
+        }
         self.install(&meta)
     }
 }
@@ -872,8 +882,35 @@ impl LocalFsCatalog {
             .or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
         Ok(lock)
     }
+    fn current_version_hint(&self) -> Result<Option<u64>> {
+        match File::open(self.dir.join("version-hint.text")) {
+            Ok(file) => {
+                let bytes = crate::store::read_bounded(file, 32)?;
+                let version = std::str::from_utf8(&bytes)
+                    .or_raise(|| IcebergError::new("invalid UTF-8"))?
+                    .trim()
+                    .parse::<u64>()
+                    .or_raise(|| IcebergError::new("invalid integer"))?;
+                Ok(Some(version))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(crate::error::failure(e)),
+        }
+    }
     fn install(&self, meta: &Value) -> Result<()> {
-        let v = &meta["last-sequence-number"];
+        let last_seq = meta["last-sequence-number"]
+            .as_u64()
+            .ok_or_raise(|| IcebergError::new("missing sequence"))?;
+        // Allocate a fresh metadata version independently of `last-sequence-number`
+        // so metadata-only commits (such as snapshot expiration) publish a new
+        // metadata URI instead of overwriting the active metadata file in place.
+        let v = match self.current_version_hint()? {
+            Some(cur) => cur
+                .checked_add(1)
+                .ok_or_raise(|| IcebergError::new("metadata version exhausted"))?
+                .max(last_seq),
+            None => last_seq,
+        };
         let bytes = serde_json::to_vec(meta)
             .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
         ensure!(
@@ -1370,6 +1407,127 @@ fn stage(
     Ok(json!({"requirements":requirements,"updates":updates}))
 }
 
+/// Validated per-snapshot retention metadata extracted from table metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotRetentionInfo {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub sequence_number: u64,
+    pub timestamp_ms: u64,
+}
+
+/// Validate historical snapshot retention fields and compute the set of
+/// snapshot IDs protected by table refs, including Iceberg branch-level
+/// `min-snapshots-to-keep` and `max-snapshot-age-ms` policies.
+///
+/// Fails closed if any historical snapshot is missing or has malformed
+/// `snapshot-id`, `sequence-number`, `timestamp-ms`, or `parent-snapshot-id`,
+/// or if any branch reference carries malformed retention settings.
+pub fn snapshot_retention_graph(
+    meta: &Value,
+    now_ms: u64,
+) -> Result<(
+    BTreeMap<u64, SnapshotRetentionInfo>,
+    std::collections::BTreeSet<u64>,
+)> {
+    let snapshots = meta["snapshots"]
+        .as_array()
+        .ok_or_raise(|| IcebergError::new("missing snapshots"))?;
+    let mut graph = BTreeMap::new();
+    for snap in snapshots {
+        let id = snap["snapshot-id"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+            .ok_or_raise(|| IcebergError::new("invalid snapshot ID"))?;
+        let sequence_number = snap["sequence-number"]
+            .as_u64()
+            .ok_or_raise(|| IcebergError::new("missing or invalid snapshot sequence-number"))?;
+        let timestamp_ms = snap["timestamp-ms"]
+            .as_u64()
+            .ok_or_raise(|| IcebergError::new("missing or invalid snapshot timestamp-ms"))?;
+        let parent_id = match snap.get("parent-snapshot-id") {
+            None | Some(Value::Null) => None,
+            Some(v) if *v == -1 => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+                    .ok_or_raise(|| IcebergError::new("invalid parent-snapshot-id"))?,
+            ),
+        };
+        graph.insert(
+            id,
+            SnapshotRetentionInfo {
+                id,
+                parent_id,
+                sequence_number,
+                timestamp_ms,
+            },
+        );
+    }
+
+    let mut protected = std::collections::BTreeSet::new();
+    if let Some(head_id) = head(meta)? {
+        protected.insert(head_id);
+    }
+    if let Some(refs) = meta["refs"].as_object() {
+        for (ref_name, reference) in refs {
+            let ref_snap = reference["snapshot-id"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+                .ok_or_raise(|| IcebergError::new(format!("invalid ref {ref_name}")))?;
+            protected.insert(ref_snap);
+            let ref_type = reference["type"]
+                .as_str()
+                .ok_or_raise(|| IcebergError::new(format!("missing ref type for {ref_name}")))?;
+            if ref_type == "branch" {
+                let min_keep = match reference.get("min-snapshots-to-keep") {
+                    None | Some(Value::Null) => 1u64,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_raise(|| {
+                            IcebergError::new(format!(
+                                "invalid min-snapshots-to-keep on branch {ref_name}"
+                            ))
+                        })?
+                        .max(1),
+                };
+                let max_age_ms = match reference.get("max-snapshot-age-ms") {
+                    None | Some(Value::Null) => 0u64,
+                    Some(v) => v.as_u64().ok_or_raise(|| {
+                        IcebergError::new(format!(
+                            "invalid max-snapshot-age-ms on branch {ref_name}"
+                        ))
+                    })?,
+                };
+                // Walk the branch's ancestry to retain its min-snapshots-to-keep
+                // and max-snapshot-age-ms window.
+                let mut cursor = Some(ref_snap);
+                let mut depth = 0u64;
+                let mut visited = std::collections::BTreeSet::new();
+                while let Some(id) = cursor {
+                    if !visited.insert(id) {
+                        bail!(IcebergError::new("cycle in snapshot ancestry"));
+                    }
+                    let Some(info) = graph.get(&id) else {
+                        break;
+                    };
+                    if depth < min_keep
+                        || (max_age_ms > 0 && now_ms.saturating_sub(info.timestamp_ms) < max_age_ms)
+                    {
+                        protected.insert(id);
+                    }
+                    depth = depth.saturating_add(1);
+                    if depth >= min_keep && max_age_ms == 0 {
+                        break;
+                    }
+                    cursor = info.parent_id;
+                }
+            }
+        }
+    }
+    Ok((graph, protected))
+}
+
 // M2-A has one managed writer and one unresolved proposal per table.
 // Its parent is the current head. Expire older owned metadata in that
 // same conditional commit, never delete files or move any other ref.
@@ -1379,22 +1537,35 @@ fn retain_history(meta: &Value, updates: &mut Vec<Value>, state: &State) -> Resu
         .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?
         .len();
     if !state.catalog_retention && size > HEADROOM / 2 {
-        let head = current(meta);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .or_raise(|| IcebergError::new("invalid system time"))?
+            .as_millis() as u64;
         let sequence = meta["last-sequence-number"]
             .as_u64()
             .ok_or_raise(|| IcebergError::new("missing sequence"))?;
-        let mut pinned = state.pinned.clone();
-        pinned.insert(head);
-        for reference in meta["refs"]
-            .as_object()
-            .into_iter()
-            .flat_map(|r| r.values())
-        {
-            pinned.insert(
-                reference["snapshot-id"]
-                    .as_u64()
-                    .ok_or_raise(|| IcebergError::new("invalid ref"))?,
-            );
+        let (graph, mut pinned) = snapshot_retention_graph(meta, now_ms)?;
+        pinned.extend(state.pinned.iter().copied());
+        let policy = state.expire_policy.unwrap_or(crate::ExpirePolicy {
+            min_snapshots_to_keep: 1,
+            max_snapshot_age_ms: 0,
+        });
+        // This commit adds 1 new snapshot, so protect the newest `min_snapshots_to_keep - 1`
+        // existing snapshots plus any snapshot younger than `max_snapshot_age_ms`.
+        let mut ordered: Vec<(u64, u64, u64)> = graph
+            .values()
+            .map(|s| (s.sequence_number, s.timestamp_ms, s.id))
+            .collect();
+        ordered.sort_unstable_by(|a, b| b.cmp(a));
+        let keep_existing =
+            usize::try_from(policy.min_snapshots_to_keep.saturating_sub(1)).unwrap_or(usize::MAX);
+        for (idx, &(_, ts, id)) in ordered.iter().enumerate() {
+            if idx < keep_existing
+                || (policy.max_snapshot_age_ms > 0
+                    && now_ms.saturating_sub(ts) < policy.max_snapshot_age_ms)
+            {
+                pinned.insert(id);
+            }
         }
         let mut expired = vec![];
         for snap in meta["snapshots"]
@@ -1404,10 +1575,12 @@ fn retain_history(meta: &Value, updates: &mut Vec<Value>, state: &State) -> Resu
             let id = snap["snapshot-id"]
                 .as_u64()
                 .ok_or_raise(|| IcebergError::new("invalid snapshot ID"))?;
+            let snap_seq = graph
+                .get(&id)
+                .ok_or_raise(|| IcebergError::new("missing snapshot retention info"))?
+                .sequence_number;
             if !pinned.contains(&id)
-                && snap["sequence-number"]
-                    .as_u64()
-                    .is_some_and(|n| n < sequence.saturating_sub(1))
+                && snap_seq < sequence.saturating_sub(1)
                 && snap["summary"]["postberg.slot"] == state.slot
                 && snap["summary"]["postberg.manifest-list-sha256"].is_string()
             {

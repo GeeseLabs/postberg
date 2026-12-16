@@ -993,6 +993,7 @@ impl Coordinator {
             self.catalog.retention(),
             Some(postberg_iceberg::Retention::Catalog { .. })
         );
+        next.expire_policy = self.catalog.retention().and_then(|r| r.retention_policy());
         if let Some((cp, binding)) = &self.publication.checkpoint {
             next.pinned = cp.pins(binding);
         }

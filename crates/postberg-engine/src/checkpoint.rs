@@ -1498,6 +1498,17 @@ impl Checkpoint {
                 v.root.sweeping = None;
                 v.root.gc_acquisition = None;
             }
+            if v.leases
+                .iter()
+                .any(|(id, l)| !v.intents.contains_key(id) && !l.expiring.is_empty())
+            {
+                ensure!(
+                    fence.is_none(),
+                    EngineError::new(
+                        "terminate previous owner and drain unresolved snapshot expiration requests"
+                    )
+                );
+            }
             if !v.intents.is_empty() {
                 // Revoke the old owner's CAS authority *before* replay. Leave
                 // the epoch unchanged until downstream requests are resolved.

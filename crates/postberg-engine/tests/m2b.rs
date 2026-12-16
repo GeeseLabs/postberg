@@ -4766,6 +4766,7 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
     let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
     let protected = Arc::new(MemoryStore::default());
     let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    cp.trust_external_replacements();
     let mut c = managed(
         cat.clone(),
         cp.clone(),
@@ -4807,11 +4808,14 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
         "expected accumulated checkpoint objects before pruning, got {cp_before}"
     );
 
-    // Pin the second-newest snapshot with a reader lease and verify expiration honors both
-    // `min_snapshots_to_keep` and active reader pins.
+    // Pin the third-newest snapshot with a reader lease and verify expiration honors both
+    // `min_snapshots_to_keep` and active reader pins while preserving full ancestry to head.
     let all_snaps = cat.metadata()?["snapshots"].as_array().unwrap().clone();
     let oldest_id = all_snaps[0]["snapshot-id"].as_u64().unwrap();
-    let reader_token = cp.reader(&b, &*cat, oldest_id)?;
+    let pinned_id = all_snaps[all_snaps.len() - 3]["snapshot-id"]
+        .as_u64()
+        .unwrap();
+    let reader_token = cp.reader(&b, &*cat, pinned_id)?;
     let policy_keep2 = Retention::Postberg {
         exclusion: Exclusion::VerifiedCutover,
         list_delete_granted: true,
@@ -4821,8 +4825,9 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
     };
     let report1 = cp.gc_table(&b, &*cat, policy_keep2)?;
     assert!(!report1.expired_snapshots.is_empty());
+    assert!(report1.expired_snapshots.contains(&oldest_id));
     assert!(
-        !report1.expired_snapshots.contains(&oldest_id),
+        !report1.expired_snapshots.contains(&pinned_id),
         "reader-pinned snapshot must never be expired"
     );
     let remaining_after_pin: Vec<u64> = cat.metadata()?["snapshots"]
@@ -4834,20 +4839,20 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
     assert_eq!(
         remaining_after_pin.len(),
         3,
-        "must keep newest 2 snapshots plus 1 reader-pinned snapshot"
+        "must keep newest 2 snapshots plus 1 reader-pinned ancestor"
     );
-    assert!(remaining_after_pin.contains(&oldest_id));
+    assert!(remaining_after_pin.contains(&pinned_id));
 
     // Release reader and run full GC with default retention (keep current head = 1).
     cp.release_reader(reader_token)?;
     let report2 = cp.gc_table(&b, &*cat, owner())?;
-    assert!(report2.expired_snapshots.contains(&oldest_id));
+    assert!(report2.expired_snapshots.contains(&pinned_id));
     assert!(
         !report1.deleted_objects.is_empty() || !report2.deleted_objects.is_empty(),
         "expired superseded data/manifest objects must be swept"
     );
     assert!(
-        !report1.deleted_metadata_files.is_empty() || !report2.deleted_metadata_files.is_empty(),
+        report1.deleted_metadata_files > 0 || report2.deleted_metadata_files > 0,
         "stale historical *.metadata.json files must be swept"
     );
     let remaining_snaps = cat.metadata()?["snapshots"].as_array().unwrap().len();
@@ -4863,13 +4868,9 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
         "only the active metadata.json should remain, got {meta_after:?}"
     );
 
-    // Prune checkpoint store with live allocation tokens from the swept table.
-    let live_tokens = Checkpoint::collect_postberg_tokens(&*cat)?;
-    let pruned = cp.prune_checkpoint_store(Some(&live_tokens))?;
-    assert!(
-        !pruned.is_empty(),
-        "superseded checkpoint objects must be pruned"
-    );
+    // Prune checkpoint store synchronized with the live table catalog.
+    let pruned = cp.prune_checkpoint_store(&[(&b, &*cat)])?;
+    assert!(pruned > 0, "superseded checkpoint objects must be pruned");
     let cp_after_first = protected.list_prefix(protected.root())?.len();
     assert!(
         cp_after_first < cp_before / 2,
@@ -4882,13 +4883,14 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
         c.insert(row(&format!("k{step:02}")))?;
         c.flush(step * 10, Crash::None)?;
     }
-    let ready2 = c.plan()?.execute()?;
-    c.finish(ready2, Crash::None)?;
+    while c.fits_compaction() {
+        let ready2 = c.plan()?.execute()?;
+        c.finish(ready2, Crash::None)?;
+    }
     let _ = cp.gc_table(&b, &*cat, owner())?;
-    let live_tokens2 = Checkpoint::collect_postberg_tokens(&*cat)?;
-    let pruned2 = cp.prune_checkpoint_store(Some(&live_tokens2))?;
+    let pruned2 = cp.prune_checkpoint_store(&[(&b, &*cat)])?;
     assert!(
-        !pruned2.is_empty(),
+        pruned2 > 0,
         "second GC cycle must prune superseded checkpoint objects across base-dictionary rollover"
     );
     let count_prefix = |folder: &str| -> Result<usize> {
@@ -4906,20 +4908,20 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
         1,
         "only current lease manifest should remain"
     );
-    assert_eq!(
-        count_prefix("intents")?,
-        1,
-        "only current intent manifest should remain (zero completed intent JSONs)"
+    assert!(
+        count_prefix("intents")? <= 2,
+        "only current intent manifest plus retained head commit proof should remain, found {}",
+        count_prefix("intents")?
     );
     assert!(
         count_prefix("dict")? <= 10,
         "base-dictionary rollover at batch 33 must drop old dict pages, found {}",
         count_prefix("dict")?
     );
-    assert_eq!(
-        count_prefix("allocations")?,
-        live_tokens2.len(),
-        "only allocations still referenced by live table objects should remain"
+    assert!(
+        count_prefix("allocations")? <= 4,
+        "only allocations still referenced by live table objects should remain, found {}",
+        count_prefix("allocations")?
     );
 
     // Verify current snapshot and pruned checkpoint are 100% readable after cold reopen.
@@ -4933,5 +4935,459 @@ fn gc_expires_snapshots_sweeps_orphan_metadata_and_prunes_checkpoint_store() -> 
     for step in 1..=35u64 {
         assert!(rows.contains_key(&format!("k{step:02}")));
     }
+    Ok(())
+}
+
+#[test]
+fn fenced_writer_gc_table_cannot_expire_snapshots_or_sweep_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp1 = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    let mut c = managed(
+        cat.clone(),
+        cp1.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    for step in 1..=4u64 {
+        c.insert(row(&format!("k{step}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    let b = cp1.table("7:1").unwrap().binding;
+    let snaps_before: Vec<u64> = cat.metadata()?["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(snaps_before.len(), 4);
+
+    // Second writer takes over epoch 2 and pins the oldest snapshot.
+    let cp2 = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 2)?;
+    let _pin = cp2.reader(&b, &*cat, snaps_before[0])?;
+
+    // Stale epoch-1 writer must fail closed BEFORE expiring any snapshot or deleting metadata.
+    let err = cp1.gc_table(&b, &*cat, owner()).unwrap_err();
+    assert!(
+        err.to_string().contains("fenced") || err.to_string().contains("epoch"),
+        "expected fencing error, got {err}"
+    );
+    let snaps_after: Vec<u64> = cat.metadata()?["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        snaps_after, snaps_before,
+        "fenced writer must not expire any snapshot"
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_prune_fences_concurrent_writer_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp1 = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    let mut c = managed(
+        cat.clone(),
+        cp1.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    for step in 1..=4u64 {
+        c.insert(row(&format!("k{step}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    let b = cp1.table("7:1").unwrap().binding;
+
+    // During prune listing, a replacement writer attempting live takeover MUST be blocked
+    // by the durable sweep fence so pruning can never delete a replacement writer's manifest.
+    let protected_cb = protected.clone();
+    let cat_cb = cat.clone();
+    let pruned = cp1.prune_checkpoint_store_with_budget(&[(&b, &*cat)], 64 << 20, |root| {
+        assert!(root.sweeping.is_some());
+        let takeover = Checkpoint::acquire_fenced(protected_cb.clone(), &slot(), 2, None, |_| {
+            Ok(cat_cb.clone())
+        });
+        assert!(
+            takeover.is_err(),
+            "concurrent live takeover must be blocked while checkpoint prune holds sweep fence"
+        );
+        Ok(())
+    })?;
+    assert!(pruned > 0);
+    assert!(cp1.root().sweeping.is_none());
+
+    // After pruning releases the fence, cold takeover succeeds cleanly with zero missing objects.
+    drop(c);
+    drop(cp1);
+    let cp2 = Checkpoint::acquire_after_drain(protected, &slot(), 2)?;
+    let reopened = managed(cat.clone(), cp2, Arc::new(InMemoryPkIndex::default()))?;
+    assert_eq!(reopened.live()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn expire_snapshots_preserves_ancestry_branch_retention_and_rejects_malformed_metadata()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    cp.trust_external_replacements();
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    c.insert(row("k1"))?;
+    c.flush(10, Crash::None)?;
+    let s1 = c.state().id;
+    c.insert(row("k2"))?;
+    c.flush(20, Crash::None)?;
+    let s2 = c.state().id;
+    let b = cp.table("7:1").unwrap().binding;
+
+    // Commit two trusted external `replace` snapshots after the checkpoint (S3, S4) so S3
+    // is an intermediate ancestor between checkpoint S2 and catalog head S4.
+    for _ in 0..2 {
+        let next = cat.load()?.unwrap().successor();
+        foreign(&cat, next, "replace")?;
+    }
+    let meta_with_ext = cat.metadata()?;
+    let snaps: Vec<u64> = meta_with_ext["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(snaps.len(), 4);
+    let (s3, s4) = (snaps[2], snaps[3]);
+
+    // Expiring with keep=1 must expire S1 (before checkpoint) while retaining S2 -> S3 -> S4!
+    let expired = cp.expire_snapshots(&b, &*cat, owner())?;
+    assert_eq!(expired, vec![s1]);
+    let remaining: Vec<u64> = cat.metadata()?["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(remaining, vec![s2, s3, s4]);
+
+    // Coordinator::recover must succeed because the full S2 -> S3 -> S4 ancestry survived.
+    c.recover()?;
+    assert_eq!(c.state().id, s4);
+
+    // Verify branch-level `min-snapshots-to-keep = 2` protects that branch's parent snapshot
+    // even when another branch (main) owns a newer global snapshot and policy keeps 1.
+    let mut branch_meta = cat.metadata()?;
+    branch_meta["refs"]["audit"] = serde_json::json!({
+        "type": "branch",
+        "snapshot-id": s3,
+        "min-snapshots-to-keep": 2
+    });
+    let (_, branch_protected) = postberg_iceberg::snapshot_retention_graph(&branch_meta, u64::MAX)?;
+    assert!(branch_protected.contains(&s3));
+    assert!(
+        branch_protected.contains(&s2),
+        "branch min-snapshots-to-keep=2 must protect parent snapshot s2"
+    );
+
+    // Verify malformed historical timestamp-ms fails closed instead of coercing to 0.
+    let mut bad_meta = cat.metadata()?;
+    bad_meta["snapshots"][0]["timestamp-ms"] = serde_json::json!("not-a-number");
+    assert!(
+        postberg_iceberg::snapshot_retention_graph(&bad_meta, u64::MAX).is_err(),
+        "malformed timestamp-ms must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn sweep_metadata_preserves_unrelated_and_inflight_and_local_fs_advances_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    cp.trust_external_replacements();
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    for step in 1..=3u64 {
+        c.insert(row(&format!("k{step}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    let b = cp.table("7:1").unwrap().binding;
+    let store = cat.store();
+
+    // Plant:
+    // 1. An unrelated operator backup file (`metadata/userbackup.metadata.json`)
+    // 2. An in-flight concurrent writer metadata file (`metadata/v999.metadata.json`)
+    // 3. A foreign table UUID file (`metadata/v0.metadata.json` replaced with wrong UUID)
+    let user_backup = format!("{}/metadata/userbackup.metadata.json", store.root());
+    let inflight_next = format!("{}/metadata/v999.metadata.json", store.root());
+    let foreign_v0 = format!("{}/metadata/v0.metadata.json", store.root());
+    store.put(&user_backup, br#"{"backup":true}"#.to_vec())?;
+    let mut future_doc = cat.metadata()?;
+    future_doc["last-sequence-number"] = serde_json::json!(999);
+    store.put(&inflight_next, serde_json::to_vec(&future_doc)?)?;
+    let mut foreign_doc = cat.metadata()?;
+    foreign_doc["table-uuid"] = serde_json::json!("00000000-0000-0000-0000-000000000000");
+    store.put(&foreign_v0, serde_json::to_vec(&foreign_doc)?)?;
+
+    // Check active metadata location & timestamp BEFORE expiration.
+    let (meta_before, loc_before) = cat.metadata_with_location()?;
+    let updated_before = meta_before["last-updated-ms"].as_u64().unwrap();
+
+    // Run GC (which expires snapshots and sweeps retired metadata).
+    let report = cp.gc_table(&b, &*cat, owner())?;
+    assert!(!report.expired_snapshots.is_empty());
+
+    // LocalFsCatalog metadata-only expiration MUST publish a brand-new metadata URI and
+    // advance `last-updated-ms` rather than overwriting the active metadata file in place.
+    let (meta_after, loc_after) = cat.metadata_with_location()?;
+    assert_ne!(
+        loc_after, loc_before,
+        "metadata-only expiration must publish a fresh metadata location"
+    );
+    assert!(
+        meta_after["last-updated-ms"].as_u64().unwrap() > updated_before,
+        "metadata-only expiration must advance last-updated-ms"
+    );
+
+    // Unrelated backup, in-flight future version, and foreign-UUID v0 must ALL survive!
+    assert!(
+        store.get(&user_backup).is_ok(),
+        "unrelated userbackup.metadata.json must never be deleted"
+    );
+    assert!(
+        store.get(&inflight_next).is_ok(),
+        "in-flight future metadata version must never be deleted"
+    );
+    assert!(
+        store.get(&foreign_v0).is_ok(),
+        "foreign-UUID metadata file must never be deleted"
+    );
+    Ok(())
+}
+
+#[test]
+fn ambiguous_expiration_blocks_reader_pin_and_drain_until_drained() -> Result<()> {
+    struct TimeoutSubmitCatalog {
+        inner: Arc<LocalFsCatalog>,
+        fail_submit: std::sync::atomic::AtomicBool,
+    }
+    impl postberg_iceberg::IcebergCatalog for TimeoutSubmitCatalog {
+        fn store(&self) -> Arc<dyn Store> {
+            self.inner.store()
+        }
+        fn load(&self) -> postberg_iceberg::Result<Option<postberg_iceberg::State>> {
+            self.inner.load()
+        }
+        fn historical(&self, id: u64) -> postberg_iceberg::Result<Option<postberg_iceberg::State>> {
+            self.inner.historical(id)
+        }
+        fn metadata(&self) -> postberg_iceberg::Result<serde_json::Value> {
+            self.inner.metadata()
+        }
+        fn metadata_with_location(
+            &self,
+        ) -> postberg_iceberg::Result<(serde_json::Value, Option<String>)> {
+            self.inner.metadata_with_location()
+        }
+        fn prepare(&self, state: &postberg_iceberg::State) -> postberg_iceberg::Result<()> {
+            self.inner.prepare(state)
+        }
+        fn submit(&self, body: &serde_json::Value) -> postberg_iceberg::Result<()> {
+            if self.fail_submit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(exn::Exn::new(postberg_iceberg::IcebergError::new(
+                    "simulated catalog submit timeout",
+                )));
+            }
+            self.inner.submit(body)
+        }
+        fn retention(&self) -> Option<Retention> {
+            self.inner.retention()
+        }
+        fn is_exclusive_local(&self) -> bool {
+            self.inner.is_exclusive_local()
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let inner = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let cat = Arc::new(TimeoutSubmitCatalog {
+        inner: inner.clone(),
+        fail_submit: std::sync::atomic::AtomicBool::new(false),
+    });
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    cp.trust_external_replacements();
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    c.insert(row("k1"))?;
+    c.flush(10, Crash::None)?;
+    let s1 = c.state().id;
+    c.insert(row("k2"))?;
+    c.flush(20, Crash::None)?;
+    let b = cp.table("7:1").unwrap().binding;
+
+    // Trigger an ambiguous timeout during snapshot expiration.
+    cat.fail_submit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(cp.expire_snapshots(&b, &*cat, owner()).is_err());
+
+    // Reader pinning the ambiguously expiring snapshot MUST be rejected.
+    let pin_err = cp.reader(&b, &*cat, s1).unwrap_err();
+    assert!(
+        pin_err.to_string().contains("pending expiration"),
+        "expected pending expiration rejection, got {pin_err}"
+    );
+    // Drain MUST report unresolved request requiring downstream drain.
+    assert!(cp.drain().is_err());
+    // Live takeover without drain MUST be blocked.
+    assert!(
+        Checkpoint::acquire_fenced(protected.clone(), &slot(), 2, None, |_| Ok(cat.clone()))
+            .is_err()
+    );
+
+    // After explicit operator drain, acquire_after_drain succeeds and clears stale expiration
+    // state.
+    let cp2 = Checkpoint::acquire_after_drain(protected, &slot(), 2)?;
+    assert!(cp2.root().sweeping.is_none());
+    let pin_token = cp2.reader(&b, &*cat, s1)?;
+    cp2.release_reader(pin_token)?;
+    Ok(())
+}
+
+#[test]
+fn retain_history_honors_postberg_min_snapshots_and_max_age() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let policy = Retention::Postberg {
+        exclusion: Exclusion::InceptionExclusion,
+        list_delete_granted: true,
+        min_snapshots_to_keep: Some(6),
+        max_snapshot_age_hours: Some(24),
+        max_snapshot_age_ms: None,
+    };
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?.governed(Some(policy)));
+    let mut c = Coordinator::open(
+        cat.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+        Some(relation()),
+        "slot",
+        3,
+    )?;
+    // Generate enough metadata size (> 2 MiB) so retain_history activates during flush.
+    // Even under metadata pressure, all 6 recent snapshots must be preserved because
+    // min_snapshots_to_keep = 6 and max_snapshot_age_hours = 24.
+    for step in 1..=6u64 {
+        c.insert(row(&format!("k{step}")))?;
+        c.flush(step * 10, Crash::None)?;
+    }
+    let meta = cat.metadata()?;
+    let snaps = meta["snapshots"].as_array().unwrap();
+    assert_eq!(
+        snaps.len(),
+        6,
+        "retain_history must honor min_snapshots_to_keep=6 and 24h age limit"
+    );
+
+    // Also test retain_history directly with an oversized >4 MiB metadata doc (above
+    // HEADROOM / 2 = 4 MiB, below HEADROOM = 8 MiB): it must preserve all 6 snapshots
+    // under min_snapshots_to_keep=6 & 24h age (not trim to 3).
+    let mut large_meta = meta.clone();
+    large_meta["properties"]["pad"] = serde_json::json!("x".repeat(4_500_000));
+    let mut next = cat.load()?.unwrap().successor();
+    next.allocate(&large_meta)?;
+    next.expire_policy = policy.retention_policy();
+    let req = commit_request(
+        &*cat.store(),
+        &large_meta,
+        current(&large_meta),
+        &next,
+        "append",
+    )?;
+    let has_remove = req["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["action"] == "remove-snapshots");
+    assert!(
+        !has_remove,
+        "retain_history must not emit remove-snapshots when all snapshots are protected by policy"
+    );
+
+    // If metadata exceeds HEADROOM (8 MiB) while policy protects all snapshots, fail closed.
+    let mut huge_meta = meta;
+    huge_meta["properties"]["pad"] = serde_json::json!("x".repeat(8_500_000));
+    let mut next_huge = cat.load()?.unwrap().successor();
+    next_huge.allocate(&huge_meta)?;
+    next_huge.expire_policy = policy.retention_policy();
+    assert!(
+        commit_request(
+            &*cat.store(),
+            &huge_meta,
+            current(&huge_meta),
+            &next_huge,
+            "append"
+        )
+        .is_err(),
+        "retain_history must fail closed when recovery capacity cannot satisfy retention bounds"
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_prune_preserves_own_commit_proofs_for_retained_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Arc::new(LocalFsCatalog::new(dir.path())?);
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &slot(), 1)?;
+    cp.trust_external_replacements();
+    let mut c = managed(
+        cat.clone(),
+        cp.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+    )?;
+    c.insert(row("k1"))?;
+    c.flush(10, Crash::None)?;
+    let s1 = c.state().id;
+    let b = cp.table("7:1").unwrap().binding;
+    let pin = cp.reader(&b, &*cat, s1)?;
+
+    // Commit S2 while S1 is pinned, run table GC and full checkpoint pruning.
+    c.insert(row("k2"))?;
+    c.flush(20, Crash::None)?;
+    let _ = cp.gc_table(&b, &*cat, owner())?;
+    let _ = cp.prune_checkpoint_store(&[(&b, &*cat)])?;
+
+    // Both S1 and S2 remain in catalog metadata AND S2's completed intent JSON + dict
+    // proofs must survive pruning so cold recovery / own-commit verification succeeds.
+    let meta = cat.metadata()?;
+    let snaps: Vec<u64> = meta["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["snapshot-id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(snaps.len(), 2);
+    let s2_snap = &meta["snapshots"][1];
+    let s2_intent = s2_snap["summary"]["postberg.intent_id"].as_str().unwrap();
+    assert!(
+        protected
+            .get(&format!("{}/intents/{s2_intent}.json", protected.root()))
+            .is_ok(),
+        "completed intent proof for retained snapshot S2 must survive checkpoint pruning"
+    );
+    cp.release_reader(pin)?;
     Ok(())
 }

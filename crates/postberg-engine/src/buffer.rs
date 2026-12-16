@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -267,28 +269,51 @@ impl Entry {
         })
     }
 }
-const SPOOL_LOCK_FILE: &str = ".postberg.lock";
+const SPOOL_TMP_PREFIX: &str = ".postberg-tmp-";
+const SPOOL_LOCK_FILE: &str = ".postberg-spool-v1.lock";
+const LEGACY_SPOOL_LOCK_FILE: &str = ".postberg.lock";
+const SPOOL_LOCK_MAGIC: &[u8] = b"postberg-spool-v1\n";
 
-/// Temporary directory guarded by an OS advisory lock file so startup recovery
-/// can safely reclaim `.tmp*` directories left behind by crashed processes
-/// without touching active runs.
+fn lock_spool_gc_barrier(parent: &Path) -> Result<std::fs::File> {
+    // Lock the spool directory descriptor itself via OS advisory flock so
+    // directory creation and stale reclamation are serialized without leaving
+    // any extra lock file inside `spool_dir`.
+    let dir = std::fs::File::open(parent).map_err(failure)?;
+    dir.lock().map_err(failure)?;
+    Ok(dir)
+}
+
+/// Temporary directory guarded by an OS advisory lock file and an explicit
+/// Postberg ownership marker so startup recovery can safely reclaim staging
+/// directories left behind by crashed processes without touching active runs
+/// or unrelated applications' temporary directories.
 pub struct LockedTempDir {
     _lock: Option<std::fs::File>,
     dir: tempfile::TempDir,
 }
 
 impl LockedTempDir {
-    /// Create a locked temporary directory inside `parent`.
+    /// Create a locked Postberg-owned temporary directory inside `parent`.
+    /// Serialized against [`sweep_stale_spool_dirs`] via the parent spool
+    /// barrier lock so a sweeper can never observe an unlocked directory
+    /// between creation and lock acquisition.
     pub fn new_in(parent: &Path) -> Result<Self> {
-        let dir = tempfile::tempdir_in(parent).map_err(failure)?;
+        let _barrier = lock_spool_gc_barrier(parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix(SPOOL_TMP_PREFIX)
+            .tempdir_in(parent)
+            .map_err(failure)?;
         let lock_path = dir.path().join(SPOOL_LOCK_FILE);
-        let lock = std::fs::File::options()
+        let mut lock = std::fs::File::options()
             .create(true)
+            .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
             .map_err(failure)?;
         lock.try_lock().map_err(failure)?;
+        lock.write_all(SPOOL_LOCK_MAGIC).map_err(failure)?;
+        lock.flush().map_err(failure)?;
         Ok(Self {
             _lock: Some(lock),
             dir,
@@ -297,7 +322,10 @@ impl LockedTempDir {
 
     /// Create a locked temporary directory in the system temporary directory.
     pub fn new() -> Result<Self> {
-        let dir = tempfile::tempdir().map_err(failure)?;
+        let dir = tempfile::Builder::new()
+            .prefix(SPOOL_TMP_PREFIX)
+            .tempdir()
+            .map_err(failure)?;
         Ok(Self { _lock: None, dir })
     }
 
@@ -306,9 +334,15 @@ impl LockedTempDir {
     }
 }
 
-/// Reclaim stale `.tmp*` staging directories left inside `spool_dir` by prior
-/// crashed runs while skipping any directory actively locked by a live process.
+/// Reclaim stale Postberg-owned staging directories left inside `spool_dir` by
+/// prior crashed runs while skipping any directory actively locked by a live
+/// process and never touching unrelated directories that lack Postberg's
+/// ownership marker.
 pub fn sweep_stale_spool_dirs(spool_dir: &Path) -> Result<usize> {
+    if !spool_dir.exists() {
+        return Ok(0);
+    }
+    let _barrier = lock_spool_gc_barrier(spool_dir)?;
     let entries = match std::fs::read_dir(spool_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -321,7 +355,9 @@ pub fn sweep_stale_spool_dirs(spool_dir: &Path) -> Result<usize> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(".tmp") {
+        let is_v1_name = name_str.starts_with(SPOOL_TMP_PREFIX);
+        let is_legacy_name = name_str.starts_with(".tmp");
+        if !is_v1_name && !is_legacy_name {
             continue;
         }
         let path = entry.path();
@@ -330,27 +366,50 @@ pub fn sweep_stale_spool_dirs(spool_dir: &Path) -> Result<usize> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(failure(err)),
         };
-        if file_type.is_dir() {
-            let lock_path = path.join(SPOOL_LOCK_FILE);
-            if lock_path.exists() {
-                match std::fs::File::options().write(true).open(&lock_path) {
-                    Ok(file) => {
-                        if file.try_lock().is_err() {
-                            // Actively owned by a live process; leave untouched.
-                            continue;
-                        }
-                        drop(file);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => continue,
-                }
-            }
-            match std::fs::remove_dir_all(&path) {
-                Ok(()) => removed += 1,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(failure(err)),
+        if !file_type.is_dir() {
+            continue;
+        }
+        // Require an explicit Postberg ownership lock marker before deleting;
+        // never touch arbitrary `.tmp*` directories created by other tools.
+        let v1_lock = path.join(SPOOL_LOCK_FILE);
+        let legacy_lock = path.join(LEGACY_SPOOL_LOCK_FILE);
+        let (lock_path, require_magic) = if v1_lock.exists() {
+            (v1_lock, true)
+        } else if is_legacy_name && legacy_lock.exists() {
+            (legacy_lock, false)
+        } else {
+            continue;
+        };
+        let mut held_lock = match std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        if held_lock.try_lock().is_err() {
+            // Actively owned by a live process; leave untouched.
+            continue;
+        }
+        if require_magic {
+            let mut buf = [0u8; 32];
+            let n = match held_lock.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if &buf[..n] != SPOOL_LOCK_MAGIC {
+                continue;
             }
         }
+        // Retain `held_lock` across the entire recursive deletion so no peer
+        // can race on this directory before unlink finishes.
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(failure(err)),
+        }
+        drop(held_lock);
     }
     Ok(removed)
 }
@@ -1028,19 +1087,26 @@ mod tests {
     }
 
     #[test]
-    fn locked_tempdir_and_stale_spool_sweep_preserve_active_and_reclaim_crashed() -> Result<()> {
+    fn locked_tempdir_and_stale_spool_sweep_preserve_active_and_unrelated_dirs() -> Result<()> {
         let spool = tempfile::tempdir().map_err(failure)?;
 
-        // Simulate a stale `.tmp*` directory left behind by a crashed run (legacy without lock).
-        let legacy_stale = spool.path().join(".tmpLEGACY");
-        std::fs::create_dir_all(&legacy_stale).map_err(failure)?;
-        std::fs::write(legacy_stale.join("live"), b"stale").map_err(failure)?;
+        // Unrelated application `.tmp*` directory with NO Postberg ownership marker
+        // MUST NEVER be deleted.
+        let unrelated = spool.path().join(".tmpUNRELATED");
+        std::fs::create_dir_all(&unrelated).map_err(failure)?;
+        std::fs::write(unrelated.join("precious"), b"keep").map_err(failure)?;
 
-        // Simulate a crashed locked `.tmp*` directory whose process died (lock file unlocked).
-        let crashed_locked = spool.path().join(".tmpCRASHED");
-        std::fs::create_dir_all(&crashed_locked).map_err(failure)?;
-        std::fs::write(crashed_locked.join(SPOOL_LOCK_FILE), b"").map_err(failure)?;
-        std::fs::write(crashed_locked.join("chunk"), b"data").map_err(failure)?;
+        // Crashed legacy Postberg-marked `.tmp*` directory (unlocked `.postberg.lock`).
+        let legacy_crashed = spool.path().join(".tmpLEGACY");
+        std::fs::create_dir_all(&legacy_crashed).map_err(failure)?;
+        std::fs::write(legacy_crashed.join(LEGACY_SPOOL_LOCK_FILE), b"").map_err(failure)?;
+        std::fs::write(legacy_crashed.join("live"), b"stale").map_err(failure)?;
+
+        // Crashed v1 Postberg-owned `.postberg-tmp-*` directory (unlocked magic marker).
+        let v1_crashed = spool.path().join(".postberg-tmp-CRASHED");
+        std::fs::create_dir_all(&v1_crashed).map_err(failure)?;
+        std::fs::write(v1_crashed.join(SPOOL_LOCK_FILE), SPOOL_LOCK_MAGIC).map_err(failure)?;
+        std::fs::write(v1_crashed.join("chunk"), b"data").map_err(failure)?;
 
         // Create an active locked tempdir in the same spool_dir.
         let active = LockedTempDir::new_in(spool.path())?;
@@ -1048,24 +1114,33 @@ mod tests {
         std::fs::write(active_path.join("live"), b"in-use").map_err(failure)?;
 
         let swept = sweep_stale_spool_dirs(spool.path())?;
-        assert_eq!(swept, 2, "must remove both stale crashed .tmp* directories");
-        assert!(!legacy_stale.exists());
-        assert!(!crashed_locked.exists());
+        assert_eq!(
+            swept, 2,
+            "must remove both crashed Postberg-owned directories"
+        );
+        assert!(
+            unrelated.exists(),
+            "unrelated .tmp* directory without Postberg marker must be preserved"
+        );
+        assert!(!legacy_crashed.exists());
+        assert!(!v1_crashed.exists());
         assert!(
             active_path.exists(),
-            "actively locked .tmp* directory must not be swept"
+            "actively locked staging directory must not be swept"
         );
 
-        // Dropping the active LockedTempDir must remove it completely, leaving spool_dir empty.
+        // Dropping the active LockedTempDir must remove it completely.
         drop(active);
         assert!(!active_path.exists());
-        let remaining: Vec<_> = std::fs::read_dir(spool.path())
+        let leftover_staging: Vec<_> = std::fs::read_dir(spool.path())
             .map_err(failure)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(failure)?;
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(SPOOL_TMP_PREFIX))
+            .collect();
         assert!(
-            remaining.is_empty(),
-            "spool_dir must have zero leftover entries after drop, found {remaining:?}"
+            leftover_staging.is_empty(),
+            "spool_dir must have zero leftover Postberg staging dirs after drop, found {leftover_staging:?}"
         );
         Ok(())
     }

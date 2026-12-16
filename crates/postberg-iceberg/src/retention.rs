@@ -71,10 +71,11 @@ impl Retention {
         }
     }
 
-    pub fn expire_policy(self) -> Option<ExpirePolicy> {
+    /// Return the configured Postberg snapshot-retention policy for publication
+    /// history trimming, regardless of whether physical object deletion is granted.
+    pub fn retention_policy(self) -> Option<ExpirePolicy> {
         match self {
             Self::Postberg {
-                list_delete_granted: true,
                 min_snapshots_to_keep,
                 max_snapshot_age_hours,
                 max_snapshot_age_ms,
@@ -90,6 +91,16 @@ impl Retention {
                     max_snapshot_age_ms: age_ms,
                 })
             }
+            Self::Catalog { .. } => None,
+        }
+    }
+
+    pub fn expire_policy(self) -> Option<ExpirePolicy> {
+        match self {
+            Self::Postberg {
+                list_delete_granted: true,
+                ..
+            } => self.retention_policy(),
             _ => None,
         }
     }

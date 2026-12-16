@@ -839,8 +839,12 @@ impl ReplicationLoop {
             .map_err(from_exn)?;
         self.sequencer.installed(&root)?;
         self.update_closure();
-        // Shed non-essential background compaction under WAL lag or memory/disk pressure.
-        if self.wal_lag != WalLagLevel::Normal || self.mem_disk.level() >= MemDiskLevel::Orange {
+        // Shed non-essential background compaction during shutdown or under WAL lag / memory
+        // pressure.
+        if self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            || self.wal_lag != WalLagLevel::Normal
+            || self.mem_disk.level() >= MemDiskLevel::Orange
+        {
             return Ok(());
         }
         let mut jobs = self.tables.iter().filter(|t| t.worker.is_some()).count();
@@ -5207,11 +5211,45 @@ mod tests {
         drop(w);
         let leftovers: Vec<_> = std::fs::read_dir(&spool_dir)?
             .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".postberg-tmp-") || name.starts_with(".tmp"))
             .collect();
         assert!(
             leftovers.is_empty(),
-            "dropping ReplicationLoop with active compaction must leave zero spool_dir entries, found {leftovers:?}"
+            "dropping ReplicationLoop with active compaction must leave zero staging dirs, found {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_flush_does_not_dispatch_new_automatic_compaction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let spool_dir = dir.path().join("spool");
+        std::fs::create_dir_all(&spool_dir)?;
+        let cp = checkpoint(dir.path())?;
+        let config = Config {
+            spool_dir: Some(spool_dir),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(1),
+            ..Config::default()
+        };
+        let mut c = open(dir.path(), 1, "alpha", &cp)?;
+        c.insert(vec![postberg_pg::PgValue::I32(1)])?;
+        c.flush(10, Crash::None)?;
+        c.insert(vec![postberg_pg::PgValue::I32(2)])?;
+        c.flush(20, Crash::None)?;
+        let mut w = ReplicationLoop::new(vec![c], &config)?;
+        // Stage one more transaction so flush() enters finish() during shutdown.
+        let mut tx = Transactions::default();
+        let insert_3 = b"I\0\0\0\x01N\0\x01t\0\0\0\x013";
+        for frame in [&begin()[..], &insert_3[..], &commit(30)] {
+            w.accept(&mut tx, frame)?;
+        }
+        w.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        w.flush()?;
+        assert!(
+            w.tables[0].worker.is_none(),
+            "shutdown flush must not dispatch new background compaction workers"
         );
         Ok(())
     }
