@@ -48,8 +48,12 @@ fn relation() -> Relation {
                 oid,
                 key: i == 0,
                 typmod: -1,
+                attnum: 0,
+                initial_default: None,
             })
             .collect(),
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     }
 }
 fn pk(n: i64) -> EncodedPk {

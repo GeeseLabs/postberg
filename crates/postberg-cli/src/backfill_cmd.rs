@@ -643,8 +643,12 @@ fn relation_from_preflight(source: &Source, table: &str, info: &LiveTablePreflig
                 oid: col.type_oid,
                 typmod: col.typmod,
                 key: pk_names.contains(col.name.as_str()),
+                attnum: col.attnum,
+                initial_default: None,
             })
             .collect(),
+        attnum_field_ids: std::collections::BTreeMap::new(),
+        relfilenode: None,
     }
 }
 
@@ -1334,6 +1338,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -1341,8 +1347,12 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let store = Arc::new(MemoryStore::default());
         let slot = test_slot(&[("bf_tbl", 42)]);
@@ -1529,6 +1539,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -1536,8 +1548,12 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let store = Arc::new(MemoryStore::default());
         let initial_slot = test_slot(&[("seed_t0", 1)]);
@@ -1615,6 +1631,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -1622,8 +1640,12 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let bf_binding = Binding {
             source_relation_incarnation: SourceRelationIncarnation {
@@ -1814,7 +1836,11 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 }],
+                attnum_field_ids: Default::default(),
+                relfilenode: None,
             };
             let binding = Binding {
                 source_relation_incarnation: SourceRelationIncarnation {
@@ -1921,6 +1947,8 @@ mod tests {
                     oid: 23,
                     typmod: -1,
                     key: true,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 Column {
                     id: 2,
@@ -1928,8 +1956,12 @@ mod tests {
                     oid: 25,
                     typmod: -1,
                     key: false,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         // Pre-initialize empty Iceberg table metadata on LocalFsCatalog so our HTTP mock
         // serves real Iceberg v3 metadata and delegates POST commits to LocalFsCatalog.

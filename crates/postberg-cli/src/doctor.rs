@@ -382,6 +382,8 @@ async fn postgres(source: &Source, report: &mut DoctorReport) -> Result<()> {
                         typmod: col.typmod,
                         id: i32::from(col.attnum),
                         key: false,
+                        attnum: 0,
+                        initial_default: None,
                     }
                     .iceberg_type()
                     .map_err(from_exn)?;

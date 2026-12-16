@@ -274,6 +274,8 @@ fn demo(dir: &Path, version: u8) -> Result<()> {
                 oid: 20,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 id: 2,
@@ -281,8 +283,12 @@ fn demo(dir: &Path, version: u8) -> Result<()> {
                 oid: 25,
                 typmod: -1,
                 key: false,
+                attnum: 0,
+                initial_default: None,
             },
         ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     let mut c = Coordinator::open(catalog.clone(), index, Some(schema), "demo", version)
         .map_err(from_exn)?;
@@ -824,6 +830,13 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or_raise(|| CliError::new("missing initial copy"))?;
+    for c in &coordinators {
+        let rel = c.relation();
+        let cat = rt
+            .block_on(certification.fetch_relation_catalog(&rel.name))
+            .map_err(from_exn)?;
+        postberg_pg::validate_live_catalog_against_relation(rel, &cat).map_err(from_exn)?;
+    }
     if frontier == 0 {
         rt.block_on(certification.verify()).map_err(from_exn)?;
         let low = coordinators
@@ -870,12 +883,22 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
      -> Result<replication::ReplicationLoop> {
         let verifier = certification.clone();
         let handle = rt.handle().clone();
+        let resolver_cert = certification.clone();
+        let resolver_handle = rt.handle().clone();
         let mut lp = replication::ReplicationLoop::certified(coords, &config, move || {
             let current = verifier.lock().unwrap().clone();
             handle
                 .block_on(current.verify())
                 .map_err(replication::classify_pg_transport)
         })?
+        .with_relation_resolver(move |wire, current, tx_xid| {
+            let cert = resolver_cert.lock().unwrap().clone();
+            let cat = resolver_handle
+                .block_on(cert.fetch_relation_catalog(&wire.name))
+                .map_err(replication::classify_pg_transport)?;
+            postberg_pg::resolve_wire_relation(wire, current, &cat, (tx_xid != 0).then_some(tx_xid))
+                .map_err(from_exn)
+        })
         .with_shutdown(shutdown.clone())
         .with_metrics(registry.clone())
         .with_aimd(aimd.clone());
@@ -1032,6 +1055,15 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                                 open(i, binding, None)
                             })
                             .collect::<Result<Vec<_>>>()?;
+                        let live_cert = certification.lock().unwrap().clone();
+                        for c in &fresh_coords {
+                            let rel = c.relation();
+                            let cat = rt
+                                .block_on(live_cert.fetch_relation_catalog(&rel.name))
+                                .map_err(from_exn)?;
+                            postberg_pg::validate_live_catalog_against_relation(rel, &cat)
+                                .map_err(from_exn)?;
+                        }
                         replication = build_loop(fresh_coords, saved_rx)?;
                         current_pg = next_pg;
                     }
@@ -1824,6 +1856,8 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
                     oid: 25,
                     key: true,
                     typmod: -1,
+                    attnum: 0,
+                    initial_default: None,
                 },
                 postberg_pg::Column {
                     id: 2,
@@ -1831,8 +1865,12 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
                     oid: 25,
                     key: false,
                     typmod: -1,
+                    attnum: 0,
+                    initial_default: None,
                 },
             ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
         };
         let binding = config.binding(&slot, "items")?;
         {
@@ -1967,6 +2005,8 @@ fn exhaustive_compact_drains_multiple_batches_in_one_call() -> TestResult<()> {
                 oid: 23,
                 typmod: -1,
                 key: true,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 id: 2,
@@ -1974,8 +2014,12 @@ fn exhaustive_compact_drains_multiple_batches_in_one_call() -> TestResult<()> {
                 oid: 25,
                 typmod: -1,
                 key: false,
+                attnum: 0,
+                initial_default: None,
             },
         ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     let mut c = Coordinator::open(cat, idx, Some(rel), "slot", 3)?;
     c.configure_spill(&spool, 4 << 20)?;

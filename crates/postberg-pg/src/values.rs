@@ -123,7 +123,7 @@ fn parse_pg_timestamptz(t: &str) -> Result<i64> {
     Ok(ts.as_microsecond())
 }
 
-fn decimal_spec(typmod: i32) -> Result<(u8, i8)> {
+pub fn decimal_spec(typmod: i32) -> Result<(u8, i8)> {
     if typmod < 4 {
         return Ok((38, 10));
     }
@@ -134,6 +134,165 @@ fn decimal_spec(typmod: i32) -> Result<(u8, i8)> {
         PgError::new(format!("unsupported decimal({p},{s})"))
     );
     Ok((p as u8, s as i8))
+}
+
+fn format_decimal(unscaled: i128, scale: i8) -> String {
+    let neg = unscaled < 0;
+    let abs = unscaled.unsigned_abs();
+    let s = scale.max(0) as usize;
+    let raw = abs.to_string();
+    let body = if s == 0 {
+        raw
+    } else if raw.len() <= s {
+        format!("0.{}{raw}", "0".repeat(s - raw.len()))
+    } else {
+        let split = raw.len() - s;
+        format!("{}.{}", &raw[..split], &raw[split..])
+    };
+    if neg { format!("-{body}") } else { body }
+}
+
+/// Return whether evolving a non-PK PostgreSQL column from `(old_oid, old_typmod)`
+/// to `(new_oid, new_typmod)` is lossless and Iceberg-compatible without table resnapshot.
+pub fn safe_type_evolution(
+    old_oid: u32,
+    old_typmod: i32,
+    new_oid: u32,
+    new_typmod: i32,
+) -> Result<bool> {
+    let check_supported = |oid: u32, typmod: i32| -> Result<()> {
+        let probe = Column {
+            name: String::new(),
+            oid,
+            typmod,
+            key: false,
+            id: 0,
+            attnum: 0,
+            initial_default: None,
+        };
+        probe.data_type().map(|_| ())
+    };
+    check_supported(old_oid, old_typmod)?;
+    check_supported(new_oid, new_typmod)?;
+
+    if old_oid == new_oid && old_typmod == new_typmod {
+        return Ok(true);
+    }
+    match (old_oid, new_oid) {
+        // Lossless integer widening: int2 -> int4 -> int8.
+        (21, 23 | 20) | (23, 20) => Ok(true),
+        // Lossless floating-point widening: float4 -> float8.
+        (700, 701) => Ok(true),
+        // Lossless varchar length widening or varchar -> text (and text -> unbounded varchar).
+        (1043, 25) => Ok(true),
+        (1043, 1043) => Ok(new_typmod < 4 || (old_typmod >= 4 && new_typmod >= old_typmod)),
+        (25, 1043) => Ok(new_typmod < 4),
+        // Lossless numeric precision widening with identical scale.
+        (1700, 1700) => {
+            if old_typmod >= 4 && new_typmod >= 4 {
+                let (p1, s1) = decimal_spec(old_typmod)?;
+                let (p2, s2) = decimal_spec(new_typmod)?;
+                Ok(s1 == s2 && p2 >= p1)
+            } else {
+                Ok(false)
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+impl PgValue {
+    /// Widen a decoded value from `old` column type to `new` column type under
+    /// [`safe_type_evolution`].
+    pub fn widen(&self, old: &Column, new: &Column) -> Result<Self> {
+        ensure!(
+            safe_type_evolution(old.oid, old.typmod, new.oid, new.typmod)?,
+            PgError::new(format!(
+                "incompatible type evolution for {} (OID {} -> {})",
+                new.name, old.oid, new.oid
+            ))
+        );
+        Ok(match self {
+            V::Null => V::Null,
+            V::Unchanged => V::Unchanged,
+            _ if old.oid == new.oid && old.typmod == new.typmod => self.clone(),
+            V::I16(x) if new.oid == 23 => V::I32(i32::from(*x)),
+            V::I16(x) if new.oid == 20 => V::I64(i64::from(*x)),
+            V::I32(x) if new.oid == 20 => V::I64(i64::from(*x)),
+            V::F32(x) if new.oid == 701 => V::F64(f64::from(*x)),
+            V::Text(s) if matches!((old.oid, new.oid), (1043, 25 | 1043) | (25, 1043)) => {
+                V::Text(s.clone())
+            }
+            V::Decimal(d) if old.oid == 1700 && new.oid == 1700 => V::Decimal(*d),
+            _ => bail!(PgError::new(format!(
+                "value type mismatch while widening {} (OID {} -> {})",
+                new.name, old.oid, new.oid
+            ))),
+        })
+    }
+
+    /// Encode this value using Apache Iceberg v3 JSON single-value serialization
+    /// for `initial-default` / `write-default` schema fields.
+    pub fn to_iceberg_default_json(&self, col: &Column) -> Result<Option<serde_json::Value>> {
+        use serde_json::json;
+        Ok(match self {
+            V::Null => None,
+            V::Bool(b) => Some(json!(b)),
+            V::I16(v) => Some(json!(v)),
+            V::I32(v) => Some(json!(v)),
+            V::I64(v) => Some(json!(v)),
+            V::F32(v) => {
+                ensure!(
+                    v.is_finite(),
+                    PgError::new(format!(
+                        "non-finite float default not supported for {}",
+                        col.name
+                    ))
+                );
+                Some(json!(v))
+            }
+            V::F64(v) => {
+                ensure!(
+                    v.is_finite(),
+                    PgError::new(format!(
+                        "non-finite double default not supported for {}",
+                        col.name
+                    ))
+                );
+                Some(json!(v))
+            }
+            V::Decimal(v) => {
+                let (_, scale) = decimal_spec(col.typmod)?;
+                Some(json!(format_decimal(*v, scale)))
+            }
+            V::Text(s) => Some(json!(s)),
+            V::Bytes(b) => Some(json!(hex::encode(b))),
+            V::Date(days) => {
+                let date = UNIX_EPOCH_DATE
+                    .checked_add(jiff::Span::new().days(i64::from(*days)))
+                    .or_raise(|| {
+                        PgError::new(format!("date default out of range for {}", col.name))
+                    })?;
+                Some(json!(date.to_string()))
+            }
+            V::Timestamp(us) => {
+                let ts = Timestamp::from_microsecond(*us).or_raise(|| {
+                    PgError::new(format!("timestamp default out of range for {}", col.name))
+                })?;
+                let dt = Offset::UTC.to_datetime(ts);
+                if col.oid == 1184 {
+                    Some(json!(format!("{dt}+00:00")))
+                } else {
+                    Some(json!(dt.to_string()))
+                }
+            }
+            V::Uuid(b) => Some(json!(hex::encode(b))),
+            V::Unchanged => bail!(PgError::new(format!(
+                "unresolved TOAST cannot be a default for {}",
+                col.name
+            ))),
+        })
+    }
 }
 fn decimal(text: &str, scale: i8) -> Result<i128> {
     let (whole, fraction) = text
@@ -415,6 +574,28 @@ impl Relation {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
             .or_raise(|| PgError::new("failed to construct Arrow RecordBatch"))
     }
+    /// Project a buffered tuple from an older schema (`old`) into `self`, matching
+    /// columns by Iceberg field ID, widening safely evolved types, dropping removed
+    /// columns, and filling newly added columns with their `initial_default` (or `NULL`).
+    pub fn project_tuple(&self, old: &Relation, tuple: &PgTuple) -> Result<PgTuple> {
+        ensure!(
+            tuple.len() == old.columns.len(),
+            PgError::new("buffered tuple width mismatch during schema projection")
+        );
+        self.columns
+            .iter()
+            .map(|c| {
+                if let Some((idx, prev)) =
+                    old.columns.iter().enumerate().find(|(_, o)| o.id == c.id)
+                {
+                    tuple[idx].widen(prev, c)
+                } else {
+                    ensure!(!c.key, PgError::new("missing PK column during projection"));
+                    Ok(c.initial_default.as_ref().map_or(V::Null, |d| d.0.clone()))
+                }
+            })
+            .collect()
+    }
     /// Project historical Parquet schemas by field ID, even after a drop and re-add.
     pub fn row(&self, b: &RecordBatch, n: usize) -> Result<PgTuple> {
         ensure!(n < b.num_rows(), PgError::new("row out of range"));
@@ -429,7 +610,10 @@ impl Relation {
                     .position(|f| f.metadata().get("PARQUET:field_id") == Some(&id))
                 else {
                     ensure!(!c.key, PgError::new("missing PK column"));
-                    return Ok(V::Null);
+                    return Ok(c
+                        .initial_default
+                        .as_ref()
+                        .map_or(V::Null, |d| d.0.clone()));
                 };
                 let a = b.column(i);
                 if a.is_null(n) {
@@ -444,7 +628,10 @@ impl Relation {
                     };
                 }
                 Ok(match a.data_type() {
-                    DataType::Boolean => V::Bool(get!(BooleanArray)),
+                    DataType::Boolean => {
+                        ensure!(c.oid == 16, PgError::new("boolean column type mismatch"));
+                        V::Bool(get!(BooleanArray))
+                    }
                     DataType::Int16 | DataType::Int32 | DataType::Int64 => {
                         let v = match a.data_type() {
                             DataType::Int16 => get!(Int16Array) as i64,
@@ -460,13 +647,27 @@ impl Relation {
                                 i32::try_from(v)
                                     .or_raise(|| PgError::new("int32 narrowing overflow"))?,
                             ),
-                            _ => V::I64(v),
+                            20 => V::I64(v),
+                            _ => bail!(PgError::new(format!(
+                                "integer column type mismatch for {}",
+                                c.name
+                            ))),
                         }
                     }
                     DataType::Float32 if c.oid == 701 => V::F64(get!(Float32Array) as f64),
-                    DataType::Float32 => V::F32(get!(Float32Array)),
-                    DataType::Float64 => V::F64(get!(Float64Array)),
-                    DataType::Decimal128(..) => V::Decimal(get!(Decimal128Array)),
+                    DataType::Float32 if c.oid == 700 => V::F32(get!(Float32Array)),
+                    DataType::Float64 if c.oid == 701 => V::F64(get!(Float64Array)),
+                    DataType::Decimal128(_, old_scale) if c.oid == 1700 => {
+                        let (_, new_scale) = decimal_spec(c.typmod)?;
+                        ensure!(
+                            *old_scale == new_scale,
+                            PgError::new(format!(
+                                "decimal scale mismatch for {} (stored {old_scale}, current {new_scale})",
+                                c.name
+                            ))
+                        );
+                        V::Decimal(get!(Decimal128Array))
+                    }
                     DataType::Utf8 => V::Text(get!(StringArray).into()),
                     DataType::Binary => V::Bytes(get!(BinaryArray).into()),
                     DataType::Date32 => V::Date(get!(Date32Array)),
@@ -493,6 +694,8 @@ mod tests {
             typmod: -1,
             key: false,
             id: 1,
+            attnum: 0,
+            initial_default: None,
         }
     }
 

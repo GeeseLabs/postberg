@@ -161,14 +161,19 @@ impl SlotRecord {
         if let Some(live) = live {
             ensure!(
                 record.slot.attributes.len() + record.attribute_shards.len()
-                    == live.attributes.len()
-                    && record
-                        .slot
-                        .attributes
-                        .iter()
-                        .all(|(name, attrs)| live.attributes.get(name) == Some(attrs)),
+                    == live.attributes.len(),
                 EngineError::new("source lineage or membership changed")
             );
+            for (name, attrs) in &record.slot.attributes {
+                let live_attrs = live
+                    .attributes
+                    .get(name)
+                    .ok_or_raise(|| EngineError::new("source lineage or membership changed"))?;
+                if let Err(err) = postberg_pg::contract_evidence_compatible(attrs, live_attrs) {
+                    return Err(from_exn(err)
+                        .raise(EngineError::new("source lineage or membership changed")));
+                }
+            }
         }
         for (name, value) in record.attribute_shards {
             ensure!(
@@ -180,10 +185,14 @@ impl SlotRecord {
             let mut shard = Credits::default();
             let attrs: String = load(store, "attributes", &hash, &mut shard)?;
             if let Some(live) = live {
-                ensure!(
-                    live.attributes.get(&name) == Some(&attrs),
-                    EngineError::new("source lineage or membership changed")
-                );
+                let live_attrs = live
+                    .attributes
+                    .get(&name)
+                    .ok_or_raise(|| EngineError::new("source lineage or membership changed"))?;
+                if let Err(err) = postberg_pg::contract_evidence_compatible(&attrs, live_attrs) {
+                    return Err(from_exn(err)
+                        .raise(EngineError::new("source lineage or membership changed")));
+                }
             } else {
                 // The directory already covers the map entries. Only an
                 // explicit full inspection retains the string allocations.
@@ -2434,11 +2443,14 @@ impl Checkpoint {
                         && c.max_lsn <= next.lsn
                         && c.valid_range()
                         && (c.generation == (next.epoch, next.reset_generation)
-                            // A pre-TRUNCATE drain may still be pinned by
+                            // A pre-TRUNCATE or pre-DDL drain may still be pinned by
                             // another table. Bind its original proof to the
                             // immediate predecessor, never relabel it.
                             || (c.generation == predecessor_generation
-                                && predecessor_generation.1.checked_add(1) == Some(next.reset_generation)
+                                && (predecessor_generation.1.checked_add(1)
+                                    == Some(next.reset_generation)
+                                    || (next.epoch > predecessor_generation.0
+                                        && predecessor_generation.1 == next.reset_generation))
                                 && c.min_lsn > start
                                 && c.max_lsn < next.lsn))),
                 EngineError::new("invalid cancellation boundary")
@@ -3252,7 +3264,11 @@ mod tests {
                         typmod: -1,
                         key: true,
                         id: 1,
+                        attnum: 0,
+                        initial_default: None,
                     }],
+                    attnum_field_ids: Default::default(),
+                    relfilenode: None,
                 };
                 tables.push(Coordinator::open_managed(
                     Arc::new(LocalFsCatalog::new(dir.path().join(name)).map_err(from_exn)?),

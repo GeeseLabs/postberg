@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
+use exn::bail;
 use exn::ensure;
 use postberg_iceberg::State;
-use postberg_pg::Column;
+use postberg_pg::ColumnDefault;
+use postberg_pg::PgValue;
 use postberg_pg::Relation;
 use serde_json::json;
 
@@ -23,16 +27,6 @@ use crate::Result;
 use crate::error::failure;
 use crate::error::from_exn;
 
-fn safe(a: &Column, b: &Column) -> Result<bool> {
-    if a.oid == 1700 && b.oid == 1700 {
-        return Ok(a.typmod == b.typmod
-            || (a.typmod >= 4 && b.typmod >= a.typmod && (a.typmod & 2047) == (b.typmod & 2047)));
-    }
-    Ok(
-        a.data_type().map_err(from_exn)? == b.data_type().map_err(from_exn)?
-            || matches!((a.oid, b.oid), (21, 23 | 20) | (23, 20) | (700, 701)),
-    )
-}
 pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
     if !s.relation.is_null() {
         let old: Relation = serde_json::from_value(s.relation.clone()).map_err(failure)?;
@@ -40,52 +34,181 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
             old.id == rel.id && old.name == rel.name && old.namespace == rel.namespace,
             EngineError::new("source table changed")
         );
-        // REPLICA IDENTITY FULL marks every column, not just the primary key.
-        if rel.identity == b'f' {
-            for c in &mut rel.columns {
-                c.key = old.columns.iter().any(|o| o.key && o.name == c.name)
+        ensure!(
+            matches!(rel.identity, b'd' | b'f'),
+            EngineError::new("unsupported replica identity requires resnapshot")
+        );
+        let mut attnum_field_ids = old.attnum_field_ids.clone();
+        for o in &old.columns {
+            if o.attnum > 0 {
+                attnum_field_ids.entry(o.attnum).or_insert(o.id);
             }
         }
-        let keys = |r: &Relation| {
-            r.columns
+        let mut max_id = s
+            .last_column
+            .max(attnum_field_ids.values().copied().max().unwrap_or(0))
+            .max(old.columns.iter().map(|c| c.id).max().unwrap_or(0));
+        let use_attnum = !old.columns.is_empty()
+            && old.columns.iter().all(|c| c.attnum > 0)
+            && !rel.columns.is_empty()
+            && rel.columns.iter().all(|c| c.attnum > 0);
+        // REPLICA IDENTITY FULL marks every wire column as key=true when coming
+        // from raw pgoutput without catalog resolution. Preserve primary key
+        // membership by pg_attnum (or name for legacy attnum=0 relations).
+        if rel.identity == b'f'
+            && rel.columns.iter().all(|c| c.key)
+            && old.columns.iter().any(|o| !o.key)
+        {
+            for c in &mut rel.columns {
+                c.key = if use_attnum {
+                    old.columns.iter().any(|o| o.key && o.attnum == c.attnum)
+                } else {
+                    old.columns.iter().any(|o| o.key && o.name == c.name)
+                };
+            }
+        }
+        if use_attnum {
+            let old_keys: Vec<(i16, u32, i32)> = old
+                .columns
                 .iter()
                 .filter(|c| c.key)
-                .map(|c| (c.name.clone(), c.oid))
-                .collect::<Vec<_>>()
-        };
-        ensure!(
-            keys(&old) == keys(&rel),
-            EngineError::new("primary key change requires resnapshot")
-        );
+                .map(|c| (c.attnum, c.oid, c.typmod))
+                .collect();
+            let new_keys: Vec<(i16, u32, i32)> = rel
+                .columns
+                .iter()
+                .filter(|c| c.key)
+                .map(|c| (c.attnum, c.oid, c.typmod))
+                .collect();
+            ensure!(
+                old_keys == new_keys,
+                EngineError::new("primary key change requires resnapshot")
+            );
+        } else {
+            let old_keys: Vec<(&str, u32, i32)> = old
+                .columns
+                .iter()
+                .filter(|c| c.key)
+                .map(|c| (c.name.as_str(), c.oid, c.typmod))
+                .collect();
+            let new_keys: Vec<(&str, u32, i32)> = rel
+                .columns
+                .iter()
+                .filter(|c| c.key)
+                .map(|c| (c.name.as_str(), c.oid, c.typmod))
+                .collect();
+            ensure!(
+                old_keys == new_keys,
+                EngineError::new("primary key change requires resnapshot")
+            );
+        }
+        let mut seen_attnums = BTreeSet::new();
         for c in &mut rel.columns {
-            if let Some(o) = old.columns.iter().find(|o| o.name == c.name) {
+            if c.attnum > 0 {
                 ensure!(
-                    safe(o, c)?,
-                    EngineError::new(format!("incompatible type change for {}", c.name))
+                    seen_attnums.insert(c.attnum),
+                    EngineError::new(format!("duplicate pg_attnum {} for {}", c.attnum, c.name))
+                );
+            }
+            if c.initial_default
+                .as_ref()
+                .is_some_and(|d| d.0 == PgValue::Null)
+            {
+                c.initial_default = None;
+            }
+            let matched = if use_attnum {
+                old.columns.iter().find(|o| o.attnum == c.attnum)
+            } else {
+                old.columns.iter().find(|o| o.name == c.name)
+            };
+            if let Some(o) = matched {
+                ensure!(
+                    postberg_pg::safe_type_evolution(o.oid, o.typmod, c.oid, c.typmod)
+                        .map_err(from_exn)?,
+                    EngineError::new(format!(
+                        "incompatible type change for column '{}' (OID {} -> {}); resnapshot required",
+                        c.name, o.oid, c.oid
+                    ))
                 );
                 c.id = o.id;
+                c.initial_default = o
+                    .initial_default
+                    .as_ref()
+                    .map(|d| d.0.widen(o, c).map(ColumnDefault).map_err(from_exn))
+                    .transpose()?;
+                if c.attnum > 0 {
+                    attnum_field_ids.insert(c.attnum, c.id);
+                }
             } else {
-                s.last_column += 1;
-                c.id = s.last_column
+                if c.attnum > 0 {
+                    ensure!(
+                        !attnum_field_ids.contains_key(&c.attnum),
+                        EngineError::new(format!(
+                            "reused dropped pg_attnum {} for column '{}', resnapshot required",
+                            c.attnum, c.name
+                        ))
+                    );
+                }
+                c.data_type().map_err(from_exn)?;
+                if s.version == 2 && c.initial_default.is_some() && !s.files.is_empty() {
+                    bail!(EngineError::new(format!(
+                        "column '{}' has a non-null default which requires Iceberg format-version 3 or resnapshot",
+                        c.name
+                    )));
+                }
+                max_id += 1;
+                c.id = max_id;
+                if c.attnum > 0 {
+                    attnum_field_ids.insert(c.attnum, c.id);
+                }
             }
         }
-        if rel == old {
-            return Ok(old);
+        s.last_column = max_id;
+        rel.attnum_field_ids = attnum_field_ids;
+        rel.relfilenode = rel.relfilenode.or(old.relfilenode);
+        if rel.columns == old.columns && rel.attnum_field_ids == old.attnum_field_ids {
+            if rel != old {
+                s.relation = serde_json::to_value(&rel).map_err(failure)?;
+            }
+            return Ok(rel);
         }
         s.epoch += 1;
     } else {
+        let mut attnum_field_ids = rel.attnum_field_ids.clone();
+        let mut seen_attnums = BTreeSet::new();
         for c in &mut rel.columns {
+            if c.attnum > 0 {
+                ensure!(
+                    seen_attnums.insert(c.attnum),
+                    EngineError::new(format!("duplicate pg_attnum {} for {}", c.attnum, c.name))
+                );
+            }
+            if c.initial_default
+                .as_ref()
+                .is_some_and(|d| d.0 == PgValue::Null)
+            {
+                c.initial_default = None;
+            }
             s.last_column += 1;
-            c.id = s.last_column
+            c.id = s.last_column;
+            if c.attnum > 0 {
+                attnum_field_ids.insert(c.attnum, c.id);
+            }
         }
+        rel.attnum_field_ids = attnum_field_ids;
     }
     ensure!(
         rel.columns.iter().any(|c| c.key),
         EngineError::new("primary key required")
     );
+    let mut seen_names = BTreeSet::new();
     let mut fields = vec![];
     let mut keys = vec![];
     for c in &rel.columns {
+        ensure!(
+            seen_names.insert(c.name.as_str()),
+            EngineError::new(format!("duplicate column '{}'", c.name))
+        );
         ensure!(
             !matches!(
                 c.name.as_str(),
@@ -104,12 +227,30 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
                 matches!(c.oid, 20 | 21 | 23 | 25 | 1043 | 2950),
                 EngineError::new(format!("unsupported PK type {}", c.oid))
             );
-            keys.push(c.id)
+            keys.push(c.id);
         }
-        fields.push(json!({"name":c.name,"id":c.id,"required":c.key,"type":c.iceberg_type().map_err(from_exn)?}));
+        let mut field = json!({
+            "name": c.name,
+            "id": c.id,
+            "required": c.key,
+            "type": c.iceberg_type().map_err(from_exn)?,
+        });
+        if s.version == 3
+            && let Some(default_val) = &c.initial_default
+            && let Some(default_json) =
+                default_val.0.to_iceberg_default_json(c).map_err(from_exn)?
+        {
+            field["initial-default"] = default_json.clone();
+            field["write-default"] = default_json;
+        }
+        fields.push(field);
     }
-    s.schema =
-        json!({"type":"struct","schema-id":s.epoch,"fields":fields,"identifier-field-ids":keys});
+    s.schema = json!({
+        "type": "struct",
+        "schema-id": s.epoch,
+        "fields": fields,
+        "identifier-field-ids": keys,
+    });
     s.relation = serde_json::to_value(&rel).map_err(failure)?;
     Ok(rel)
 }

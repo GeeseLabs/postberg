@@ -40,8 +40,12 @@ pub fn relation() -> Relation {
                 id: i as i32 + 1,
                 key: i == 0,
                 typmod: -1,
+                attnum: 0,
+                initial_default: None,
             })
             .collect(),
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     }
 }
 pub fn text(s: &str) -> V {

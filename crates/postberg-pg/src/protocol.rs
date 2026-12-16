@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! pgoutput protocol version 2. Streamed messages carry an extra subtransaction XID.
+use std::collections::BTreeMap;
+
 use exn::OptionExt;
 use exn::ResultExt;
 use exn::bail;
@@ -21,7 +23,30 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::PgError;
+use crate::PgValue;
 use crate::Result;
+
+fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
+}
+
+/// Bit-exact wrapper around [`PgValue`] for persisted column initial defaults
+/// so [`Column`] and [`Relation`] retain [`Eq`] even for floating-point defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ColumnDefault(pub PgValue);
+
+impl PartialEq for ColumnDefault {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (PgValue::F32(a), PgValue::F32(b)) => a.to_bits() == b.to_bits(),
+            (PgValue::F64(a), PgValue::F64(b)) => a.to_bits() == b.to_bits(),
+            (a, b) => a == b,
+        }
+    }
+}
+
+impl Eq for ColumnDefault {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
@@ -30,6 +55,10 @@ pub struct Column {
     pub typmod: i32,
     pub key: bool,
     pub id: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub attnum: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_default: Option<ColumnDefault>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Relation {
@@ -38,6 +67,10 @@ pub struct Relation {
     pub name: String,
     pub identity: u8,
     pub columns: Vec<Column>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attnum_field_ids: BTreeMap<i16, i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relfilenode: Option<u32>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Datum {
@@ -192,6 +225,8 @@ pub fn decode(bytes: &[u8], streaming: bool) -> Result<Frame> {
                 name: r.string()?,
                 identity: r.byte()?,
                 columns: vec![],
+                attnum_field_ids: BTreeMap::new(),
+                relfilenode: None,
             };
             for i in 0..r.short()? {
                 rel.columns.push(Column {
@@ -200,6 +235,8 @@ pub fn decode(bytes: &[u8], streaming: bool) -> Result<Frame> {
                     oid: r.int()?,
                     typmod: r.int()? as i32,
                     id: i as i32 + 1,
+                    attnum: 0,
+                    initial_default: None,
                 });
             }
             Event::Relation(rel)

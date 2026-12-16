@@ -1468,6 +1468,7 @@ dependencies = [
  "postgres-protocol",
  "rustls-native-certs",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",

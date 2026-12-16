@@ -202,6 +202,8 @@ fn source_equivalence_excludes_include_columns_and_ignores_ri_full_wire_bitmap()
                 typmod: -1,
                 key: true,
                 id: 1,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 name: "id".into(),
@@ -209,6 +211,8 @@ fn source_equivalence_excludes_include_columns_and_ignores_ri_full_wire_bitmap()
                 typmod: -1,
                 key: true,
                 id: 2,
+                attnum: 0,
+                initial_default: None,
             },
             Column {
                 name: "amount".into(),
@@ -216,8 +220,12 @@ fn source_equivalence_excludes_include_columns_and_ignores_ri_full_wire_bitmap()
                 typmod: -1,
                 key: true,
                 id: 3,
+                attnum: 0,
+                initial_default: None,
             },
         ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     // Canonical PK preserves exact index key order (id=1, tenant_id=0) and excludes INCLUDE column
     // amount.

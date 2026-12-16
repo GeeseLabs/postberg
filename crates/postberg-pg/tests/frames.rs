@@ -136,6 +136,8 @@ fn typed_batch() -> Result<()> {
         name: "test".into(),
         identity: b'd',
         columns: vec![],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
     };
     let mut row = vec![];
     for (oid, text, binary) in [
@@ -166,6 +168,8 @@ fn typed_batch() -> Result<()> {
             typmod: (12 << 16) + 6,
             id: rel.columns.len() as i32 + 1,
             key: false,
+            attnum: 0,
+            initial_default: None,
         };
         let v = c.value(&Datum::Text(text.into()))?;
         assert_eq!(
