@@ -1,0 +1,941 @@
+// Copyright 2026 Postberg Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
+
+use exn::OptionExt;
+use exn::bail;
+use exn::ensure;
+use postberg_index::EncodedPk;
+use postberg_index::SpillStore;
+use postberg_pg::PgTuple;
+use postberg_pg::PgValue as V;
+use postberg_pg::Relation;
+
+use crate::EngineError;
+use crate::Result;
+use crate::checkpoint::CancellationCertificate;
+use crate::checkpoint::digest;
+use crate::error::failure;
+use crate::error::from_exn;
+
+const MAX_KEY_BYTES: usize = 65531;
+
+fn append_key(pk: EncodedPk, name: &str, value: &V) -> Result<EncodedPk> {
+    Ok(match value {
+        V::I16(x) => pk.i16(*x),
+        V::I32(x) => pk.i32(*x),
+        V::I64(x) => pk.i64(*x),
+        V::Uuid(x) => pk.uuid(*x),
+        V::Text(x) => pk.utf8(x),
+        _ => bail!(EngineError::new(format!(
+            "null, unresolved, or unsupported key {name}"
+        ))),
+    })
+}
+pub fn key(rel: &Relation, row: &PgTuple) -> Result<EncodedPk> {
+    ensure!(
+        row.len() == rel.columns.len(),
+        EngineError::new("row width mismatch")
+    );
+    let mut pk = EncodedPk::default();
+    for (col, v) in rel.columns.iter().zip(row).filter(|(c, _)| c.key) {
+        pk = append_key(pk, &col.name, v)?;
+    }
+    ensure!(!pk.0.is_empty(), EngineError::new("primary key required"));
+    Ok(pk)
+}
+#[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
+pub enum Mutation {
+    Insert(PgTuple),
+    Update(PgTuple),
+    Delete,
+}
+impl Mutation {
+    pub fn row(&self) -> Option<&PgTuple> {
+        match self {
+            Self::Insert(r) | Self::Update(r) => Some(r),
+            Self::Delete => None,
+        }
+    }
+}
+pub(crate) const MAX_ROW_BYTES: usize = 64 << 20;
+
+#[derive(Clone)]
+struct Entry {
+    // None is a cancelled insert. Keep a negative lookup until the whole
+    // window retires, including when an older run still contains the row.
+    op: Option<Mutation>,
+    seqs: Vec<u64>,
+    first: u64,
+    fingerprint: crate::checkpoint::Hash,
+}
+pub(crate) fn write_tuple(
+    row: &PgTuple,
+    mut put: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    put(&u32::try_from(row.len()).map_err(failure)?.to_le_bytes()).map_err(failure)?;
+    for value in row {
+        let mut field = |tag, bytes: &[u8]| {
+            put(&[tag]).map_err(failure)?;
+            put(bytes).map_err(failure)
+        };
+        match value {
+            V::Null => put(&[0]).map_err(failure)?,
+            V::Unchanged => put(&[1]).map_err(failure)?,
+            V::Bool(b) => put(&[2, u8::from(*b)]).map_err(failure)?,
+            V::I16(x) => field(3, &x.to_le_bytes())?,
+            V::I32(x) => field(4, &x.to_le_bytes())?,
+            V::I64(x) => field(5, &x.to_le_bytes())?,
+            V::F32(x) => field(6, &x.to_le_bytes())?,
+            V::F64(x) => field(7, &x.to_le_bytes())?,
+            V::Decimal(x) => field(8, &x.to_le_bytes())?,
+            V::Text(x) => {
+                field(9, &u32::try_from(x.len()).map_err(failure)?.to_le_bytes())?;
+                put(x.as_bytes()).map_err(failure)?;
+            }
+            V::Bytes(x) => {
+                field(10, &u32::try_from(x.len()).map_err(failure)?.to_le_bytes())?;
+                put(x).map_err(failure)?;
+            }
+            V::Date(x) => field(11, &x.to_le_bytes())?,
+            V::Timestamp(x) => field(12, &x.to_le_bytes())?,
+            V::Uuid(x) => field(13, x)?,
+        }
+    }
+    Ok(())
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
+    let (bytes, rest) = input
+        .split_first_chunk()
+        .ok_or_raise(|| EngineError::new("short spill field"))?;
+    *input = rest;
+    Ok(*bytes)
+}
+
+pub(crate) fn read_tuple(
+    input: &mut &[u8],
+    mut charge: impl FnMut(usize) -> Result<()>,
+) -> Result<PgTuple> {
+    let width = u32::from_le_bytes(take(input)?) as usize;
+    ensure!(
+        width <= input.len() && width <= MAX_ROW_BYTES / size_of::<V>(),
+        EngineError::new("invalid spill width")
+    );
+    let mut size = width * size_of::<V>();
+    charge(size)?;
+    let mut row = Vec::with_capacity(width);
+    for _ in 0..width {
+        let [tag] = take(input)?;
+        row.push(match tag {
+            0 => V::Null,
+            1 => V::Unchanged,
+            2 => match take(input)? {
+                [0] => V::Bool(false),
+                [1] => V::Bool(true),
+                _ => bail!(EngineError::new("invalid spill boolean")),
+            },
+            3 => V::I16(i16::from_le_bytes(take(input)?)),
+            4 => V::I32(i32::from_le_bytes(take(input)?)),
+            5 => V::I64(i64::from_le_bytes(take(input)?)),
+            6 => V::F32(f32::from_le_bytes(take(input)?)),
+            7 => V::F64(f64::from_le_bytes(take(input)?)),
+            8 => V::Decimal(i128::from_le_bytes(take(input)?)),
+            9 | 10 => {
+                let len = u32::from_le_bytes(take(input)?) as usize;
+                ensure!(
+                    len <= MAX_ROW_BYTES - size,
+                    EngineError::new("oversized spill row")
+                );
+                let (bytes, rest) = input
+                    .split_at_checked(len)
+                    .ok_or_raise(|| EngineError::new("short spill payload"))?;
+                *input = rest;
+                size += len;
+                charge(len)?;
+                if tag == 9 {
+                    V::Text(std::str::from_utf8(bytes).map_err(failure)?.to_owned())
+                } else {
+                    V::Bytes(bytes.to_vec())
+                }
+            }
+            11 => V::Date(i32::from_le_bytes(take(input)?)),
+            12 => V::Timestamp(i64::from_le_bytes(take(input)?)),
+            13 => V::Uuid(take(input)?),
+            _ => bail!(EngineError::new("invalid spill field tag")),
+        });
+    }
+    Ok(row)
+}
+
+impl Entry {
+    fn copy_credits(&self, key: &EncodedPk) -> Result<crate::Credits> {
+        crate::Credits::reserve(
+            256 + key.0.len()
+                + self.seqs.len() * 8
+                + self
+                    .op
+                    .as_ref()
+                    .and_then(Mutation::row)
+                    .map_or(0, row_bytes),
+        )
+    }
+
+    // Private temporary file, little endian. Stream directly into the shared
+    // BufWriter. Even the widest fixed field (tag + i128) fits in one V slot,
+    // as does a variable field's tag + u32 length. Thus the encoded row is
+    // at most row_bytes, independent of byte values or UTF-8 escaping.
+    fn write(&self, out: &mut impl std::io::Write) -> Result<u64> {
+        let mut len = 0;
+        let mut put = |bytes: &[u8]| -> std::io::Result<()> {
+            out.write_all(bytes)?;
+            len += bytes.len() as u64;
+            Ok(())
+        };
+        put(&self.first.to_le_bytes()).map_err(failure)?;
+        put(&self.fingerprint).map_err(failure)?;
+        put(&u32::try_from(self.seqs.len())
+            .map_err(failure)?
+            .to_le_bytes())
+        .map_err(failure)?;
+        for seq in &self.seqs {
+            put(&seq.to_le_bytes()).map_err(failure)?;
+        }
+        let (kind, row) = match &self.op {
+            None => (0, None),
+            Some(Mutation::Delete) => (1, None),
+            Some(Mutation::Insert(row)) => (2, Some(row)),
+            Some(Mutation::Update(row)) => (3, Some(row)),
+        };
+        put(&[kind]).map_err(failure)?;
+        if let Some(row) = row {
+            write_tuple(row, &mut put)?;
+        }
+        Ok(len)
+    }
+
+    fn decode(mut input: &[u8], mut charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
+        let first = u64::from_le_bytes(take(&mut input)?);
+        let fingerprint = take(&mut input)?;
+        let count = u32::from_le_bytes(take(&mut input)?) as usize;
+        ensure!(
+            count <= input.len() / 8,
+            EngineError::new("invalid spill sequence count")
+        );
+        charge(256 + count * 8)?;
+        let mut seqs = Vec::with_capacity(count);
+        for _ in 0..count {
+            seqs.push(u64::from_le_bytes(take(&mut input)?));
+        }
+        let [kind] = take(&mut input)?;
+        let op = match kind {
+            0 => None,
+            1 => Some(Mutation::Delete),
+            2 | 3 => {
+                let row = read_tuple(&mut input, &mut charge)?;
+                Some(if kind == 2 {
+                    Mutation::Insert(row)
+                } else {
+                    Mutation::Update(row)
+                })
+            }
+            _ => bail!(EngineError::new("invalid spill mutation")),
+        };
+        ensure!(input.is_empty(), EngineError::new("trailing spill data"));
+        Ok(Self {
+            op,
+            seqs,
+            first,
+            fingerprint,
+        })
+    }
+}
+/// One lazy index per replication loop. Only live overlays retain the
+/// database and its reservation. Each (table, overlay) gets a unique
+/// four-byte handle, leaving the full 65,531 bytes available to the PK.
+#[derive(Clone)]
+pub struct SpillPool {
+    pub(crate) dir: PathBuf,
+    index: Arc<Mutex<Weak<SpillIndex>>>,
+}
+
+impl SpillPool {
+    pub fn new(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(failure)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            index: Default::default(),
+        })
+    }
+
+    fn scope(&self) -> Result<Spill> {
+        let mut current = self.index.lock().unwrap();
+        let index = if let Some(index) = current.upgrade() {
+            index
+        } else {
+            // 4 MiB shared SST block/filter cache + up to 4 MiB compaction/filter scratch.
+            let reservation = crate::Credits::reserve(8 << 20)?;
+            let tmp = tempfile::tempdir_in(&self.dir).map_err(failure)?;
+            let store = SpillStore::open(tmp.path(), 4 << 20).map_err(from_exn)?;
+            let index = Arc::new(SpillIndex {
+                store,
+                next_scope: Mutex::new(0),
+                _credits: reservation,
+                _dir: tmp,
+            });
+            *current = Arc::downgrade(&index);
+            index
+        };
+        let scope = {
+            let mut next = index.next_scope.lock().unwrap();
+            *next = next
+                .checked_add(1)
+                .ok_or_raise(|| EngineError::new("spill scope exhausted"))?;
+            *next
+        };
+        Ok(Spill {
+            scope,
+            index,
+            data: Mutex::new(tempfile::tempfile_in(&self.dir).map_err(failure)?),
+            offset: 0,
+        })
+    }
+}
+
+struct SpillIndex {
+    store: SpillStore,
+    next_scope: Mutex<u32>,
+    _credits: crate::Credits,
+    _dir: tempfile::TempDir,
+}
+
+struct Spill {
+    scope: u32,
+    index: Arc<SpillIndex>,
+    // Large values never enter the SST index. Closing the scope reclaims both
+    // its private append-only payload file and its immutable SST run-groups in O(1).
+    data: Mutex<std::fs::File>,
+    offset: u64,
+}
+impl Drop for Spill {
+    fn drop(&mut self) {
+        self.index.store.drop_scope(self.scope);
+    }
+}
+impl Spill {
+    // The sorted pointer index also sizes the final, consolidated window.
+    // A cancellation has no index entry. A delete has one, with zero row bytes.
+    fn row_size(ptr: &[u8]) -> Result<Option<usize>> {
+        ensure!(ptr.len() == 20, EngineError::new("invalid spill pointer"));
+        let size = u32::from_le_bytes(ptr[16..].try_into().map_err(failure)?);
+        ensure!(
+            size == u32::MAX || size as usize <= MAX_ROW_BYTES,
+            EngineError::new("invalid spill size")
+        );
+        Ok((size != u32::MAX).then_some(size as usize))
+    }
+    fn read(
+        &self,
+        ptr: &[u8],
+        reserved: Option<&crate::Credits>,
+    ) -> Result<(Entry, crate::Credits)> {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        let size = Self::row_size(ptr)?;
+        let off = u64::from_le_bytes(ptr[..8].try_into().map_err(failure)?);
+        let len = u64::from_le_bytes(ptr[8..16].try_into().map_err(failure)?);
+        ensure!(
+            off.checked_add(len).is_some_and(|end| end <= self.offset),
+            EngineError::new("truncated spill")
+        );
+        let mut data = self.data.lock().unwrap();
+        data.seek(SeekFrom::Start(off)).map_err(failure)?;
+        // Only the decoded entry escapes read(). The serialized buffer and
+        // its credits must be gone before visit() can re-spill the row.
+        let len = usize::try_from(len).map_err(failure)?;
+        let mut decoded = crate::Credits::default();
+        let mut scratch = crate::Credits::default();
+        // During staging the encoded and decoded copies share the worker's
+        // row budget. One MiB covers both headers and the sequence history
+        // (at most 8192 commits). The encoded copy dies before write_data.
+        let mut remaining = if let Some(lease) = reserved {
+            let limit = 2 * size.unwrap_or(0) + (1 << 20);
+            ensure!(
+                limit <= lease.bytes() && len <= limit,
+                EngineError::new("spill exceeds staging reservation")
+            );
+            Some(limit - len)
+        } else {
+            scratch.grow(len)?;
+            None
+        };
+        let mut bytes = vec![0; len];
+        data.read_exact(&mut bytes).map_err(failure)?;
+        let entry = Entry::decode(&bytes, |n| {
+            if let Some(left) = &mut remaining {
+                *left = left
+                    .checked_sub(n)
+                    .ok_or_raise(|| EngineError::new("spill exceeds staging reservation"))?;
+                Ok(())
+            } else {
+                decoded.grow(n)
+            }
+        })?;
+        ensure!(
+            entry.op.as_ref().map(|op| op.row().map_or(0, row_bytes)) == size,
+            EngineError::new("spill size mismatch")
+        );
+        Ok((entry, decoded))
+    }
+}
+#[derive(Default)]
+pub(crate) struct MemTable {
+    hot: BTreeMap<EncodedPk, Entry>,
+    spill: Option<Spill>,
+    pub bytes: usize,
+    credits: crate::Credits,
+}
+impl MemTable {
+    // Move the hot history into the transaction. Replay failure poisons
+    // the entire window, so no rollback copy is necessary.
+    fn take(&mut self, key: &EncodedPk) -> Result<Option<(Entry, crate::Credits)>> {
+        if let Some(entry) = self.hot.remove(key) {
+            return Ok(Some((entry, Default::default())));
+        }
+        self.lookup(key)
+    }
+    fn lookup(&self, key: &EncodedPk) -> Result<Option<(Entry, crate::Credits)>> {
+        if let Some(entry) = self.hot.get(key) {
+            let guard = entry.copy_credits(key)?;
+            return Ok(Some((entry.clone(), guard)));
+        }
+        let Some(spill) = &self.spill else {
+            return Ok(None);
+        };
+        spill
+            .index
+            .store
+            .get(spill.scope, &key.0)
+            .map_err(from_exn)?
+            .map(|v| spill.read(&v, None))
+            .transpose()
+    }
+    pub fn resolve(&self, key: &EncodedPk) -> Result<Option<(PgTuple, crate::Credits)>> {
+        self.lookup(key)?
+            .map(|(e, credits)| match e.op {
+                Some(Mutation::Insert(row) | Mutation::Update(row)) => Ok((row, credits)),
+                _ => bail!(EngineError::new("TOAST after tombstone")),
+            })
+            .transpose()
+    }
+    fn spill(&mut self, pool: &SpillPool) -> Result<()> {
+        if self.spill.is_none() {
+            self.spill = Some(pool.scope()?);
+        }
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        use std::io::Write;
+        let spill = self.spill.as_mut().unwrap();
+        let file = spill.data.get_mut().unwrap();
+        file.seek(SeekFrom::Start(spill.offset)).map_err(failure)?;
+        let scratch = crate::Credits::reserve(8192)?;
+        let mut out = std::io::BufWriter::with_capacity(scratch.bytes(), file);
+        let mut run = Vec::with_capacity(self.hot.len());
+        for (key, e) in std::mem::take(&mut self.hot) {
+            let len = e.write(&mut out)?;
+            let mut ptr = [0; 20];
+            ptr[..8].copy_from_slice(&spill.offset.to_le_bytes());
+            ptr[8..16].copy_from_slice(&len.to_le_bytes());
+            let size =
+                e.op.as_ref()
+                    .map_or(u32::MAX, |op| op.row().map_or(0, row_bytes) as u32);
+            ptr[16..].copy_from_slice(&size.to_le_bytes());
+            run.push((key, ptr));
+            spill.offset += len;
+        }
+        out.flush().map_err(failure)?;
+        spill
+            .index
+            .store
+            .write_sorted_run(spill.scope, run.iter().map(|(k, p)| (k.0.as_slice(), *p)))
+            .map_err(from_exn)?;
+        drop(run);
+        self.bytes = 0;
+        self.credits = Default::default();
+        Ok(())
+    }
+    pub fn sizes(&self, mut visit: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
+        if let Some(spill) = &self.spill {
+            ensure!(self.hot.is_empty(), EngineError::new("unsealed spill"));
+            for item in spill
+                .index
+                .store
+                .iter_scope(spill.scope)
+                .map_err(from_exn)?
+            {
+                let (k, v) = item.map_err(from_exn)?;
+                if let Some(size) = Spill::row_size(&v)? {
+                    visit(k.len(), size)?;
+                }
+            }
+        } else {
+            for (k, entry) in &self.hot {
+                if let Some(op) = &entry.op {
+                    visit(k.0.len(), op.row().map_or(0, row_bytes))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    // The sorted SST merge iterator deduplicates runs by key with newest-write
+    // precedence. The caller only ever holds one output chunk of row values.
+    fn visit(
+        &self,
+        reserved: Option<&crate::Credits>,
+        mut f: impl FnMut(EncodedPk, Entry) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(spill) = &self.spill {
+            ensure!(self.hot.is_empty(), EngineError::new("unsealed spill"));
+            for item in spill
+                .index
+                .store
+                .iter_scope(spill.scope)
+                .map_err(from_exn)?
+            {
+                let (k, v) = item.map_err(from_exn)?;
+                let (entry, _entry_credits) = spill.read(&v, reserved)?;
+                let _key = reserved
+                    .is_none()
+                    .then(|| crate::Credits::reserve(k.len()))
+                    .transpose()?;
+                f(EncodedPk(k), entry)?;
+            }
+        } else {
+            for (k, v) in &self.hot {
+                let _copy = reserved.is_none().then(|| v.copy_credits(k)).transpose()?;
+                f(k.clone(), v.clone())?;
+            }
+        }
+        Ok(())
+    }
+    pub fn consolidated(
+        &self,
+        lease: &crate::Credits,
+        mut f: impl FnMut(EncodedPk, Mutation) -> Result<()>,
+    ) -> Result<()> {
+        self.visit(Some(lease), |key, e| {
+            if let Some(op) = e.op {
+                f(key, op)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Window {
+    pub active: MemTable,
+    pub(crate) tx: MemTable,
+    pub(crate) seq: u64,
+    pub(crate) end: u64,
+    pub commits: Vec<u64>,
+    pub index_upper_bound: usize,
+    pub largest: usize,
+    pub payload: usize,
+    pub certificate_bytes: usize,
+    pub certificate_credits: crate::Credits,
+    pub cancellations: Vec<CancellationCertificate>,
+    pub spool: Option<(SpillPool, usize)>,
+    pub spilled: bool,
+}
+// The sequencer owns all mutable windows in a spill pool. Reserve space
+// for a full TOAST expansion, both keys of a rekey and their histories
+// before decoding a mutation. Frozen windows remain separately credited.
+pub const OVERLAY_LIMIT: usize = 256 << 20;
+pub const MUTATION_HEADROOM: usize = MAX_ROW_BYTES + (1 << 20);
+
+impl crate::Coordinator {
+    // Use the production PK encoder, without decoding any non-key values.
+    // Spooling must not reject an aborted or already durable transaction.
+    // An unresolved key is conservatively charged at the maximum PK width.
+    pub fn index_entry_bound(&self, tuple: &postberg_pg::Tuple) -> usize {
+        let pk = self
+            .relation()
+            .columns
+            .iter()
+            .zip(tuple)
+            .filter(|(col, _)| col.key)
+            .try_fold(EncodedPk::default(), |pk, (col, datum)| {
+                append_key(pk, &col.name, &col.value(datum).map_err(from_exn)?)
+            });
+        crate::index_entry_bytes(pk.map_or(MAX_KEY_BYTES, |pk| pk.0.len()))
+    }
+    pub fn overlay_bytes(&self) -> usize {
+        self.buffer.tx.bytes + self.buffer.active.bytes
+    }
+
+    pub fn spill_overlay(&mut self) -> Result<()> {
+        self.buffer.spill_overlay()
+    }
+}
+
+impl Window {
+    pub fn reclaim(&mut self) -> Result<bool> {
+        if self.spool.is_none() || self.tx.bytes + self.active.bytes == 0 {
+            return Ok(false);
+        }
+        self.spill_overlay()?;
+        Ok(true)
+    }
+    fn spill_overlay(&mut self) -> Result<()> {
+        let (pool, _) = self
+            .spool
+            .as_ref()
+            .ok_or_raise(|| EngineError::new("missing spill pool"))?;
+        if self.tx.bytes > 0 {
+            self.tx.spill(pool)?;
+        }
+        if self.active.bytes > 0 {
+            self.active.spill(pool)?;
+        }
+        self.spilled = true;
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tx.hot.is_empty()
+            && self.tx.spill.is_none()
+            && self.active.hot.is_empty()
+            && self.active.spill.is_none()
+    }
+    pub fn begin(&mut self, seq: u64, end: u64) {
+        self.seq = seq;
+        self.end = end;
+    }
+    pub fn resolve(&self, pk: &EncodedPk) -> Result<Option<(PgTuple, crate::Credits)>> {
+        if let Some(row) = self.tx.resolve(pk)? {
+            return Ok(Some(row));
+        }
+        self.active.resolve(pk)
+    }
+    pub fn push(&mut self, key: EncodedPk, op: Mutation) -> Result<()> {
+        ensure!(
+            key.0.len() <= MAX_KEY_BYTES,
+            EngineError::new("PK exceeds index limit")
+        );
+        self.index_upper_bound = self
+            .index_upper_bound
+            .saturating_add(crate::index_entry_bytes(key.0.len()));
+        let current = self.tx.take(&key)?;
+        // An independently spilled active window can release its credits
+        // before this transaction seals. Only reuse charges in this tx.
+        let from_tx = current.is_some();
+        let prev = match current {
+            Some(e) => Some(e),
+            None => self.active.take(&key)?,
+        };
+        let (prev, _decode) = prev.unzip();
+        let prior_seq_bytes = if from_tx && _decode.as_ref().is_some_and(|c| c.is_empty()) {
+            prev.as_ref().map_or(0, |e| e.seqs.capacity() * 8)
+        } else {
+            0
+        };
+        let mut entry = prev
+            .filter(|e| e.op.is_some() || !e.seqs.is_empty())
+            .unwrap_or_else(|| Entry {
+                op: None,
+                seqs: vec![],
+                first: self.end,
+                fingerprint: digest(&key.0),
+            });
+        if entry.seqs.last() != Some(&self.seq) {
+            entry.seqs.push(self.seq);
+        }
+        let kind = match op {
+            Mutation::Insert(_) => 1,
+            Mutation::Update(_) => 2,
+            Mutation::Delete => 3,
+        };
+        let mut bytes = entry.fingerprint.to_vec();
+        bytes.extend(self.seq.to_be_bytes());
+        bytes.push(kind);
+        entry.fingerprint = digest(&bytes);
+        let size = op.row().map_or(0, row_bytes);
+        ensure!(size <= MAX_ROW_BYTES, EngineError::new("oversized row"));
+        self.largest = self.largest.max(size);
+        self.payload = self.payload.saturating_add(size);
+        let charge =
+            key.0.len() + 256 + size + (entry.seqs.capacity() * 8).saturating_sub(prior_seq_bytes);
+        self.tx.credits.grow(charge)?;
+        self.tx.bytes += charge;
+        use Mutation::*;
+        entry.op = match (entry.op, op) {
+            (Some(Insert(_)), Delete) => None,
+            (Some(Insert(_)), Update(row)) => Some(Insert(row)),
+            (Some(Delete | Update(_)), Insert(row)) => Some(Update(row)),
+            (_, op) => Some(op),
+        };
+        self.tx.hot.insert(key, entry);
+        if let Some((pool, limit)) = &self.spool
+            && self.tx.bytes >= *limit
+        {
+            self.tx.spill(pool)?;
+        }
+        Ok(())
+    }
+    pub fn seal(&mut self, binding: &str, generation: (u32, u64)) -> Result<()> {
+        let mut tx = std::mem::take(&mut self.tx);
+        if tx.hot.is_empty() && tx.spill.is_none() && self.commits.last() == Some(&self.seq) {
+            return Ok(());
+        }
+        if tx.spill.is_some() {
+            tx.spill(&self.spool.as_ref().unwrap().0)?;
+        }
+        if self.seq != 0 && self.commits.last() != Some(&self.seq) {
+            self.commits.push(self.seq);
+        }
+        self.seq = 0;
+        let mut certificate = |e: &mut Entry| -> Result<()> {
+            if e.op.is_some() {
+                return Ok(());
+            }
+            // Keep every contributing sequence until the sequencer checks
+            // its pending obligation against the canonical commit log.
+            // Retire this entire window as one group, never a subset of it.
+            if self.cancellations.is_empty() {
+                let cert = CancellationCertificate {
+                    table_binding_id: binding.to_string(),
+                    generation,
+                    key_ops_digest: [0; 32],
+                    cancelled_count: 0,
+                    contributing_commit_seqs: Vec::new(),
+                    min_lsn: e.first,
+                    max_lsn: self.end,
+                };
+                self.certificate_bytes = cert.charge();
+                self.certificate_credits.grow(self.certificate_bytes * 2)?;
+                self.cancellations.push(cert);
+            }
+            let cert = &mut self.cancellations[0];
+            ensure!(
+                cert.generation == generation && cert.table_binding_id == binding,
+                EngineError::new("cancellation window changed generation")
+            );
+            cert.accumulate(e.fingerprint, 1)?;
+            cert.min_lsn = cert.min_lsn.min(e.first);
+            cert.max_lsn = self.end;
+            for seq in std::mem::take(&mut e.seqs) {
+                if let Err(i) = cert.contributing_commit_seqs.binary_search(&seq) {
+                    self.certificate_bytes += 24;
+                    ensure!(
+                        self.certificate_bytes <= 32 << 20,
+                        EngineError::new("cancellation capacity exceeded")
+                    );
+                    self.certificate_credits.grow(2 * 24)?;
+                    cert.contributing_commit_seqs.insert(i, seq);
+                }
+            }
+            Ok(())
+        };
+        if tx.spill.is_none() && self.active.spill.is_none() {
+            self.active.credits.absorb(tx.credits);
+            self.active.bytes += tx.bytes;
+            for (k, mut e) in tx.hot {
+                certificate(&mut e)?;
+                self.active.hot.insert(k, e);
+            }
+        } else {
+            let (pool, limit) = self
+                .spool
+                .as_ref()
+                .ok_or_raise(|| EngineError::new("missing spool directory"))?;
+            self.active.spill(pool)?;
+            tx.visit(None, |k, mut e| {
+                certificate(&mut e)?;
+                let charge = k.0.len()
+                    + 256
+                    + e.seqs.capacity() * 8
+                    + e.op.as_ref().and_then(Mutation::row).map_or(0, row_bytes);
+                self.active.credits.grow(charge)?;
+                self.active.bytes += charge;
+                self.active.hot.insert(k, e);
+                if self.active.bytes >= *limit {
+                    self.active.spill(pool)?;
+                }
+                Ok(())
+            })?;
+            self.active.spill(pool)?;
+            self.spilled = true;
+        }
+        Ok(())
+    }
+    pub fn clear(&mut self) {
+        *self = Self {
+            spool: self.spool.take(),
+            ..Default::default()
+        };
+    }
+}
+pub(crate) fn row_bytes(row: &PgTuple) -> usize {
+    row.iter()
+        .map(|v| {
+            std::mem::size_of::<V>()
+                + match v {
+                    V::Text(s) => s.len(),
+                    V::Bytes(b) => b.len(),
+                    _ => 0,
+                }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_scopes_retire_independently() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let pool = SpillPool::new(dir.path())?;
+        let scope = || Window {
+            spool: Some((pool.clone(), 1)),
+            ..Default::default()
+        };
+        let key = EncodedPk(vec![0xff; 65531]);
+        let mut a = scope();
+        let mut b = scope();
+        a.begin(1, 10);
+        b.begin(1, 10);
+        a.push(key.clone(), Mutation::Insert(vec![V::I32(1)]))?;
+        b.push(key.clone(), Mutation::Insert(vec![V::I32(2)]))?;
+        let index = a.tx.spill.as_ref().unwrap().index.clone();
+        assert!(Arc::ptr_eq(&index, &b.tx.spill.as_ref().unwrap().index));
+        assert_eq!(index._credits.bytes(), 8 << 20);
+        let tx = a.tx.spill.as_ref().unwrap().scope;
+        a.seal("1:1", (1, 0))?;
+        assert!(index.store.scope_is_empty(tx));
+        assert_eq!(index.store.total_live_keys().map_err(from_exn)?, 2);
+        b.clear();
+        assert_eq!(index.store.total_live_keys().map_err(from_exn)?, 1);
+        assert_eq!(a.resolve(&key)?.unwrap().0, [V::I32(1)]);
+        drop(a);
+        assert_eq!(index.store.total_live_keys().map_err(from_exn)?, 0);
+        drop(index);
+        assert!(dir.path().read_dir().map_err(failure)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_proof_is_stable_across_spill_and_overlapping_histories() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let run = |limit| -> Result<CancellationCertificate> {
+            let mut window = Window {
+                spool: Some((SpillPool::new(dir.path())?, limit)),
+                ..Default::default()
+            };
+            let key = |id| EncodedPk::default().i32(id);
+            window.begin(1, 10);
+            window.push(key(1), Mutation::Insert(vec![V::I32(1)]))?;
+            window.push(key(2), Mutation::Insert(vec![V::I32(2)]))?;
+            window.seal("1:1", (1, 0))?;
+            window.begin(2, 20);
+            window.push(key(2), Mutation::Delete)?;
+            window.seal("1:1", (1, 0))?;
+            window.begin(4, 40);
+            window.push(key(1), Mutation::Delete)?;
+            window.seal("1:1", (1, 0))?;
+            assert_eq!(window.cancellations.len(), 1);
+            let cert = window.cancellations.pop().unwrap();
+            assert_eq!(cert.cancelled_count, 2);
+            assert_eq!(cert.contributing_commit_seqs, [1, 2, 4]);
+            assert_eq!((cert.min_lsn, cert.max_lsn), (10, 40));
+            assert_eq!(cert.charge(), window.certificate_bytes);
+            assert!(cert.valid_range());
+            Ok(cert)
+        };
+        assert_eq!(run(1)?.key_ops_digest, run(8 << 20)?.key_ops_digest);
+        Ok(())
+    }
+
+    #[test]
+    fn spill_at_row_limit_preserves_all_value_tags_and_exact_credits() -> Result<()> {
+        let expected = vec![
+            V::Null,
+            V::Unchanged,
+            V::Bool(true),
+            V::Bool(false),
+            V::I16(i16::MIN),
+            V::I32(-7),
+            V::I64(i64::MAX),
+            V::Decimal(i128::MIN),
+            V::Date(-1),
+            V::Timestamp(i64::MIN),
+            V::Uuid([0xff; 16]),
+            V::Text("\0\n\\雪".into()),
+        ];
+        let mut row = expected.clone();
+        row.extend([V::F32(-0.0), V::F64(f64::from_bits(0x7ff8_0000_0000_0042))]);
+        let width = MAX_ROW_BYTES - row_bytes(&row) - size_of::<V>();
+        row.push(V::Bytes(vec![0xff; width]));
+        assert_eq!(row_bytes(&row), MAX_ROW_BYTES);
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let mut window = Window {
+            spool: Some((SpillPool::new(dir.path())?, 8 << 20)),
+            ..Default::default()
+        };
+        window.begin(7, 11);
+        let key = EncodedPk::default().i32(1);
+        window.push(key.clone(), Mutation::Update(row))?;
+        let spill = window.tx.spill.as_ref().unwrap();
+        // 45 header bytes, one sequence, a u32 column count and the row.
+        assert!((width as u64..=MAX_ROW_BYTES as u64 + 57).contains(&spill.offset));
+        // Publication can size from pointers alone. The local read limit
+        // includes both representations, even at the decoded row ceiling.
+        let mut sizes = vec![];
+        window.tx.sizes(|k, size| {
+            sizes.push((k, size));
+            Ok(())
+        })?;
+        assert_eq!(sizes, [(4, MAX_ROW_BYTES)]);
+        let staging = crate::Credits::reserve(2 * MAX_ROW_BYTES + (1 << 20))?;
+        window.tx.consolidated(&staging, |pk, op| {
+            assert_eq!(pk, key);
+            assert_eq!(row_bytes(op.row().unwrap()), MAX_ROW_BYTES);
+            Ok(())
+        })?;
+        drop(staging);
+        let (entry, credits) = window.tx.lookup(&key)?.unwrap();
+        assert_eq!(credits.bytes(), 256 + 8 + MAX_ROW_BYTES);
+        assert_eq!(entry.seqs, [7]);
+        assert_eq!(entry.first, 11);
+        let Some(Mutation::Update(mut row)) = entry.op else {
+            panic!("missing update");
+        };
+        assert!(
+            matches!(row.pop(), Some(V::Bytes(b)) if b.len() == width && b.iter().all(|&x| x == 0xff))
+        );
+        assert!(matches!(row.pop(), Some(V::F64(x)) if x.to_bits() == 0x7ff8_0000_0000_0042));
+        assert!(matches!(row.pop(), Some(V::F32(x)) if x.to_bits() == (-0.0f32).to_bits()));
+        assert_eq!(row, expected);
+        Ok(())
+    }
+}

@@ -1,0 +1,1576 @@
+// Copyright 2026 Postberg Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+mod backfill_cmd;
+mod config;
+mod doctor;
+mod error;
+mod init_cmd;
+mod metrics;
+mod reconcile_tables;
+mod replication;
+mod sequencer;
+mod transactions;
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use exn::OptionExt;
+use exn::ResultExt;
+use exn::bail;
+use exn::ensure;
+use postberg_engine::Coordinator;
+use postberg_engine::Crash;
+use postberg_engine::Credits;
+use postberg_engine::EngineError;
+use postberg_engine::admission::ProgressWatchdog;
+use postberg_engine::admission::SpoolQuota;
+use postberg_engine::checkpoint::Binding;
+use postberg_engine::checkpoint::Checkpoint;
+use postberg_engine::checkpoint::SlotIncarnation;
+use postberg_engine::checkpoint::SourceRelationIncarnation;
+use postberg_iceberg::AimdConfig;
+use postberg_iceberg::IcebergCatalog;
+use postberg_iceberg::LocalFsCatalog;
+use postberg_iceberg::LocalStore;
+use postberg_iceberg::PermitPool;
+use postberg_iceberg::RestCatalog;
+use postberg_iceberg::S3AimdLimiter;
+use postberg_iceberg::S3Store;
+use postberg_iceberg::S3TablesCatalog;
+use postberg_iceberg::S3TablesConfig;
+use postberg_iceberg::Store;
+use postberg_index::IndexBudget;
+use postberg_index::LsmPkIndex;
+use postberg_pg::Column;
+use postberg_pg::PgValue as V;
+use postberg_pg::Relation;
+use postberg_pg::Replication;
+use postberg_pg::Source;
+use postberg_pg::lsn_text;
+
+use crate::config::Config;
+use crate::error::CliError;
+use crate::error::Result;
+use crate::error::failure;
+use crate::error::from_exn;
+use crate::error::to_engine;
+use crate::error::to_pg;
+
+struct Destination {
+    name: Option<String>,
+    directory: PathBuf,
+    catalog: Arc<dyn IcebergCatalog>,
+}
+
+impl Destination {
+    fn index(&self, budget: IndexBudget) -> Result<Arc<LsmPkIndex>> {
+        Ok(Arc::new(
+            LsmPkIndex::open_with_budget(self.directory.join("index"), budget).map_err(from_exn)?,
+        ))
+    }
+
+    fn status(&self) -> Result<()> {
+        if let Some(name) = &self.name {
+            print!("{name}: ");
+        }
+        status(self.catalog.as_ref())
+    }
+}
+
+impl Config {
+    fn destinations(&self) -> Result<Vec<Destination>> {
+        let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
+        self.destinations_with_aimd(&aimd)
+    }
+
+    fn destinations_with_aimd(&self, aimd: &Arc<S3AimdLimiter>) -> Result<Vec<Destination>> {
+        self.validate_destination()?;
+        if let Some(source) = &self.source {
+            let names = source.table_names().map_err(from_exn)?;
+            if source.tables.is_some() {
+                return names
+                    .into_iter()
+                    .map(|name| self.destination(Some(name), aimd))
+                    .collect();
+            }
+        }
+        Ok(vec![self.destination(None, aimd)?])
+    }
+
+    // Only source.tables opts into per-table paths, even for a list of length one.
+    fn destination(&self, name: Option<String>, aimd: &Arc<S3AimdLimiter>) -> Result<Destination> {
+        let directory = match &name {
+            Some(name) => self.directory.join(name),
+            None => self.directory.clone(),
+        };
+        let catalog: Arc<dyn IcebergCatalog> = if let Some(t) = &self.s3_tables {
+            ensure!(
+                self.remote.is_none(),
+                CliError::new("choose either [remote] or [s3_tables]")
+            );
+            let policy = self.retention.ok_or_raise(|| {
+                CliError::new("S3 Tables requires retention ownership or verified catalog bounds")
+            })?;
+            let managed = t.managed_compaction.unwrap_or(false);
+            ensure!(
+                !managed || self.trust_external_replacements == Some(true),
+                CliError::new("managed compaction requires trusted replacements")
+            );
+            Arc::new(
+                S3TablesCatalog::new(&S3TablesConfig {
+                    table: name
+                        .as_ref()
+                        .or(t.table.as_ref())
+                        .ok_or_raise(|| CliError::new("missing s3_tables.table"))?
+                        .clone(),
+                    table_bucket_arn: t.table_bucket_arn.clone(),
+                    region: t.region.clone(),
+                    namespace: t.namespace.clone(),
+                    endpoint: t.endpoint.clone(),
+                    signing_service: t.signing_service.clone(),
+                    aws_profile: t.aws_profile.clone(),
+                    iceberg_version: t.iceberg_version,
+                })
+                .map_err(from_exn)?
+                .governed(policy, managed),
+            )
+        } else if let Some(r) = &self.remote {
+            let table = name
+                .as_ref()
+                .or(r.table.as_ref())
+                .ok_or_raise(|| CliError::new("missing remote.table"))?;
+            let location = match &name {
+                Some(name) => format!("{}/{name}", r.location.trim_end_matches('/')),
+                None => r.location.clone(),
+            };
+            let store = S3Store::new(&r.endpoint, &r.region, &location)
+                .map_err(from_exn)?
+                .with_aimd(aimd.clone());
+            Arc::new(
+                RestCatalog::new(
+                    Arc::new(store),
+                    r.tables_url.clone(),
+                    table.clone(),
+                    env::var("ICEBERG_TOKEN").ok(),
+                )
+                .with_aimd(aimd.clone())
+                .governed(self.retention),
+            )
+        } else {
+            Arc::new(
+                LocalFsCatalog::new(directory.join("table"))
+                    .map_err(from_exn)?
+                    .governed(self.retention),
+            )
+        };
+        Ok(Destination {
+            name,
+            directory,
+            catalog,
+        })
+    }
+}
+fn status(catalog: &dyn IcebergCatalog) -> Result<()> {
+    if let Some(s) = catalog.load().map_err(from_exn)? {
+        println!(
+            "Iceberg v{} snapshot={} sequence={} slot={} postberg.lsn={} files={} schema={}",
+            s.version,
+            s.id,
+            s.sequence,
+            s.slot,
+            lsn_text(s.lsn),
+            s.files.len(),
+            s.epoch
+        );
+    } else {
+        println!("No committed snapshot")
+    }
+    Ok(())
+}
+fn compact(c: &mut Coordinator) -> Result<()> {
+    let ready = c.plan().map_err(from_exn)?.execute().map_err(from_exn)?;
+    c.finish(ready, Crash::None).map_err(from_exn)
+}
+fn demo(dir: &Path, version: u8) -> Result<()> {
+    let catalog = Arc::new(LocalFsCatalog::new(dir.join("table")).map_err(from_exn)?);
+    ensure!(
+        catalog.load().map_err(from_exn)?.is_none(),
+        CliError::new("demo needs an empty table directory")
+    );
+    let index = Arc::new(LsmPkIndex::open(dir.join("index")).map_err(from_exn)?);
+    let schema = Relation {
+        id: 1,
+        name: "demo".into(),
+        namespace: "public".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                id: 1,
+                name: "id".into(),
+                oid: 20,
+                typmod: -1,
+                key: true,
+            },
+            Column {
+                id: 2,
+                name: "payload".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+            },
+        ],
+    };
+    let mut c = Coordinator::open(catalog.clone(), index, Some(schema), "demo", version)
+        .map_err(from_exn)?;
+    let start = Instant::now();
+    for i in (0..10000).rev() {
+        c.insert(vec![V::I64(i), V::Text(format!("value {i}"))])
+            .map_err(from_exn)?
+    }
+    c.flush(1, Crash::None).map_err(from_exn)?;
+    let plan = c.plan().map_err(from_exn)?;
+    let worker = std::thread::spawn(move || plan.execute());
+    for i in 0..1000 {
+        c.update(vec![V::I64(i), V::Text("updated".into())], None, false)
+            .map_err(from_exn)?
+    }
+    for i in 1000..1500 {
+        c.delete(&vec![V::I64(i), V::Null]).map_err(from_exn)?
+    }
+    c.flush(2, Crash::None).map_err(from_exn)?;
+    c.finish(
+        worker
+            .join()
+            .map_err(|_| exn::Exn::new(CliError::new("compaction worker failed")))?
+            .map_err(from_exn)?,
+        Crash::None,
+    )
+    .map_err(from_exn)?;
+    c.update(vec![V::I64(5000), V::Unchanged], None, false)
+        .map_err(from_exn)?;
+    ensure!(
+        c.flush(3, Crash::AfterCatalog).is_err(),
+        CliError::new("expected crash")
+    );
+    c.recover().map_err(from_exn)?;
+    let elapsed = start.elapsed().as_secs_f64();
+    let rows = c.live().map_err(from_exn)?;
+    ensure!(
+        rows.len() == 9500 && c.acknowledged() == 3,
+        CliError::new("failed demo recovery")
+    );
+    println!(
+        "11501 mutations, {} live rows, {:.3}s, {:.0} mutations/s (including compaction and recovery)",
+        rows.len(),
+        elapsed,
+        11501.0 / elapsed
+    );
+    status(catalog.as_ref())
+}
+impl Config {
+    fn protected_store(&self) -> Result<Arc<dyn Store>> {
+        let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
+        self.protected_store_with_aimd(&aimd)
+    }
+
+    fn protected_store_with_aimd(&self, aimd: &Arc<S3AimdLimiter>) -> Result<Arc<dyn Store>> {
+        if let Some(r) = &self.remote {
+            let prefix = self
+                .checkpoint_location
+                .as_deref()
+                .ok_or_raise(|| CliError::new("missing protected checkpoint_location"))?;
+            ensure!(
+                !prefix.starts_with(r.location.trim_end_matches('/'))
+                    && !r.location.starts_with(prefix.trim_end_matches('/')),
+                CliError::new("use a separate protected checkpoint prefix")
+            );
+            return Ok(Arc::new(
+                S3Store::new(&r.endpoint, &r.region, prefix)
+                    .map_err(from_exn)?
+                    .with_aimd(aimd.clone())
+                    .with_default_pool(PermitPool::Control),
+            ));
+        }
+        if let Some(t) = &self.s3_tables {
+            let prefix = self
+                .checkpoint_location
+                .as_deref()
+                .ok_or_raise(|| CliError::new("S3 Tables requires a separate checkpoint bucket"))?;
+            let options = postberg_iceberg::AwsOptions {
+                region: Some(t.checkpoint_region()?),
+                profile: t.aws_profile.clone(),
+                ..Default::default()
+            };
+            let refresh = move || {
+                let (region, credentials) = options.resolve()?;
+                Ok(postberg_iceberg::S3Session {
+                    endpoint: None,
+                    region,
+                    credentials,
+                })
+            };
+            return Ok(Arc::new(
+                S3Store::with_refresh(prefix, refresh().map_err(from_exn)?, refresh)
+                    .map_err(from_exn)?
+                    .with_aimd(aimd.clone())
+                    .with_default_pool(PermitPool::Control),
+            ));
+        }
+        Ok(Arc::new(
+            LocalStore::new(&self.directory.join("checkpoint")).map_err(from_exn)?,
+        ))
+    }
+    fn binding(&self, slot: &SlotIncarnation, name: &str) -> Result<Binding> {
+        self.validate_destination()?;
+        let id = if let Some(r) = &self.remote {
+            format!("{}/{}", r.tables_url, r.table.as_deref().unwrap_or(name))
+        } else if let Some(t) = &self.s3_tables {
+            format!(
+                "{}/{}/{}",
+                t.table_bucket_arn,
+                t.namespace,
+                t.table.as_deref().unwrap_or(name)
+            )
+        } else {
+            self.directory
+                .canonicalize()
+                .map_err(failure)?
+                .display()
+                .to_string()
+        };
+        Ok(Binding {
+            source_relation_incarnation: SourceRelationIncarnation {
+                source_system_id: slot.source_system_id.clone(),
+                database_oid: slot.database_oid,
+                table_oid: *slot
+                    .tables
+                    .get(name)
+                    .ok_or_raise(|| CliError::new("table not registered"))?,
+                topology_generation: 1,
+            },
+            membership_epoch: slot.publication_epoch,
+            destination_catalog_id: id,
+            table_uuid: String::new(),
+            target_ref: "main".into(),
+            destination_generation: 1,
+            activation_id: "initial".into(),
+        })
+    }
+    fn spool_threshold(&self) -> usize {
+        self.tx_spool_threshold_bytes
+            .unwrap_or(transactions::DEFAULT_THRESHOLD)
+            .clamp(1, transactions::DEFAULT_THRESHOLD)
+    }
+
+    fn checkpoint_epoch(&self, store: &dyn Store) -> Result<u64> {
+        let epoch = if self.remote.is_none() && self.s3_tables.is_none() {
+            Checkpoint::next_epoch(store).map_err(from_exn)?
+        } else {
+            self.writer_epoch.unwrap_or(1)
+        };
+        Checkpoint::validate_config(store, epoch, self.wire_limit()).map_err(from_exn)?;
+        Ok(epoch)
+    }
+    fn acquire(
+        &self,
+        store: Arc<dyn Store>,
+        slot: &SlotIncarnation,
+        epoch: u64,
+        destinations: &[Destination],
+        observation: Option<&postberg_pg::SlotObservation>,
+    ) -> Result<Arc<Checkpoint>> {
+        if let Some(token) = Checkpoint::active_sweep(&*store).map_err(from_exn)? {
+            // Local DELETE requests are synchronous under the exclusive directory
+            // lock. Remote handoff needs a sweep-specific drain attestation.
+            ensure!(
+                (self.remote.is_none() && self.s3_tables.is_none())
+                    || self.drained_sweep.as_ref() == Some(&token),
+                CliError::new(format!(
+                    "terminate old writer, drain DELETE requests and set drained_sweep to {token}"
+                ))
+            );
+            Checkpoint::abandon_sweep_after_drain(&*store, slot, &token).map_err(from_exn)?;
+        }
+        let cp = Checkpoint::acquire_fenced_limited(
+            store,
+            slot,
+            epoch,
+            observation,
+            self.wire_limit(),
+            |binding| {
+                for dest in destinations {
+                    let name = dest
+                        .name
+                        .as_deref()
+                        .or_else(|| self.source.as_ref()?.table.as_deref())
+                        .ok_or_raise(|| EngineError::new("missing table name"))?;
+                    let mut expected = self.binding(slot, name).map_err(to_engine)?;
+                    expected.table_uuid = binding.table_uuid.clone();
+                    if expected == *binding {
+                        return Ok(dest.catalog.clone());
+                    }
+                }
+                bail!(EngineError::new("missing destination for pending intent"))
+            },
+        )
+        .map_err(from_exn)?;
+        if self.trust_external_replacements == Some(true) {
+            cp.trust_external_replacements();
+        }
+        Ok(cp)
+    }
+    fn writer_lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.directory).map_err(failure)?;
+        let lock = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.directory.join(".writer.lock"))
+            .map_err(failure)?;
+        lock.try_lock()
+            .or_raise(|| CliError::new("another writer owns this directory"))?;
+        Ok(lock)
+    }
+}
+fn bootstrap_fault(phase: &str) -> Result<()> {
+    #[cfg(debug_assertions)]
+    ensure!(
+        env::var("POSTBERG_TEST_SLOT_CRASH").as_deref() != Ok(phase),
+        CliError::new(format!("injected slot crash {phase}"))
+    );
+    let _ = phase;
+    Ok(())
+}
+async fn connect_source(
+    source: &Source,
+    password: &str,
+    wire: u32,
+    credits: &mut Credits,
+) -> Result<(Replication, postberg_pg::Lineage)> {
+    postberg_pg::validate_wire_limit(wire).map_err(from_exn)?;
+    credits.grow(wire as usize).map_err(from_exn)?;
+    let mut pg = Replication::connect_limited(source.clone(), password, wire)
+        .await
+        .map_err(from_exn)?;
+    let lineage = pg
+        .lineage(password, |n| credits.grow(n).map_err(to_pg))
+        .await
+        .map_err(from_exn)?;
+    Ok((pg, lineage))
+}
+
+fn live_slot(
+    source: &Source,
+    lineage: postberg_pg::Lineage,
+) -> Result<(SlotIncarnation, Option<postberg_pg::SlotObservation>)> {
+    let slot = SlotIncarnation {
+        slot_name: source.slot.clone(),
+        source_system_id: lineage.system_id,
+        database_oid: lineage.database_oid,
+        creation_consistent_point_lsn: 0,
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(failure)?
+            .as_secs(),
+        plugin: "pgoutput".into(),
+        publication_name: source.publication.clone(),
+        publication_epoch: 1,
+        timeline_id: lineage.timeline,
+        timeline_divergence_lsn: None,
+        tables: lineage.tables,
+        attributes: lineage.attributes,
+    };
+    Ok((slot, lineage.slot))
+}
+
+fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> {
+    let _lock = config.writer_lock()?;
+    let spool = config
+        .spool_dir
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_raise(|| CliError::new("run requires explicit spool_dir"))?;
+    fs::create_dir_all(spool).map_err(failure)?;
+    let canonical_spool = spool.canonicalize().map_err(failure)?;
+    let _ = SpoolQuota::new(
+        &canonical_spool,
+        config.spool_limits(),
+        config.allow_tmp_spool(),
+    )
+    .map_err(from_exn)?;
+    let copy_pool = postberg_engine::SpillPool::new(&canonical_spool).map_err(from_exn)?;
+    let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
+    let source = config
+        .source
+        .as_ref()
+        .ok_or_raise(|| CliError::new("missing [source]"))?;
+    let names = source.table_names().map_err(from_exn)?;
+    let index_budget = config.index_budget(names.len())?;
+    let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+    let password = env::var("PGPASSWORD").unwrap_or_default();
+    // Keep both the backend frame and the SQL contract (including its
+    // reusable verification buffer) admitted across publication flights.
+    let mut source_credits = Credits::default();
+    let (mut pg, lineage) = rt.block_on(connect_source(
+        source,
+        &password,
+        config.wire_limit(),
+        &mut source_credits,
+    ))?;
+    let store = config.protected_store_with_aimd(&aimd)?;
+    let epoch = config.checkpoint_epoch(&*store)?;
+    let (mut slot, observation) = live_slot(source, lineage)?;
+    let existing =
+        Checkpoint::verify_slot(&*store, observation.as_ref(), &mut slot).map_err(from_exn)?;
+    let destinations = config.destinations_with_aimd(&aimd)?;
+    let inspect = || {
+        destinations
+            .iter()
+            .map(|d| {
+                let _metadata = postberg_engine::Credits::catalog().map_err(from_exn)?;
+                Ok(
+                    postberg_iceberg::head(&d.catalog.metadata().map_err(from_exn)?)
+                        .map_err(from_exn)?
+                        .is_none(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut export = None;
+    if !existing {
+        ensure!(
+            inspect()?.iter().all(|m| *m),
+            CliError::new("cannot adopt an existing destination without checkpoint")
+        );
+        slot.claim(&*store, epoch, observation.is_some(), config.wire_limit())
+            .map_err(from_exn)?;
+        bootstrap_fault("before-create")?;
+        let created = rt
+            .block_on(pg.create_owned_slot(&password))
+            .map_err(from_exn)?;
+        bootstrap_fault("after-create")?;
+        slot.creation_consistent_point_lsn = created.lsn();
+        export = Some(created);
+    }
+    let cp = config.acquire(
+        store.clone(),
+        &slot,
+        epoch,
+        &destinations,
+        observation.as_ref(),
+    )?;
+    if !existing {
+        store
+            .delete(&format!("{}/creating-slot.json", store.root()))
+            .map_err(from_exn)?;
+    }
+    let frontier = cp.root().checkpointed_lsn;
+    let open = |i: usize, binding, schema| -> Result<Coordinator> {
+        let dest = &destinations[i];
+        let c = Coordinator::open_managed_with_spool(
+            dest.catalog.clone(),
+            dest.index(index_budget)?,
+            schema,
+            &source.slot,
+            version,
+            cp.clone(),
+            binding,
+            Some((copy_pool.clone(), config.spool_threshold())),
+        )
+        .map_err(from_exn)?;
+        ensure!(
+            names[i] == c.relation().name && source.namespace == c.relation().namespace,
+            CliError::new("configured table changed")
+        );
+        Ok(c)
+    };
+
+    // Recover installed and PREPARED successors sequentially. No COPY
+    // reservation or unpublished overlay may overlap a cold rebuild.
+    let mut coordinators = Vec::with_capacity(names.len());
+    let mut needed = vec![];
+    let mut unpublished = vec![];
+    for (i, empty) in inspect()?.into_iter().enumerate() {
+        let binding = config.binding(&slot, &names[i])?;
+        if empty {
+            ensure!(
+                frontier == 0,
+                CliError::new("lost destination, rebootstrap required")
+            );
+            let pending = if let Some(t) = cp.table(&binding.key()) {
+                ensure!(
+                    t.last_snapshot_id == 0,
+                    CliError::new("lost catalog snapshot")
+                );
+                cp.pending(&t.binding).map_err(from_exn)?.is_some()
+            } else {
+                false
+            };
+            if !pending {
+                needed.push(names[i].clone());
+                unpublished.push((i, binding));
+                coordinators.push(None);
+                continue;
+            }
+        }
+        let c = open(i, binding, None)?;
+        ensure!(c.state().id != 0, CliError::new("missing initial copy"));
+        coordinators.push(Some(c));
+    }
+
+    // One export for all tables. The per-table COPY scratch (at most
+    // 384 MiB) expires inside the reader, before any publication.
+    let (lsn, snapshots) = if needed.is_empty() {
+        (0, vec![])
+    } else {
+        rt.block_on(pg.copy_snapshot_admitted(
+            &password,
+            export,
+            &needed,
+            Some(&slot.attributes),
+            |n| Credits::reserve(n).map_err(to_pg),
+        ))
+        .map_err(from_exn)?
+    };
+    // Certify the shared snapshot before publication and recheck the
+    // contract before advancing the global checkpoint.
+    let certification = rt
+        .block_on(pg.certification(&password, slot.attributes))
+        .map_err(from_exn)?;
+    ensure!(
+        snapshots.len() == unpublished.len(),
+        CliError::new("missing initial copy")
+    );
+    for ((i, binding), (schema, rows, row_credits)) in unpublished.into_iter().zip(snapshots) {
+        let mut c = open(i, binding, Some(schema))?;
+        ensure!(
+            c.state().id == 0,
+            CliError::new("destination changed during COPY")
+        );
+        for row in rows {
+            c.insert(row).map_err(from_exn)?;
+        }
+        drop(row_credits);
+        let crash = if cfg!(debug_assertions)
+            && env::var("POSTBERG_TEST_CRASH_AFTER_LEASE").as_ref() == Ok(&names[i])
+        {
+            Crash::AfterLease
+        } else {
+            Crash::None
+        };
+        c.flush(lsn, crash).map_err(from_exn)?;
+        coordinators[i] = Some(c);
+    }
+    let coordinators = coordinators
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_raise(|| CliError::new("missing initial copy"))?;
+    if frontier == 0 {
+        rt.block_on(certification.verify()).map_err(from_exn)?;
+        let low = coordinators
+            .iter()
+            .map(Coordinator::acknowledged)
+            .min()
+            .ok_or_raise(|| CliError::new("no tables"))?;
+        cp.checkpoint_only(
+            low,
+            coordinators
+                .iter()
+                .map(|c| (c.binding_id(), c.published_batch_id()))
+                .collect(),
+        )
+        .map_err(from_exn)?;
+    }
+    let certification = Arc::new(certification);
+    let verifier = certification.clone();
+    let handle = rt.handle().clone();
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let registry = metrics::MetricsRegistry::default();
+    registry.update(|s| {
+        s.healthy = true;
+        s.ready = false;
+        s.phase = "starting".to_owned();
+    });
+    let metrics_handle = config
+        .metrics_addr()
+        .map(|addr| registry.serve(addr))
+        .transpose()?;
+    if let Some(h) = &metrics_handle {
+        eprintln!("metrics listening on http://{}", h.local_addr());
+    }
+    install_signal_handlers(&rt, shutdown.clone(), registry.clone(), config_path);
+    let mut replication =
+        replication::ReplicationLoop::certified(coordinators, &config, move || {
+            handle.block_on(verifier.verify()).map_err(from_exn)
+        })?
+        .with_shutdown(shutdown.clone())
+        .with_metrics(registry.clone());
+    let mut watchdog = ProgressWatchdog::new(
+        replication.acked_lsn(),
+        config.max_no_progress_replays.unwrap_or(3),
+    );
+    rt.block_on(pg.start(replication.acked_lsn()))
+        .map_err(from_exn)?;
+    let mut current_pg = pg;
+    let result = loop {
+        match replication.stream(&rt, current_pg, &certification, &mut watchdog) {
+            Ok(()) => break Ok(()),
+            Err(err) if error::find_error::<replication::RedDrainDisconnect>(&err).is_some() => {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break Ok(());
+                }
+                // Deliberate RED disconnect-drain-reconnect preserving the outer ProgressWatchdog
+                // across reconnects so repeated no-progress replays halt deterministically.
+                let (mut reconnected, _) = rt.block_on(connect_source(
+                    source,
+                    &password,
+                    config.wire_limit(),
+                    &mut Credits::default(),
+                ))?;
+                rt.block_on(reconnected.start(replication.acked_lsn()))
+                    .map_err(from_exn)?;
+                current_pg = reconnected;
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    cp.drain().map_err(from_exn)?;
+    if let Some(h) = metrics_handle {
+        let _ = h.shutdown();
+    }
+    result
+}
+
+fn install_signal_handlers(
+    rt: &tokio::runtime::Runtime,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    registry: metrics::MetricsRegistry,
+    config_path: Option<PathBuf>,
+) {
+    #[cfg(unix)]
+    {
+        for kind in [
+            tokio::signal::unix::SignalKind::terminate(),
+            tokio::signal::unix::SignalKind::interrupt(),
+        ] {
+            let stop_flag = shutdown.clone();
+            let stop_reg = registry.clone();
+            rt.spawn(async move {
+                if let Ok(mut sig) = tokio::signal::unix::signal(kind)
+                    && sig.recv().await.is_some()
+                {
+                    stop_reg.begin_shutdown();
+                    stop_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let stop_flag = shutdown.clone();
+        let stop_reg = registry.clone();
+        rt.spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            stop_reg.begin_shutdown();
+            stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    #[cfg(unix)]
+    if let Some(path) = config_path {
+        rt.spawn(async move {
+            use tokio::signal::unix::SignalKind;
+            use tokio::signal::unix::signal;
+            let Ok(mut sighup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            while sighup.recv().await.is_some() {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                match Config::from_file(&path) {
+                    Ok(reloaded) => {
+                        let desired = reloaded.declared_tables().unwrap_or_default();
+                        let current = registry
+                            .snapshot()
+                            .tables
+                            .keys()
+                            .map(|name| (name.clone(), reconcile_tables::TableState::Active))
+                            .collect();
+                        let plan = reconcile_tables::plan(&desired, &current);
+                        eprintln!(
+                            "SIGHUP reloaded {}: add={:?} resume={:?} cutover={:?} remove={:?} unchanged={}",
+                            path.display(),
+                            plan.to_add,
+                            plan.to_resume_backfill,
+                            plan.to_cutover,
+                            plan.to_remove,
+                            plan.unchanged.len()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("SIGHUP config reload ignored ({}): {err}", path.display());
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (config_path, registry);
+}
+
+fn run_status(config: &Config, json_output: bool) -> Result<()> {
+    let destinations = config.destinations()?;
+    if !json_output {
+        for dest in destinations {
+            dest.status()?;
+        }
+        return Ok(());
+    }
+    let mut report = metrics::StatusReport {
+        healthy: true,
+        ready: true,
+        phase: "status".to_owned(),
+        ..Default::default()
+    };
+    for (idx, dest) in destinations.into_iter().enumerate() {
+        let name = dest
+            .name
+            .clone()
+            .or_else(|| config.source.as_ref().and_then(|s| s.table.clone()))
+            .unwrap_or_else(|| format!("table_{idx}"));
+        let mut ts = metrics::TableStatus::default();
+        if let Some(s) = dest.catalog.load().map_err(from_exn)? {
+            ts.committed_lsn = s.lsn;
+            ts.snapshot_id = (s.id != 0).then_some(s.id);
+            ts.files = s.files.len() as u64;
+        }
+        report.tables.insert(name, ts);
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(failure)?
+    );
+    Ok(())
+}
+
+fn run_apply(
+    config: Config,
+    dry_run: bool,
+    json_output: bool,
+    chunk_max_rows: usize,
+    chunk_max_bytes: usize,
+) -> Result<()> {
+    let desired = config.declared_tables()?;
+    let store = config.protected_store()?;
+    let mut current = std::collections::BTreeMap::new();
+    if let Some((slot, tables)) = Checkpoint::inspect_tables(&*store).map_err(from_exn)? {
+        for (name, &oid) in &slot.tables {
+            let state = tables
+                .iter()
+                .find(|t| t.binding.source_relation_incarnation.table_oid == oid)
+                .map_or(
+                    reconcile_tables::TableState::Active,
+                    reconcile_tables::TableState::from_checkpoint,
+                );
+            current.insert(name.clone(), state);
+        }
+    }
+    let plan = reconcile_tables::plan(&desired, &current);
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&plan).map_err(failure)?);
+    } else {
+        println!(
+            "apply plan: add={:?} resume_backfill={:?} cutover={:?} unchanged={} remove={:?}",
+            plan.to_add,
+            plan.to_resume_backfill,
+            plan.to_cutover,
+            plan.unchanged.len(),
+            plan.to_remove
+        );
+    }
+    if dry_run
+        || (plan.to_add.is_empty()
+            && plan.to_resume_backfill.is_empty()
+            && plan.to_cutover.is_empty())
+    {
+        return Ok(());
+    }
+    backfill_cmd::run_preflight(config.clone())?;
+    backfill_cmd::run_backfill(config, chunk_max_rows, chunk_max_bytes)
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    if matches!(cmd.as_str(), "" | "-h" | "--help" | "help") {
+        println!(
+            "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
+        );
+        return Ok(());
+    }
+    if cmd == "init" {
+        return init_cmd::run_init_cli(args);
+    }
+    let mut path = None;
+    let mut version = None;
+    let mut metrics_addr_override = None;
+    let mut offline = false;
+    let mut dry_run = false;
+    let mut json_output = false;
+    let mut chunk_max_rows = 1000usize;
+    let mut chunk_max_bytes = 16usize << 20;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
+                );
+                return Ok(());
+            }
+            "--config" => {
+                path = Some(
+                    args.next()
+                        .ok_or_raise(|| CliError::new("missing config path"))?,
+                )
+            }
+            "--iceberg-version" => {
+                version = Some(
+                    args.next()
+                        .ok_or_raise(|| CliError::new("missing version"))?
+                        .parse::<u8>()
+                        .map_err(failure)?,
+                )
+            }
+            "--metrics-addr" => {
+                metrics_addr_override = Some(
+                    args.next()
+                        .ok_or_raise(|| CliError::new("missing --metrics-addr value"))?,
+                );
+            }
+            "--offline" => offline = true,
+            "--dry-run" => dry_run = true,
+            "--json" => json_output = true,
+            "--chunk-max-rows" => {
+                chunk_max_rows = args
+                    .next()
+                    .ok_or_raise(|| CliError::new("missing --chunk-max-rows value"))?
+                    .parse::<usize>()
+                    .map_err(failure)?
+            }
+            "--chunk-max-bytes" => {
+                chunk_max_bytes = args
+                    .next()
+                    .ok_or_raise(|| CliError::new("missing --chunk-max-bytes value"))?
+                    .parse::<usize>()
+                    .map_err(failure)?
+            }
+            _ => bail!(CliError::new(format!("unknown argument {flag}"))),
+        }
+    }
+    if cmd == "demo" && path.is_none() {
+        return demo(
+            tempfile::tempdir().map_err(failure)?.path(),
+            version.unwrap_or(3),
+        );
+    }
+    let resolved_path = path.as_deref().map(PathBuf::from).or_else(|| {
+        Path::new("postberg.toml")
+            .exists()
+            .then(|| PathBuf::from("postberg.toml"))
+    });
+    let mut config: Config = if let Some(cfg_path) = &resolved_path {
+        Config::from_file(cfg_path)?
+    } else {
+        Config {
+            directory: "postberg-data".into(),
+            ..Config::default()
+        }
+    };
+    if let Some(raw) = metrics_addr_override.as_deref() {
+        config.metrics_addr = config::parse_metrics_addr(Some(raw))?;
+    }
+    let version = version.unwrap_or_else(|| config.version());
+    ensure!(
+        matches!(version, 2 | 3),
+        CliError::new("expected Iceberg version 2 or 3")
+    );
+    match cmd.as_str() {
+        "demo" => demo(&config.directory, version),
+        "run" => run(config, version, resolved_path),
+        "doctor" => {
+            let report = doctor::run(&config, !offline)?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(failure)?
+                );
+            } else {
+                print!("{report}");
+            }
+            ensure!(!report.failed(), CliError::new("doctor checks failed"));
+            Ok(())
+        }
+        "apply" => run_apply(
+            config,
+            dry_run,
+            json_output,
+            chunk_max_rows,
+            chunk_max_bytes,
+        ),
+        "preflight" => backfill_cmd::run_preflight(config),
+        "backfill" => backfill_cmd::run_backfill(config, chunk_max_rows, chunk_max_bytes),
+        "status" => run_status(&config, json_output),
+        "compact" | "gc" => {
+            let _lock = config.writer_lock()?;
+            let store = config.protected_store()?;
+            // Every managed epoch transfer requires a usable slot, even
+            // when invoked through compact. Unmanaged demos remain offline.
+            let mut source_credits = Credits::default();
+            let managed = if Checkpoint::exists(&*store).map_err(from_exn)? {
+                let source = config
+                    .source
+                    .as_ref()
+                    .ok_or_raise(|| CliError::new("missing source"))?;
+                let password = env::var("PGPASSWORD").unwrap_or_default();
+                let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+                let (_, lineage) = rt.block_on(connect_source(
+                    source,
+                    &password,
+                    config.wire_limit(),
+                    &mut source_credits,
+                ))?;
+                let (mut slot, observation) = live_slot(source, lineage)?;
+                ensure!(
+                    Checkpoint::verify_slot(&*store, observation.as_ref(), &mut slot)
+                        .map_err(from_exn)?,
+                    CliError::new("lost checkpoint")
+                );
+                Some((slot, observation))
+            } else {
+                None
+            };
+            let destinations = config.destinations()?;
+            let checkpoint = managed
+                .map(|(slot, observation)| -> Result<_> {
+                    let epoch = config.checkpoint_epoch(&*store)?;
+                    let cp =
+                        config.acquire(store, &slot, epoch, &destinations, observation.as_ref())?;
+                    Ok((cp, slot))
+                })
+                .transpose()?;
+            run_maintenance_with_checkpoint(&cmd, &config, version, destinations, checkpoint)
+        }
+        _ => {
+            bail!(CliError::new(
+                "usage: postberg run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3]"
+            ))
+        }
+    }
+}
+
+fn run_maintenance_with_checkpoint(
+    cmd: &str,
+    config: &Config,
+    version: u8,
+    destinations: Vec<Destination>,
+    checkpoint: Option<(Arc<Checkpoint>, SlotIncarnation)>,
+) -> Result<()> {
+    let maintenance_spool = config
+        .spool_dir
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| -> Result<_> {
+            Ok((
+                postberg_engine::SpillPool::new(dir).map_err(from_exn)?,
+                config.spool_threshold(),
+            ))
+        })
+        .transpose()?;
+    let index_budget = config.index_budget(destinations.len())?;
+    for dest in destinations {
+        let mut c = if let Some((cp, slot)) = &checkpoint {
+            let name = dest
+                .name
+                .as_deref()
+                .or_else(|| config.source.as_ref()?.table.as_deref())
+                .ok_or_raise(|| CliError::new("missing source table"))?;
+            Coordinator::open_managed_with_spool(
+                dest.catalog.clone(),
+                dest.index(index_budget)?,
+                None,
+                &slot.slot_name,
+                version,
+                cp.clone(),
+                config.binding(slot, name)?,
+                maintenance_spool.clone(),
+            )
+            .map_err(from_exn)?
+        } else {
+            let s = dest
+                .catalog
+                .load()
+                .map_err(from_exn)?
+                .ok_or_raise(|| CliError::new("no snapshot"))?;
+            ensure!(
+                s.slot == "demo"
+                    && config.source.is_none()
+                    && config.remote.is_none()
+                    && config.s3_tables.is_none(),
+                CliError::new("manual compaction requires the slot checkpoint")
+            );
+            Coordinator::open(
+                dest.catalog.clone(),
+                dest.index(index_budget)?,
+                None,
+                &s.slot,
+                s.version,
+            )
+            .map_err(from_exn)?
+        };
+        if cmd == "gc" {
+            let (cp, _) = checkpoint
+                .as_ref()
+                .ok_or_raise(|| CliError::new("GC needs an owned checkpoint"))?;
+            let b = cp
+                .table(&c.binding_id())
+                .ok_or_raise(|| CliError::new("missing destination"))?
+                .binding;
+            let removed = cp
+                .sweep(
+                    &b,
+                    &*dest.catalog,
+                    config
+                        .retention
+                        .ok_or_raise(|| CliError::new("GC requires retention attestation"))?,
+                    || Ok(()),
+                )
+                .map_err(from_exn)?;
+            println!("Collected {} objects", removed.len());
+            continue;
+        }
+        if let Some(dir) = &config.spool_dir {
+            c.configure_spill(dir, config.spool_threshold())
+                .map_err(from_exn)?;
+        }
+        c.configure_compaction(postberg_engine::CompactionLimits {
+            memory: config.compaction_memory_bytes.unwrap_or(64 << 20),
+            ..Default::default()
+        })
+        .map_err(from_exn)?;
+        compact(&mut c)?;
+        dest.status()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type TestResult<T = ()> = std::result::Result<T, exn::Exn>;
+
+#[test]
+fn example_configs() -> TestResult<()> {
+    let local: Config = toml::from_str(include_str!("../../../postberg.example.toml"))?;
+    assert_eq!(local.version(), 3);
+    assert_eq!(
+        local.source.unwrap().sslmode.unwrap_or_default(),
+        postberg_pg::SslMode::Prefer
+    );
+    // Process-wide index budget stays within the 20% process pool even across 16 tables.
+    let budget_16 = Config::default().index_budget(16)?;
+    assert!(
+        budget_16.total_bytes() * 16 <= (postberg_engine::PROCESS_CREDIT_CEILING as u64) * 20 / 100
+    );
+    let mut managed: Config =
+        toml::from_str(include_str!("../../../postberg.rds-s3tables.example.toml"))?;
+    assert_eq!(
+        managed.source.as_ref().unwrap().sslmode,
+        Some(postberg_pg::SslMode::VerifyFull)
+    );
+    assert_eq!(managed.version(), 2);
+    managed.s3_tables.as_mut().unwrap().iceberg_version = None;
+    assert_eq!(managed.version(), 2);
+    managed.s3_tables.as_mut().unwrap().iceberg_version = Some(3);
+    assert_eq!(managed.version(), 3);
+    Ok(())
+}
+
+#[test]
+fn multi_table_configs() -> TestResult<()> {
+    let base = r#"
+        directory = "data"
+        flush_interval_ms = 250
+        flush_max_events = 5000
+        compaction_file_threshold = 32
+        [source]
+        host = "localhost"
+        port = 5432
+        database = "postgres"
+        user = "postgres"
+        slot = "shop"
+        publication = "shop_pub"
+        namespace = "public"
+        tables = ["items", "orders"]
+    "#;
+    let mut config: Config = toml::from_str(&format!(
+        r#"{base}
+        [remote]
+        tables_url = "http://localhost:8181/v1/namespaces/shop/tables"
+        endpoint = "http://localhost:9000"
+        region = "us-east-1"
+        location = "s3://warehouse/shop/"
+    "#
+    ))?;
+    assert_eq!(
+        config.source.as_ref().unwrap().table_names()?,
+        ["items", "orders"]
+    );
+    config.remote.as_mut().unwrap().table = Some("misbound".into());
+    assert!(config.destinations().is_err());
+    config.remote.as_mut().unwrap().table = None;
+    config.remote.as_mut().unwrap().target_ref = Some("dev".into());
+    assert!(config.destinations().is_err());
+    assert!(
+        toml::from_str::<Config>(&format!(
+            "{base}\n[remote]\ntables_url='a'\nendpoint='b'\nregion='c'\nlocation='d'\ntypo=true"
+        ))
+        .is_err()
+    );
+    assert!(config.remote.take().unwrap().table.is_none());
+    assert_eq!(config.flush_interval_ms, Some(250));
+    assert_eq!(config.flush_max_events, Some(5000));
+    assert_eq!(config.compaction_file_threshold, Some(32));
+    let dir = tempfile::tempdir()?;
+    config.directory = dir.path().into();
+    let destinations = config.destinations()?;
+    assert_eq!(destinations.len(), 2);
+    for (dest, name) in destinations.iter().zip(["items", "orders"]) {
+        assert_eq!(dest.directory, dir.path().join(name));
+        assert!(dest.directory.join("table").is_dir());
+    }
+    let managed: Config = toml::from_str(&format!(
+        r#"{base}
+        [s3_tables]
+        table_bucket_arn = "arn:aws:s3tables:eu-west-2:123456789012:bucket/shop"
+        namespace = "demo"
+    "#
+    ))?;
+    assert_eq!(managed.version(), 2);
+    let mut target = managed.s3_tables.unwrap();
+    assert!(target.table.is_none());
+    assert_eq!(target.checkpoint_region()?, "eu-west-2");
+    target.region = Some("us-east-2".into());
+    assert_eq!(target.checkpoint_region()?, "us-east-2");
+    Ok(())
+}
+
+#[test]
+#[ignore = "run by tests/e2e/run.py with the wide PostgreSQL publication"]
+fn live_contract_under_publication_pressure() -> TestResult<()> {
+    let config: Config = toml::from_str(&fs::read_to_string(env::var("POSTBERG_WIDE_CONFIG")?)?)?;
+    let source = config.source.as_ref().unwrap();
+    let password = env::var("PGPASSWORD")?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let mut credits = Credits::default();
+    let (mut pg, lineage) = rt.block_on(connect_source(
+        source,
+        &password,
+        config.wire_limit(),
+        &mut credits,
+    ))?;
+    let evidence = lineage.attributes.values().map(String::len).sum::<usize>();
+    assert!(evidence > 1 << 20);
+    assert!(
+        credits.bytes()
+            >= config.wire_limit() as usize
+                + postberg_pg::contract_buffer_bytes(lineage.tables.len())
+                + evidence
+    );
+    let cert = rt.block_on(pg.certification(&password, lineage.attributes))?;
+    // Leave no room for a second contract while a worker holds its credits.
+    std::thread::scope(|scope| -> TestResult<()> {
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let available = postberg_engine::PROCESS_CREDIT_CEILING - credits.bytes();
+        let worker = scope.spawn(move || -> TestResult<()> {
+            let catalog = Credits::catalog()?;
+            let _flight = Credits::reserve(available - catalog.bytes())?;
+            ready.send(())?;
+            wait.recv()?;
+            Ok(())
+        });
+        held.recv()?;
+        let mut second = Credits::default();
+        let result = rt.block_on(async {
+            // A fresh materialization must be denied. The original verifier
+            // can still stream through its already reserved buffer.
+            let err = pg
+                .lineage(&password, |n| second.grow(n).map_err(to_pg))
+                .await
+                .err()
+                .ok_or_raise(|| CliError::new("unadmitted SQL contract"))?;
+            assert!(err.to_string().contains("memory budget exhausted"), "{err}");
+            cert.verify().await.map_err(from_exn)
+        });
+        release.send(())?;
+        worker.join().unwrap()?;
+        result?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "run by tests/e2e/run.py to seed an interrupted six-table bootstrap"]
+fn interrupt_mixed_bootstrap() -> TestResult<()> {
+    let config: Config = toml::from_str(&fs::read_to_string(env::var("POSTBERG_MIXED_CONFIG")?)?)?;
+    let source = config.source.as_ref().unwrap();
+    let names = source.table_names()?;
+    assert_eq!(names.len(), 6);
+    let password = env::var("PGPASSWORD")?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let mut credits = Credits::default();
+    let (mut pg, lineage) = rt.block_on(connect_source(
+        source,
+        &password,
+        config.wire_limit(),
+        &mut credits,
+    ))?;
+    let (mut slot, observation) = live_slot(source, lineage)?;
+    let store = config.protected_store()?;
+    let destinations = config.destinations()?;
+    slot.claim(&*store, 1, observation.is_some(), config.wire_limit())?;
+    let export = rt.block_on(pg.create_owned_slot(&password))?;
+    slot.creation_consistent_point_lsn = export.lsn();
+    let cp = config.acquire(store.clone(), &slot, 1, &destinations, None)?;
+    store.delete(&format!("{}/creating-slot.json", store.root()))?;
+    let (lsn, snapshots) = rt.block_on(pg.copy_snapshot_admitted(
+        &password,
+        Some(export),
+        &names,
+        Some(&slot.attributes),
+        |n| Credits::reserve(n).map_err(to_pg),
+    ))?;
+    // Reproduce the independent publication outcomes of the old bootstrap.
+    for (i, (schema, rows, row_credits)) in snapshots.into_iter().enumerate() {
+        let dest = &destinations[i];
+        let mut c = Coordinator::open_managed(
+            dest.catalog.clone(),
+            dest.index(IndexBudget::default())?,
+            Some(schema),
+            &source.slot,
+            3,
+            cp.clone(),
+            config.binding(&slot, &names[i])?,
+        )?;
+        c.configure_spill(
+            config.spool_dir.as_ref().unwrap(),
+            config.tx_spool_threshold_bytes.unwrap(),
+        )?;
+        assert_eq!(rows.len(), 1);
+        for row in rows {
+            c.insert(row)?;
+        }
+        drop(row_credits);
+        if i < 5 {
+            let error = c.flush(lsn, Crash::AfterLease).unwrap_err();
+            assert!(error.to_string().contains("injected crash after lease"));
+            let t = cp.table(&c.binding_id()).unwrap();
+            assert_eq!(t.last_snapshot_id, 0);
+            assert!(cp.pending(&t.binding)?.is_none());
+        } else {
+            c.flush(lsn, Crash::None)?;
+            assert_ne!(c.state().id, 0);
+        }
+    }
+    assert_eq!(cp.root().checkpointed_lsn, 0);
+    cp.drain()?;
+    Ok(())
+}
+
+#[test]
+fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    struct ObserveSpoolCatalog {
+        inner: Arc<LocalFsCatalog>,
+        spool_dir: PathBuf,
+        saw_tempdir: Arc<AtomicBool>,
+    }
+    impl IcebergCatalog for ObserveSpoolCatalog {
+        fn store(&self) -> Arc<dyn Store> {
+            self.inner.store()
+        }
+        fn retention(&self) -> Option<postberg_iceberg::Retention> {
+            self.inner.retention()
+        }
+        fn is_exclusive_local(&self) -> bool {
+            self.inner.is_exclusive_local()
+        }
+        fn metadata(&self) -> postberg_iceberg::Result<serde_json::Value> {
+            if std::fs::read_dir(&self.spool_dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some())
+            {
+                self.saw_tempdir.store(true, Ordering::SeqCst);
+            }
+            self.inner.metadata()
+        }
+        fn prepare(&self, s: &postberg_iceberg::State) -> postberg_iceberg::Result<()> {
+            self.inner.prepare(s)
+        }
+        fn load(&self) -> postberg_iceberg::Result<Option<postberg_iceberg::State>> {
+            self.inner.load()
+        }
+        fn submit(&self, body: &serde_json::Value) -> postberg_iceberg::Result<()> {
+            self.inner.submit(body)
+        }
+    }
+
+    for cmd in ["compact", "gc"] {
+        let dir = tempfile::tempdir()?;
+        let spool_dir = tempfile::tempdir()?;
+        let cat = Arc::new(LocalFsCatalog::new(dir.path().join("table"))?);
+        let protected = Arc::new(postberg_iceberg::MemoryStore::default());
+        let slot = SlotIncarnation {
+            slot_name: "slot".into(),
+            source_system_id: "sys".into(),
+            database_oid: 7,
+            creation_consistent_point_lsn: 1,
+            created_at: 1,
+            plugin: "pgoutput".into(),
+            publication_name: "pub".into(),
+            publication_epoch: 1,
+            timeline_id: 1,
+            timeline_divergence_lsn: None,
+            tables: [("items".into(), 1)].into(),
+            attributes: Default::default(),
+        };
+        let cp = Checkpoint::acquire_after_drain(protected, &slot, 1)?;
+        cp.trust_external_replacements();
+        let config = Config {
+            directory: dir.path().to_path_buf(),
+            spool_dir: Some(spool_dir.path().to_path_buf()),
+            retention: Some(postberg_iceberg::Retention::Postberg {
+                exclusion: postberg_iceberg::Exclusion::InceptionExclusion,
+                list_delete_granted: true,
+            }),
+            ..Default::default()
+        };
+        let rel = postberg_pg::Relation {
+            id: 1,
+            namespace: "public".into(),
+            name: "items".into(),
+            identity: b'd',
+            columns: vec![
+                postberg_pg::Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 25,
+                    key: true,
+                    typmod: -1,
+                },
+                postberg_pg::Column {
+                    id: 2,
+                    name: "val".into(),
+                    oid: 25,
+                    key: false,
+                    typmod: -1,
+                },
+            ],
+        };
+        let binding = config.binding(&slot, "items")?;
+        {
+            let mut c = Coordinator::open_managed(
+                cat.clone(),
+                Arc::new(LsmPkIndex::open(dir.path().join("pk"))?),
+                Some(rel.clone()),
+                "slot",
+                2,
+                cp.clone(),
+                binding,
+            )?;
+            for idx in 1..=5u32 {
+                c.insert(vec![
+                    postberg_pg::PgValue::Text(format!("a{idx}")),
+                    postberg_pg::PgValue::Text("1".into()),
+                ])?;
+                c.insert(vec![
+                    postberg_pg::PgValue::Text(format!("z{idx}")),
+                    postberg_pg::PgValue::Text("2".into()),
+                ])?;
+            }
+            c.flush(10, Crash::None)?;
+            // Perform external replacement into 5 overlapping L2 files so
+            // startup of `compact`/`gc` reconciles + rebuilds the index using
+            // `spool_dir` and `compact` also reduces L2 overlap debt.
+            let mut rep = c.state().successor();
+            rep.files.clear();
+            rep.stats.clear();
+            for idx in 1..=5u32 {
+                let batch = rel.batch(&[
+                    vec![
+                        postberg_pg::PgValue::Text(format!("a{idx}")),
+                        postberg_pg::PgValue::Text("1".into()),
+                    ],
+                    vec![
+                        postberg_pg::PgValue::Text(format!("z{idx}")),
+                        postberg_pg::PgValue::Text("2".into()),
+                    ],
+                ])?;
+                let bytes = postberg_iceberg::sorted_parquet(&batch, &[0, 1])?;
+                let path = format!("{}/data/ext-rep-{idx}.parquet", cat.store().root());
+                let size = bytes.len() as u64;
+                cat.store().put(&path, bytes)?;
+                rep.files.insert(
+                    idx,
+                    postberg_iceberg::DataFile {
+                        path,
+                        size,
+                        count: 2,
+                        first_row: None,
+                        snapshot: rep.id,
+                        sequence: rep.sequence,
+                        file_sequence_number: Some(rep.sequence),
+                        lsn: 10,
+                        delete: None,
+                    },
+                );
+            }
+            rep.next_file = 5;
+            rep.allocate(&cat.metadata()?)?;
+            cat.commit(c.state().id, &rep, "replace")?;
+        }
+        let saw_tempdir = Arc::new(AtomicBool::new(false));
+        let spy = Arc::new(ObserveSpoolCatalog {
+            inner: cat.clone(),
+            spool_dir: spool_dir.path().to_path_buf(),
+            saw_tempdir: saw_tempdir.clone(),
+        });
+        let dest = Destination {
+            name: Some("items".into()),
+            directory: dir.path().to_path_buf(),
+            catalog: spy,
+        };
+        run_maintenance_with_checkpoint(cmd, &config, 2, vec![dest], Some((cp, slot)))?;
+        assert!(
+            saw_tempdir.load(Ordering::SeqCst),
+            "manual `{cmd}` startup reconciliation must use configured spool_dir"
+        );
+    }
+    Ok(())
+}

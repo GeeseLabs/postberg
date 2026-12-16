@@ -1,0 +1,161 @@
+# Copyright 2026 Postberg Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: Check (license, fmt, taplo, typos, deny, clippy, doc, msrv)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Apache-2.0 license headers
+        uses: korandoru/hawkeye@v6
+
+      - name: Install taplo
+        uses: taiki-e/install-action@taplo
+
+      - name: Check TOML formatting
+        run: taplo format --check
+
+      - name: Check typos
+        uses: crate-ci/typos@v1
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo +nightly fmt --all -- --check
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check advisories and licenses (cargo-deny)
+        run: cargo deny --all-features check advisories licenses bans sources
+
+      - name: Check clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --locked --workspace --no-deps
+
+      - name: Check MSRV (1.98.0)
+        run: cargo +1.98.0 check --locked --workspace --all-targets
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check release oracle counterexamples
+        if: runner.os == 'Linux'
+        run: python3 -B tests/e2e/test_tpcch.py
+
+      - name: Run workspace tests
+        run: |
+          cargo +stable test --locked --workspace --all-targets
+          cargo +stable test --locked --workspace --doc
+
+  huge-transactions:
+    name: Linux 2 GiB transaction gates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Measure regular and streamed replay sequentially
+        run: bash tests/e2e/release.sh receipts --huge-only
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: transaction-rss
+          path: receipts/*.log
+          if-no-files-found: error
+
+  e2e-pg-tls:
+    name: E2E PostgreSQL TLS Replication
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL and OpenSSL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-client libpq-dev openssl
+
+      - name: Build postberg CLI
+        run: cargo +stable build --locked --bin postberg
+
+      - name: Run live PostgreSQL TLS replication E2E
+        run: python3 tests/e2e/tls.py
+
+  required:
+    name: required
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [check, test, huge-transactions, e2e-pg-tls]
+    steps:
+      - name: Check required jobs
+        run: |
+          if [ "${{ needs.check.result }}" != "success" ] || \
+             [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.huge-transactions.result }}" != "success" ] || \
+             [ "${{ needs.e2e-pg-tls.result }}" != "success" ]; then
+            exit 1
+          fi

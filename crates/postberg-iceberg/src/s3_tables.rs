@@ -1,0 +1,612 @@
+// Copyright 2026 Postberg Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! AWS Iceberg REST catalogs assign the physical table location on create.
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use bytes::Bytes;
+use exn::OptionExt;
+use exn::ResultExt;
+use exn::bail;
+use exn::ensure;
+use reqwest::blocking::Client;
+use reqwest::blocking::RequestBuilder;
+use reqwest::blocking::Response;
+use reqwest::redirect::Policy;
+use serde::Deserialize;
+use serde_json::Map;
+use serde_json::Value;
+use serde_json::json;
+
+use crate::AwsCredentials;
+use crate::AwsOptions;
+use crate::IcebergCatalog;
+use crate::IcebergError;
+use crate::Result;
+use crate::S3Session;
+use crate::S3Store;
+use crate::State;
+use crate::Store;
+use crate::aws::encode;
+use crate::aws::sign;
+use crate::catalog::current;
+use crate::catalog::historical;
+use crate::catalog::load_state;
+use crate::catalog::submitted;
+use crate::credentials::expiration;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3TablesConfig {
+    pub table_bucket_arn: String,
+    pub region: Option<String>,
+    pub namespace: String,
+    pub table: String,
+    pub endpoint: Option<String>,
+    pub signing_service: Option<String>,
+    pub aws_profile: Option<String>,
+    pub iceberg_version: Option<u8>,
+}
+
+struct BucketArn<'a> {
+    region: &'a str,
+    account: &'a str,
+    bucket: &'a str,
+}
+
+pub fn bucket_region(arn: &str) -> Result<&str> {
+    Ok(parse_arn(arn)?.region)
+}
+fn parse_arn(arn: &str) -> Result<BucketArn<'_>> {
+    let parts: Vec<_> = arn.split(':').collect();
+    let ["arn", partition, "s3tables", region, account, resource] = parts.as_slice() else {
+        bail!(IcebergError::new("expected S3 Tables table bucket ARN"));
+    };
+    let bucket = resource
+        .strip_prefix("bucket/")
+        .ok_or_raise(|| IcebergError::new("expected bucket/ in ARN"))?;
+    ensure!(
+        partition.starts_with("aws")
+            && !region.is_empty()
+            && !bucket.is_empty()
+            && region
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && account.len() == 12
+            && account.bytes().all(|c| c.is_ascii_digit())
+            && !bucket.contains('/'),
+        IcebergError::new("invalid S3 Tables table bucket ARN")
+    );
+    Ok(BucketArn {
+        region,
+        account,
+        bucket,
+    })
+}
+
+struct SignedClient {
+    http: Client,
+    region: String,
+    service: String,
+    options: AwsOptions,
+    credentials: Mutex<AwsCredentials>,
+}
+
+impl SignedClient {
+    fn credentials(&self) -> Result<AwsCredentials> {
+        let mut credentials = self.credentials.lock().unwrap();
+        if credentials.expiring() {
+            *credentials = self.options.resolve()?.1;
+        }
+        Ok(credentials.clone())
+    }
+
+    fn send(&self, builder: RequestBuilder) -> Result<Response> {
+        let mut request = builder
+            .build()
+            .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?;
+        sign(
+            &mut request,
+            &self.credentials()?,
+            &self.region,
+            &self.service,
+        )?;
+        self.http
+            .execute(request)
+            .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))
+    }
+}
+
+fn success(response: Response) -> Result<Response> {
+    if response.status() != 200 {
+        bail!(IcebergError::new(format!(
+            "Iceberg REST {}",
+            response.status()
+        )));
+    }
+    Ok(response)
+}
+
+fn delegated(request: RequestBuilder) -> RequestBuilder {
+    request.header("X-Iceberg-Access-Delegation", "vended-credentials")
+}
+
+struct Table {
+    client: SignedClient,
+    base: String,
+    name: String,
+    settings: Map<String, Value>,
+    direct_iam: bool,
+}
+
+impl Table {
+    fn url(&self) -> String {
+        format!("{}/{}", self.base, encode(&self.name))
+    }
+
+    fn get(&self) -> Result<Option<Value>> {
+        let response = self
+            .client
+            .send(delegated(self.client.http.get(self.url())))?;
+        if response.status() == 404 {
+            return Ok(None);
+        }
+        Ok(Some(crate::catalog::catalog_json(success(response)?)?))
+    }
+
+    fn reload(&self) -> Result<Value> {
+        self.get()?
+            .ok_or_raise(|| IcebergError::new("managed Iceberg table disappeared"))
+    }
+
+    fn create(&self, initial: &State) -> Result<Value> {
+        let request = self.client.http.post(&self.base).json(&json!({
+            "name":self.name,
+            "schema":initial.schema,
+            "properties":{"format-version":initial.version.to_string()}
+        }));
+        let response = self.client.send(delegated(request))?;
+        if response.status() == 409 {
+            return self.reload();
+        }
+        let created: Value = crate::catalog::catalog_json(success(response)?)?;
+        // Some catalogs only vend credentials on LoadTable.
+        if created["metadata"]["location"].is_null() || vending_config(&created).is_none() {
+            return self.reload();
+        }
+        Ok(created)
+    }
+
+    fn session(&self, result: &Value) -> Result<S3Session> {
+        let config = vending_config(result);
+        let setting = |key: &str| {
+            config
+                .and_then(|v| v.get(key))
+                .or_else(|| result["config"].get(key))
+                .or_else(|| self.settings.get(key))
+                .and_then(Value::as_str)
+        };
+        let region = setting("s3.region")
+            .or_else(|| setting("client.region"))
+            .unwrap_or(&self.client.region)
+            .to_owned();
+        let endpoint = setting("s3.endpoint").map(str::to_owned);
+        // The native AWS endpoint also supports direct IAM data access. Never
+        // forward the caller's credentials to a custom/vended endpoint.
+        if config.is_none() && self.direct_iam && endpoint.is_none() {
+            return Ok(S3Session {
+                region,
+                endpoint,
+                credentials: self.client.credentials()?,
+            });
+        }
+        let config =
+            config.ok_or_raise(|| IcebergError::new("catalog did not vend S3 credentials"))?;
+        let required = |key: &str| {
+            config[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_raise(|| IcebergError::new(format!("missing vended {key}")))
+        };
+        let mut expiration_ms = None;
+        for key in [
+            "expiration-time",
+            "s3.session-token-expires-at-ms",
+            "s3.expiration-time",
+            "s3.session-token-expires-at",
+        ] {
+            let value = config.get(key).or_else(|| result.get(key));
+            if let Some(value) = value.filter(|v| !v.is_null()) {
+                expiration_ms = Some(expiration(
+                    &value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned),
+                )?);
+                break;
+            }
+        }
+        Ok(S3Session {
+            region,
+            endpoint,
+            credentials: AwsCredentials {
+                access_key_id: required("s3.access-key-id")?,
+                secret_access_key: required("s3.secret-access-key")?,
+                session_token: Some(required("s3.session-token")?),
+                expiration_ms,
+            },
+        })
+    }
+}
+
+fn vending_config(result: &Value) -> Option<&Value> {
+    let config = &result["config"];
+    if [
+        "s3.access-key-id",
+        "s3.secret-access-key",
+        "s3.session-token",
+    ]
+    .iter()
+    .any(|k| config.get(k).is_some())
+    {
+        return Some(config);
+    }
+    let location = result["metadata"]["location"].as_str()?;
+    result["storage-credentials"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["prefix"].as_str()?.trim_end_matches('/'),
+                &entry["config"],
+            ))
+        })
+        .filter(|(p, _)| location == *p || location.starts_with(&format!("{p}/")))
+        .max_by_key(|(p, _)| p.len())
+        .map(|(_, cfg)| cfg)
+}
+
+struct Binding {
+    uuid: String,
+    store: S3Store,
+}
+
+// IcebergCatalog exposes a stable Store handle, even before the first schema
+// is known. No object access is possible until CreateTable/LoadTable succeeds.
+#[derive(Default)]
+struct ManagedStore(OnceLock<Binding>);
+
+impl ManagedStore {
+    fn bound(&self) -> Result<&S3Store> {
+        Ok(&self
+            .0
+            .get()
+            .ok_or_raise(|| IcebergError::new("S3 table is not initialized"))?
+            .store)
+    }
+}
+impl Store for ManagedStore {
+    fn get_with_etag(&self, path: &str, limit: usize) -> Result<Option<(Bytes, crate::ETag)>> {
+        self.bound()?.get_with_etag(path, limit)
+    }
+    fn put_if_match(&self, path: &str, b: Vec<u8>, etag: &str) -> Result<crate::ETag> {
+        self.bound()?.put_if_match(path, b, etag)
+    }
+    fn put_if_none_match(&self, path: &str, b: Vec<u8>) -> Result<crate::ETag> {
+        self.bound()?.put_if_none_match(path, b)
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.bound()?.list_prefix(prefix)
+    }
+    fn for_each_prefix(
+        &self,
+        prefix: &str,
+        visit: &mut dyn FnMut(String) -> Result<()>,
+    ) -> Result<()> {
+        self.bound()?.for_each_prefix(prefix, visit)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.bound()?.delete(path)
+    }
+    fn root(&self) -> &str {
+        self.0.get().map_or("", |b| b.store.root())
+    }
+    fn get(&self, path: &str) -> Result<Bytes> {
+        self.bound()?.get(path)
+    }
+    fn get_bounded(&self, path: &str, limit: usize) -> Result<Bytes> {
+        self.bound()?.get_bounded(path, limit)
+    }
+    fn get_uncached(&self, path: &str, limit: usize) -> Result<Bytes> {
+        self.bound()?.get_uncached(path, limit)
+    }
+    fn get_delete(&self, path: &str, limit: usize) -> Result<Bytes> {
+        self.bound()?.get_delete(path, limit)
+    }
+    fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        self.bound()?.put(path, bytes)
+    }
+    fn point(
+        &self,
+        path: &str,
+        size: u64,
+        pos: u32,
+        ids: &[i32],
+    ) -> Result<arrow_array::RecordBatch> {
+        self.bound()?.point(path, size, pos, ids)
+    }
+    fn range(&self, path: &str, offset: usize, len: usize, size: u64) -> Result<Bytes> {
+        self.bound()?.range(path, offset, len, size)
+    }
+}
+
+pub struct S3TablesCatalog {
+    policy: Option<(crate::Retention, bool)>,
+    table: Arc<Table>,
+    store: Arc<ManagedStore>,
+}
+
+impl S3TablesCatalog {
+    pub fn governed(mut self, policy: crate::Retention, managed_compaction: bool) -> Self {
+        self.policy = Some((policy, managed_compaction));
+        self
+    }
+    fn check(&self, meta: &Value, id: u64) -> Result<()> {
+        if let Some((policy, managed)) = self.policy {
+            if managed {
+                crate::validate_managed_schema(&meta["schemas"])?;
+            }
+            let now = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .or_raise(|| IcebergError::new("invalid system time"))?
+                    .as_millis(),
+            )
+            .or_raise(|| IcebergError::new("integer out of range"))?;
+            policy.acquire(meta, id, now)?;
+        } else {
+            bail!(IcebergError::new("missing S3 Tables retention policy"));
+        }
+        Ok(())
+    }
+    pub fn new(config: &S3TablesConfig) -> Result<Self> {
+        Self::with_credentials(config, None)
+    }
+
+    pub fn with_credentials(
+        config: &S3TablesConfig,
+        credentials: Option<AwsCredentials>,
+    ) -> Result<Self> {
+        let arn = parse_arn(&config.table_bucket_arn)?;
+        let service = config.signing_service.as_deref().unwrap_or("s3tables");
+        let warehouse = match service {
+            "s3tables" => config.table_bucket_arn.clone(),
+            "glue" => format!("{}:s3tablescatalog/{}", arn.account, arn.bucket),
+            _ => bail!(IcebergError::new(
+                "signing_service must be s3tables or glue"
+            )),
+        };
+        ensure!(
+            matches!(config.iceberg_version, None | Some(2 | 3)),
+            IcebergError::new("expected Iceberg version 2 or 3")
+        );
+        for name in [&config.namespace, &config.table] {
+            ensure!(
+                !matches!(name.as_str(), "" | "." | ".."),
+                IcebergError::new("invalid namespace or table")
+            );
+        }
+        let options = AwsOptions {
+            region: Some(config.region.as_deref().unwrap_or(arn.region).into()),
+            profile: config.aws_profile.clone(),
+            credentials,
+        };
+        let (region, credentials) = options.resolve()?;
+        let default = format!("https://{service}.{region}.amazonaws.com/iceberg");
+        let endpoint = config
+            .endpoint
+            .as_deref()
+            .unwrap_or(&default)
+            .trim_end_matches('/');
+        let client = SignedClient {
+            http: Client::builder()
+                .redirect(Policy::none())
+                .build()
+                .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?,
+            region,
+            service: service.into(),
+            options,
+            credentials: Mutex::new(credentials),
+        };
+        let url = format!("{endpoint}/v1/config?warehouse={}", encode(&warehouse));
+        let cfg: Value =
+            crate::catalog::catalog_json(success(client.send(client.http.get(url))?)?)?;
+        let mut settings = Map::new();
+        for layer in ["defaults", "overrides"] {
+            if let Some(map) = cfg[layer].as_object() {
+                settings.extend(map.clone());
+            }
+        }
+        let fallback = encode(&warehouse);
+        let prefix = settings
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or(&fallback);
+        // A returned REST prefix is already a path. Also accept a raw warehouse.
+        let prefix = if prefix == warehouse {
+            &fallback
+        } else {
+            prefix.trim_matches('/')
+        };
+        let root = format!("{endpoint}/v1");
+        let namespaces = if prefix.is_empty() {
+            format!("{root}/namespaces")
+        } else {
+            format!("{root}/{prefix}/namespaces")
+        };
+        let namespace = format!("{namespaces}/{}", encode(&config.namespace));
+        let response = client.send(client.http.get(&namespace))?;
+        if response.status() == 404 {
+            let create = client
+                .http
+                .post(&namespaces)
+                .json(&json!({"namespace":[config.namespace],"properties":{}}));
+            let response = client.send(create)?;
+            if response.status() != 409 {
+                success(response)?;
+            }
+        } else {
+            success(response)?;
+        }
+        Ok(Self {
+            policy: None,
+            table: Arc::new(Table {
+                client,
+                base: format!("{namespace}/tables"),
+                name: config.table.clone(),
+                settings,
+                direct_iam: service == "s3tables" && endpoint == default,
+            }),
+            store: Arc::default(),
+        })
+    }
+
+    fn bind(&self, result: &Value) -> Result<()> {
+        let meta = &result["metadata"];
+        let uuid = meta["table-uuid"]
+            .as_str()
+            .ok_or_raise(|| IcebergError::new("missing table UUID"))?;
+        let location = meta["location"]
+            .as_str()
+            .ok_or_raise(|| IcebergError::new("missing managed location"))?
+            .trim_end_matches('/');
+        if self.store.0.get().is_none() {
+            let table = self.table.clone();
+            let pinned = (uuid.to_owned(), location.to_owned());
+            let session = table.session(result)?;
+            let store = S3Store::with_refresh(location, session, move || {
+                let result = table.reload()?;
+                let meta = &result["metadata"];
+                ensure!(
+                    meta["table-uuid"] == pinned.0
+                        && meta["location"].as_str().map(|l| l.trim_end_matches('/'))
+                            == Some(&pinned.1),
+                    IcebergError::new("S3 table changed during credential refresh")
+                );
+                table.session(&result)
+            })?;
+            let _ = self.store.0.set(Binding {
+                uuid: uuid.into(),
+                store,
+            });
+        }
+        let bound = self.store.0.get().unwrap();
+        ensure!(
+            bound.uuid == uuid && bound.store.root() == location,
+            IcebergError::new("S3 table identity changed")
+        );
+        Ok(())
+    }
+}
+
+impl IcebergCatalog for S3TablesCatalog {
+    fn retention(&self) -> Option<crate::Retention> {
+        self.policy.map(|(p, _)| p)
+    }
+    fn acquire(&self, id: u64) -> Result<()> {
+        if matches!(self.policy, Some((crate::Retention::Catalog { .. }, _))) {
+            self.check(&self.metadata()?, id)?;
+        }
+        Ok(())
+    }
+    fn store(&self) -> Arc<dyn Store> {
+        self.store.clone()
+    }
+
+    fn prepare(&self, initial: &State) -> Result<()> {
+        if self.policy.is_some_and(|(_, managed)| managed) {
+            crate::validate_managed_schema(&initial.schema)?;
+        }
+        self.check(&Value::Null, 0)?;
+        let result = match self.table.get()? {
+            Some(value) => value,
+            None => self.table.create(initial)?,
+        };
+        let meta = &result["metadata"];
+        ensure!(
+            current(meta) == 0 && meta["format-version"] == initial.version,
+            IcebergError::new("expected empty table with matching format")
+        );
+        self.bind(&result)
+    }
+
+    fn load(&self) -> Result<Option<State>> {
+        let Some(result) = self.table.get()? else {
+            ensure!(
+                self.store.0.get().is_none(),
+                IcebergError::new("managed Iceberg table disappeared")
+            );
+            return Ok(None);
+        };
+        self.bind(&result)?;
+        self.check(&result["metadata"], current(&result["metadata"]))?;
+        load_state(self.store.as_ref(), &result["metadata"])
+    }
+
+    fn historical(&self, id: u64) -> Result<Option<State>> {
+        let result = self.table.reload()?;
+        self.bind(&result)?;
+        self.check(&result["metadata"], id)?;
+        historical(self.store.as_ref(), &result["metadata"], id)
+    }
+
+    fn metadata(&self) -> Result<Value> {
+        let Some(result) = self.table.get()? else {
+            return Ok(Value::Null);
+        };
+        self.bind(&result)?;
+        self.check(&result["metadata"], current(&result["metadata"]))?;
+        let mut result = result;
+        Ok(result["metadata"].take())
+    }
+    fn submit(&self, body: &Value) -> Result<()> {
+        if self.policy.is_some_and(|(_, managed)| managed) {
+            for update in body["updates"]
+                .as_array()
+                .ok_or_raise(|| IcebergError::new("missing updates"))?
+            {
+                if let Some(schema) = update.get("schema") {
+                    crate::validate_managed_schema(schema)?;
+                }
+            }
+        }
+        let client = &self.table.client;
+        submitted(
+            client.send(client.http.post(self.table.url()).json(body))?,
+            body,
+        )
+    }
+}
+
+#[test]
+fn arn_region() -> Result<()> {
+    let arn = parse_arn("arn:aws:s3tables:eu-west-1:123456789012:bucket/test")?;
+    assert_eq!(arn.region, "eu-west-1");
+    assert_eq!(arn.bucket, "test");
+    assert!(parse_arn("arn:aws:s3:::bucket/test").is_err());
+    assert!(parse_arn("arn:aws:s3tables::123456789012:bucket/test").is_err());
+    Ok(())
+}

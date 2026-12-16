@@ -1,0 +1,1365 @@
+// Copyright 2026 Postberg Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! TCP logical replication connection. SQL and COPY use a separate tokio-postgres session.
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use bytes::BufMut;
+use bytes::BytesMut;
+use exn::OptionExt;
+use exn::ResultExt;
+use exn::bail;
+use exn::ensure;
+use futures_util::TryStreamExt;
+use futures_util::pin_mut;
+use postgres_protocol::authentication::md5_hash;
+use postgres_protocol::authentication::sasl::ChannelBinding;
+use postgres_protocol::authentication::sasl::ScramSha256;
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::time::timeout;
+
+use super::*;
+
+#[derive(Deserialize, Clone)]
+pub struct Source {
+    pub sslmode: Option<SslMode>,
+    pub sslrootcert: Option<std::path::PathBuf>,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub database: String,
+    pub slot: String,
+    pub publication: String,
+    pub namespace: String,
+    pub table: Option<String>,
+    pub tables: Option<Vec<String>>,
+}
+
+fn identifier(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 63
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        PgError::new("expected simple lowercase identifier")
+    );
+    Ok(())
+}
+
+impl Source {
+    /// Open a TLS-aware SQL connection to the configured PostgreSQL source.
+    pub async fn connect_sql(&self, password: &str) -> Result<tokio_postgres::Client> {
+        let (client, connection) = tokio_postgres::Config::new()
+            .host(&self.host)
+            .port(self.port)
+            .dbname(&self.database)
+            .user(&self.user)
+            .password(password)
+            .application_name("postberg")
+            .ssl_mode(self.sslmode.unwrap_or_default().into())
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+                self.tls_config()?,
+            ))
+            .await
+            .or_raise(|| {
+                PgError::new(format!(
+                    "failed to connect SQL client to {}:{}/{}",
+                    self.host, self.port, self.database
+                ))
+            })?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(client)
+    }
+
+    /// Return the configured tables in snapshot order. Each needs a distinct destination.
+    pub fn table_names(&self) -> Result<Vec<String>> {
+        let names = match (&self.table, &self.tables) {
+            (Some(name), None) => std::slice::from_ref(name),
+            (None, Some(names)) if !names.is_empty() => names.as_slice(),
+            _ => bail!(PgError::new(
+                "set exactly one of source.table or non-empty source.tables"
+            )),
+        };
+        let mut seen = HashSet::new();
+        for name in names {
+            identifier(name)?;
+            ensure!(
+                seen.insert(name),
+                PgError::new(format!("duplicate source table {name}"))
+            );
+        }
+        Ok(names.to_vec())
+    }
+}
+
+pub const DEFAULT_MAX_WIRE_FRAME_BYTES: u32 = 64 << 20;
+// The same reader handles authentication, IDENTIFY_SYSTEM and the result of
+// CREATE_REPLICATION_SLOT, which arrives after the slot is already persistent.
+pub const MIN_WIRE_FRAME_BYTES: u32 = 64 << 10;
+pub fn validate_wire_limit(bytes: u32) -> Result<()> {
+    ensure!(
+        (MIN_WIRE_FRAME_BYTES..=1 << 30).contains(&bytes),
+        PgError::new("invalid max_wire_frame_bytes (expected 65536..=1073741824)")
+    );
+    Ok(())
+}
+
+pub struct PayloadReader {
+    input: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    limit: u32,
+    progress: Arc<AtomicU64>,
+    streamed: bool,
+}
+pub struct Feedback(Box<dyn tokio::io::AsyncWrite + Unpin + Send>);
+
+pub struct Lineage {
+    pub system_id: String,
+    pub timeline: u32,
+    pub database_oid: u32,
+    pub tables: std::collections::BTreeMap<String, u32>,
+    pub attributes: std::collections::BTreeMap<String, String>,
+    pub slot: Option<SlotObservation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlotObservation {
+    pub confirmed: u64,
+    pub restart: Option<u64>,
+    pub wal_status: Option<String>,
+    pub invalidation_reason: Option<String>,
+    pub safe_wal_size: Option<i64>,
+}
+impl SlotObservation {
+    pub fn validate(&self) -> Result<u64> {
+        // NULL safe_wal_size is normal with unlimited slot retention.
+        // Unreserved WAL can already be queued for removal.
+        ensure!(
+            matches!(self.wal_status.as_deref(), Some("reserved" | "extended"))
+                && self.invalidation_reason.is_none()
+                && self.restart.is_some_and(|lsn| lsn <= self.confirmed)
+                && self.safe_wal_size.is_none_or(|bytes| bytes > 0),
+            PgError::new(format!(
+                "replication slot invalid or required WAL unavailable: {self:?}"
+            ))
+        );
+        Ok(self.confirmed)
+    }
+}
+type Attributes = std::collections::BTreeMap<String, String>;
+pub struct Certification {
+    pub(crate) client: tokio_postgres::Client,
+    pub(crate) source: Source,
+    attributes: Attributes,
+}
+impl Certification {
+    pub fn sql_client(&self) -> &tokio_postgres::Client {
+        &self.client
+    }
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+    pub async fn verify(&self) -> Result<()> {
+        verify_contract(&self.client, &self.source, Some(&self.attributes)).await
+    }
+    pub async fn marker(&self) -> Result<(u64, Vec<u8>)> {
+        let token = uuid::Uuid::new_v4().to_string();
+        let row = self
+            .client
+            .query_one(
+                "SELECT pg_logical_emit_message(false,'postberg.idle',$1::text)::text",
+                &[&token],
+            )
+            .await
+            .or_raise(|| PgError::new("failed to emit postberg.idle logical message"))?;
+        Ok((parse_lsn(row.get(0))?, token.into_bytes()))
+    }
+}
+// Reserve the SQL driver's row buffers, table selection and parameter
+// encoding once for the lifetime of the writer. One row describes one
+// PostgreSQL relation (at most 1600 columns, 63-byte identifiers).
+pub fn contract_buffer_bytes(tables: usize) -> usize {
+    (8 << 20) + 1024 * tables
+}
+
+pub fn contract_entry_bytes(name: &str, evidence: &str) -> usize {
+    512 + 2 * name.len() + evidence.len()
+}
+
+async fn verify_contract(
+    client: &tokio_postgres::Client,
+    s: &Source,
+    expected: Option<&Attributes>,
+) -> Result<()> {
+    let mut prior = expected.map(|attrs| attrs.iter());
+    contract(client, s, |name, _, evidence| {
+        if let Some(rows) = &mut prior {
+            ensure!(
+                rows.next().is_some_and(|(k, v)| k == name && v == evidence),
+                PgError::new(
+                    "Mode B attribute or publication identity changed, resnapshot required"
+                )
+            );
+        }
+        Ok(())
+    })
+    .await?;
+    ensure!(
+        prior.is_none_or(|mut rows| rows.next().is_none()),
+        PgError::new("missing publication membership")
+    );
+    Ok(())
+}
+
+// Bind the physical catalog tuple versions too. ALTER ... SET followed
+// by restoration still replaces pg_publication or pg_publication_rel.
+// Schema-only memberships lack this per-relation proof and are gated.
+// PG15+ expands unrestricted attnames in the view. Check both the
+// effective projection and the nullable pg_publication_rel.prattrs.
+// to_jsonb keeps this query valid on PG14, before either column existed.
+async fn contract(
+    client: &tokio_postgres::Client,
+    s: &Source,
+    mut visit: impl FnMut(&str, u32, &str) -> Result<()>,
+) -> Result<()> {
+    let mut names = s.table_names()?;
+    names.sort_unstable();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+        [&s.publication, &s.namespace, &names];
+    let rows=client.query_raw("SELECT c.relname,c.oid,
+        p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate,
+        (to_jsonb(v)->>'rowfilter') IS NULL AND (to_jsonb(pr)->>'prqual') IS NULL,
+        (to_jsonb(pr)->>'prattrs') IS NULL AND ((to_jsonb(v)->>'attnames') IS NULL OR to_jsonb(v)->'attnames'=cols.names),
+        json_build_array(p.oid,p.xmin::text,p.ctid::text,pr.oid,pr.xmin::text,pr.ctid::text,
+            c.oid,c.relreplident,cols.attrs,pk.oid,i.indexrelid,i.indkey[0:i.indnkeyatts-1],
+            i.indclass,i.indcollation,i.indoption)::text,cols.supported,
+        COALESCE(i.indisvalid AND i.indisunique AND i.indimmediate AND NOT pk.condeferrable,false),
+        NOT c.relrowsecurity OR role.rolsuper OR role.rolbypassrls OR
+            (NOT c.relforcerowsecurity AND pg_has_role(c.relowner,'USAGE')),
+        c.relreplident IN ('d','f') AND c.relkind='r' AND NOT c.relispartition
+            AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid),
+        p.puballtables OR pr.oid IS NOT NULL
+        FROM pg_publication p JOIN pg_publication_tables v ON v.pubname=p.pubname
+        JOIN pg_namespace n ON n.nspname=v.schemaname
+        JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=v.tablename
+        LEFT JOIN pg_publication_rel pr ON pr.prpubid=p.oid AND pr.prrelid=c.oid
+        JOIN pg_roles role ON role.rolname=current_user
+        LEFT JOIN pg_index i ON i.indrelid=c.oid AND i.indisprimary
+        LEFT JOIN pg_constraint pk ON pk.conrelid=c.oid AND pk.contype='p' AND pk.conindid=i.indexrelid
+        CROSS JOIN LATERAL (SELECT jsonb_agg(a.attname ORDER BY a.attnum) names,
+          jsonb_agg(jsonb_build_array(a.attnum,a.attname,a.atttypid,a.atttypmod) ORDER BY a.attnum) attrs,
+          bool_and(a.attgenerated='') supported
+          FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) cols
+        WHERE p.pubname=$1 AND v.schemaname=$2 AND c.relname::text=ANY($3::text[])
+        ORDER BY c.relname::text COLLATE \"C\"",params).await
+        .or_raise(|| PgError::new("failed to query source publication contract"))?;
+    pin_mut!(rows);
+    let mut selected = names.iter();
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .or_raise(|| PgError::new("failed to stream source publication contract rows"))?
+    {
+        let name: &str = row
+            .try_get(0)
+            .or_raise(|| PgError::new("failed to decode contract table name"))?;
+        ensure!(
+            selected.next().is_some_and(|n| n == name),
+            PgError::new("missing or duplicate publication membership")
+        );
+        ensure!(
+            row.get::<_, bool>(2),
+            PgError::new("publication requires INSERT, UPDATE, DELETE and TRUNCATE")
+        );
+        ensure!(
+            row.get::<_, bool>(3),
+            PgError::new(format!("unsupported publication row filter for {name}"))
+        );
+        ensure!(
+            row.get::<_, bool>(4),
+            PgError::new(format!("unsupported publication column list for {name}"))
+        );
+        ensure!(
+            row.get::<_, bool>(6),
+            PgError::new(format!("unsupported generated column for {name}"))
+        );
+        ensure!(
+            row.get::<_, bool>(7),
+            PgError::new(format!(
+                "valid immediate non-deferrable primary key required for {name}"
+            ))
+        );
+        ensure!(
+            row.get::<_, bool>(8),
+            PgError::new(format!("RLS prevents complete visibility of {name}"))
+        );
+        ensure!(
+            row.get::<_, bool>(9),
+            PgError::new(format!("unsupported identity or relation scope for {name}"))
+        );
+        ensure!(
+            row.get::<_, bool>(10),
+            PgError::new("explicit table membership or FOR ALL TABLES required")
+        );
+        let evidence: &str = row
+            .try_get(5)
+            .or_raise(|| PgError::new(format!("failed to decode slot attributes for {name}")))?;
+        ensure!(
+            evidence.len() <= 1 << 20,
+            PgError::new(format!("oversized slot attributes for {name}"))
+        );
+        visit(name, row.get(1), evidence)?;
+    }
+    ensure!(
+        selected.next().is_none(),
+        PgError::new("missing publication membership")
+    );
+    Ok(())
+}
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Dropping a Client alone can leave its driver waiting for a blocked
+// query. Own the driver so cancellation always closes the guard socket.
+struct SnapshotGuard {
+    client: tokio_postgres::Client,
+    driver: tokio::task::AbortHandle,
+}
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Export and its pre-export relation locks travel together.
+pub struct LockedSnapshot {
+    export: (u64, String),
+    guard: SnapshotGuard,
+}
+impl LockedSnapshot {
+    pub fn lsn(&self) -> u64 {
+        self.export.0
+    }
+}
+
+pub struct Replication {
+    reader: PayloadReader,
+    feedback: Feedback,
+    pub source: Source,
+    streaming: bool,
+}
+pub fn lsn_text(lsn: u64) -> String {
+    format!("{:X}/{:X}", lsn >> 32, lsn as u32)
+}
+pub fn parse_lsn(s: &str) -> Result<u64> {
+    let (hi, lo) = s
+        .split_once('/')
+        .ok_or_raise(|| PgError::new("invalid LSN"))?;
+    let hi = u32::from_str_radix(hi, 16)
+        .or_raise(|| PgError::new(format!("invalid LSN high part in '{s}'")))?;
+    let lo = u32::from_str_radix(lo, 16)
+        .or_raise(|| PgError::new(format!("invalid LSN low part in '{s}'")))?;
+    Ok((hi as u64) << 32 | lo as u64)
+}
+impl Replication {
+    pub async fn connect(source: Source, password: &str) -> Result<Self> {
+        Self::connect_limited(source, password, DEFAULT_MAX_WIRE_FRAME_BYTES).await
+    }
+    pub async fn connect_limited(
+        source: Source,
+        password: &str,
+        max_wire_frame_bytes: u32,
+    ) -> Result<Self> {
+        validate_wire_limit(max_wire_frame_bytes)?;
+        source.table_names()?;
+        for id in [&source.slot, &source.publication, &source.namespace] {
+            identifier(id)?;
+        }
+        let (reader, writer) = tokio::io::split(source.connect_socket().await?);
+        let mut conn = Self {
+            reader: PayloadReader::new(reader, max_wire_frame_bytes)?,
+            feedback: Feedback::new(writer),
+            source,
+            streaming: false,
+        };
+        let s = &conn.source;
+        let mut startup = BytesMut::new();
+        startup.put_u32(196608);
+        startup.extend_from_slice(
+            format!(
+                "user\0{}\0database\0{}\0replication\0database\0client_encoding\0UTF8\0\0",
+                s.user, s.database
+            )
+            .as_bytes(),
+        );
+        conn.feedback.send(None, &startup).await?;
+        let mut sasl = None;
+        loop {
+            let (tag, b) = conn.reader.recv().await?;
+            match tag {
+                b'Z' => return Ok(conn),
+                b'R' => {
+                    let mut r = Reader(&b);
+                    let mut reply = BytesMut::new();
+                    match r.int()? {
+                        0 => continue,
+                        3 => {
+                            reply.extend_from_slice(password.as_bytes());
+                            reply.put_u8(0);
+                        }
+                        5 => {
+                            let salt = <[u8; 4]>::try_from(r.take(4)?)
+                                .or_raise(|| PgError::new("invalid MD5 salt length"))?;
+                            let hash =
+                                md5_hash(conn.source.user.as_bytes(), password.as_bytes(), salt);
+                            reply.extend_from_slice(hash.as_bytes());
+                            reply.put_u8(0);
+                        }
+                        10 => {
+                            let state = ScramSha256::new(
+                                password.as_bytes(),
+                                ChannelBinding::unsupported(),
+                            );
+                            reply.extend_from_slice(b"SCRAM-SHA-256\0");
+                            reply.put_u32(state.message().len() as u32);
+                            reply.extend_from_slice(state.message());
+                            sasl = Some(state);
+                        }
+                        11 => {
+                            let state = sasl
+                                .as_mut()
+                                .ok_or_raise(|| PgError::new("missing SCRAM"))?;
+                            state
+                                .update(r.0)
+                                .or_raise(|| PgError::new("SCRAM server challenge failed"))?;
+                            reply.extend_from_slice(state.message())
+                        }
+                        12 => {
+                            sasl.take()
+                                .ok_or_raise(|| PgError::new("missing SCRAM"))?
+                                .finish(r.0)
+                                .or_raise(|| {
+                                    PgError::new("SCRAM server final verification failed")
+                                })?;
+                            continue;
+                        }
+                        code => bail!(PgError::new(format!("unsupported authentication {code}"))),
+                    }
+                    conn.feedback.send(Some(b'p'), &reply).await?;
+                }
+                _ => {}
+            }
+        }
+    }
+    async fn sql(&self, password: &str) -> Result<tokio_postgres::Client> {
+        Ok(self.sql_connection(password).await?.0)
+    }
+    async fn sql_connection(
+        &self,
+        password: &str,
+    ) -> Result<(tokio_postgres::Client, tokio::task::AbortHandle)> {
+        let s = &self.source;
+        let (client, connection) = tokio_postgres::Config::new()
+            .host(&s.host)
+            .port(s.port)
+            .dbname(&s.database)
+            .user(&s.user)
+            .password(password)
+            .ssl_mode(s.sslmode.unwrap_or_default().into())
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+                s.tls_config()?,
+            ))
+            .await
+            .or_raise(|| {
+                PgError::new(format!(
+                    "failed to connect SQL session to {}:{}/{}",
+                    s.host, s.port, s.database
+                ))
+            })?;
+        Ok((client, tokio::spawn(connection).abort_handle()))
+    }
+    /// Keep the supplied credits through COPY and the last certification.
+    pub async fn lineage(
+        &mut self,
+        password: &str,
+        mut charge: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Lineage> {
+        self.feedback.send(Some(b'Q'), b"IDENTIFY_SYSTEM\0").await?;
+        let mut identity = None;
+        loop {
+            let (tag, b) = self.reader.recv().await?;
+            match tag {
+                b'D' => {
+                    let mut r = Reader(&b);
+                    r.short()?;
+                    let sysid = std::str::from_utf8(r.bytes()?)
+                        .or_raise(|| PgError::new("invalid UTF-8 in IDENTIFY_SYSTEM systemid"))?
+                        .to_owned();
+                    let timeline = std::str::from_utf8(r.bytes()?)
+                        .or_raise(|| PgError::new("invalid UTF-8 in IDENTIFY_SYSTEM timeline"))?
+                        .parse::<u32>()
+                        .or_raise(|| PgError::new("invalid IDENTIFY_SYSTEM timeline"))?;
+                    identity = Some((sysid, timeline));
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        let (system_id, timeline) =
+            identity.ok_or_raise(|| PgError::new("missing system identity"))?;
+        let s = &self.source;
+        let client = self.sql(password).await?;
+        let database_oid = client
+            .query_one(
+                "SELECT oid FROM pg_database WHERE datname=current_database()",
+                &[],
+            )
+            .await
+            .or_raise(|| PgError::new("failed to query database oid"))?
+            .get(0);
+        charge(contract_buffer_bytes(s.tables.as_ref().map_or(1, Vec::len)))?;
+        let mut tables = std::collections::BTreeMap::new();
+        let mut attributes = Attributes::new();
+        contract(&client, s, |name, oid, evidence| {
+            // Both BTreeMap entries and their keys, plus the owned evidence.
+            charge(contract_entry_bytes(name, evidence))?;
+            tables.insert(name.to_owned(), oid);
+            attributes.insert(name.to_owned(), evidence.to_owned());
+            Ok(())
+        })
+        .await?;
+        // PG14-16 do not expose invalidation_reason. Missing columns
+        // are NULL through to_jsonb, while wal_status is always required.
+        let slot = if let Some(row) = client
+            .query_opt(
+                "SELECT active, plugin, database, confirmed_flush_lsn::text,
+             restart_lsn::text, wal_status, to_jsonb(s)->>'invalidation_reason', safe_wal_size
+             FROM pg_replication_slots s WHERE slot_name=$1",
+                &[&s.slot],
+            )
+            .await
+            .or_raise(|| PgError::new(format!("failed to inspect replication slot '{}'", s.slot)))?
+        {
+            let plugin: String = row
+                .try_get(1)
+                .or_raise(|| PgError::new("failed to decode slot plugin"))?;
+            let database: String = row
+                .try_get(2)
+                .or_raise(|| PgError::new("failed to decode slot database"))?;
+            ensure!(
+                !row.get::<_, bool>(0) && plugin == "pgoutput" && database == s.database,
+                PgError::new("active or incompatible slot")
+            );
+            let observed = SlotObservation {
+                confirmed: parse_lsn(
+                    row.get::<_, Option<&str>>(3)
+                        .ok_or_raise(|| PgError::new("missing slot confirmation"))?,
+                )?,
+                restart: row.get::<_, Option<&str>>(4).map(parse_lsn).transpose()?,
+                wal_status: row.get(5),
+                invalidation_reason: row.get(6),
+                safe_wal_size: row.get(7),
+            };
+            observed.validate()?;
+            Some(observed)
+        } else {
+            None
+        };
+        Ok(Lineage {
+            system_id,
+            timeline,
+            database_oid,
+            tables,
+            slot,
+            attributes,
+        })
+    }
+    pub async fn certification(
+        &self,
+        password: &str,
+        attributes: Attributes,
+    ) -> Result<Certification> {
+        let cert = Certification {
+            source: self.source.clone(),
+            client: self.sql(password).await?,
+            attributes,
+        };
+        cert.verify().await?;
+        Ok(cert)
+    }
+    // Import must be the first snapshot-taking operation on the COPY
+    // connection. Hold ACCESS SHARE in a separate read-only transaction
+    // (no assigned XID for logical slot creation to wait on).
+    async fn protect_snapshot(&self, password: &str) -> Result<SnapshotGuard> {
+        timeout(BOOTSTRAP_TIMEOUT, async {
+            let (client, driver) = self.sql_connection(password).await?;
+            let guard = SnapshotGuard { client, driver };
+            guard
+                .client
+                .batch_execute("BEGIN READ ONLY; SET LOCAL lock_timeout = '8s'")
+                .await
+                .or_raise(|| PgError::new("failed to start snapshot guard transaction"))?;
+            // table_names validates the entire set before we send any LOCK.
+            identifier(&self.source.namespace)?;
+            let relations = self
+                .source
+                .table_names()?
+                .iter()
+                .map(|name| format!(r#""{}"."{name}""#, self.source.namespace))
+                .collect::<Vec<_>>()
+                .join(", ");
+            guard
+                .client
+                .batch_execute(&format!("LOCK TABLE {relations} IN ACCESS SHARE MODE"))
+                .await
+                .or_raise(|| PgError::new("failed to acquire snapshot guard ACCESS SHARE lock"))?;
+            Ok(guard)
+        })
+        .await
+        .or_raise(|| PgError::new("snapshot guard acquisition timed out"))?
+    }
+    pub async fn create_owned_slot(&mut self, password: &str) -> Result<LockedSnapshot> {
+        self.guarded_export(password, &self.source.slot.clone())
+            .await
+    }
+    async fn guarded_export(&mut self, password: &str, spec: &str) -> Result<LockedSnapshot> {
+        let guard = self.protect_snapshot(password).await?;
+        let result = timeout(BOOTSTRAP_TIMEOUT, self.export_slot(spec))
+            .await
+            .or_raise(|| PgError::new("snapshot slot export timed out"))
+            .and_then(|r| r);
+        match result {
+            Ok(export) => Ok(LockedSnapshot { export, guard }),
+            Err(error) => {
+                // Release the guard before returning even if the export
+                // backend is waiting on the very XID blocked by our locks.
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    guard.client.batch_execute("ROLLBACK"),
+                )
+                .await;
+                Err(error)
+            }
+        }
+    }
+    async fn export_slot(&mut self, spec: &str) -> Result<(u64, String)> {
+        // Cancel XID lock waits server-side before the application deadline.
+        // Closing a socket alone may leave CREATE running until the XID ends.
+        self.feedback
+            .send(Some(b'Q'), b"SET lock_timeout = '8s'\0")
+            .await?;
+        while self.reader.recv().await?.0 != b'Z' {}
+        let q = format!("CREATE_REPLICATION_SLOT {spec} LOGICAL pgoutput EXPORT_SNAPSHOT\0");
+        self.feedback.send(Some(b'Q'), q.as_bytes()).await?;
+        let mut slot = None;
+        loop {
+            let (tag, b) = self.reader.recv().await?;
+            match tag {
+                b'D' => {
+                    let mut r = Reader(&b);
+                    r.short()?;
+                    r.bytes()?;
+                    let lsn =
+                        parse_lsn(std::str::from_utf8(r.bytes()?).or_raise(|| {
+                            PgError::new("invalid UTF-8 in slot consistent_point")
+                        })?)?;
+                    let snapshot_id = std::str::from_utf8(r.bytes()?)
+                        .or_raise(|| PgError::new("invalid UTF-8 in exported snapshot id"))?
+                        .to_owned();
+                    slot = Some((lsn, snapshot_id));
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        let (lsn, id) = slot.ok_or_raise(|| PgError::new("no exported snapshot"))?;
+        ensure!(
+            id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+            PgError::new("invalid snapshot id")
+        );
+        Ok((lsn, id))
+    }
+    pub async fn snapshot(&mut self, password: &str) -> Result<(u64, Relation, Vec<PgTuple>)> {
+        ensure!(
+            self.source.table_names()?.len() == 1,
+            PgError::new("snapshot requires one table")
+        );
+        let (lsn, tables) = self.snapshot_tables(password).await?;
+        let (rel, rows) = tables
+            .into_iter()
+            .next()
+            .ok_or_raise(|| PgError::new("missing snapshot"))?;
+        Ok((lsn, rel, rows))
+    }
+
+    /// Import one slot snapshot into one SQL transaction for the entire publication subset.
+    pub async fn snapshot_tables(
+        &mut self,
+        password: &str,
+    ) -> Result<(u64, Vec<(Relation, Vec<PgTuple>)>)> {
+        self.copy_snapshot(password, None, &self.source.table_names()?, None)
+            .await
+    }
+    pub async fn copy_snapshot(
+        &mut self,
+        password: &str,
+        owned: Option<LockedSnapshot>,
+        names: &[String],
+        expected: Option<&Attributes>,
+    ) -> Result<(u64, Vec<(Relation, Vec<PgTuple>)>)> {
+        let (lsn, tables) = self
+            .copy_snapshot_admitted(password, owned, names, expected, |_| Ok(()))
+            .await?;
+        Ok((
+            lsn,
+            tables
+                .into_iter()
+                .map(|(rel, rows, ())| (rel, rows))
+                .collect(),
+        ))
+    }
+
+    /// Keep a separate reservation for each decoded table until its rows
+    /// are consumed, without extending the SQL transaction into publication.
+    pub async fn copy_snapshot_admitted<T>(
+        &mut self,
+        password: &str,
+        owned: Option<LockedSnapshot>,
+        names: &[String],
+        expected: Option<&Attributes>,
+        reserve: impl Fn(usize) -> Result<T>,
+    ) -> Result<(u64, Vec<(Relation, Vec<PgTuple>, T)>)> {
+        let s = &self.source;
+        let client = self.sql(password).await?;
+        let exists = client
+            .query_opt(
+                "SELECT active, plugin, database FROM pg_replication_slots WHERE slot_name=$1",
+                &[&s.slot],
+            )
+            .await
+            .or_raise(|| PgError::new(format!("failed to query replication slot '{}'", s.slot)))?;
+        // An interrupted bootstrap can leave a persistent slot without an Iceberg
+        // head. Export a fresh consistent point without dropping or rewinding it.
+        let persistent_export = owned.is_some() || exists.is_none();
+        let mut temporary;
+        let LockedSnapshot {
+            export: (lsn, id),
+            guard,
+        } = if let Some(snapshot) = owned {
+            snapshot
+        } else if let Some(row) = exists {
+            let plugin: String = row
+                .try_get(1)
+                .or_raise(|| PgError::new("failed to decode slot plugin"))?;
+            let database: String = row
+                .try_get(2)
+                .or_raise(|| PgError::new("failed to decode slot database"))?;
+            ensure!(
+                !row.get::<_, bool>(0) && plugin == "pgoutput" && database == s.database,
+                PgError::new("incompatible or active replication slot")
+            );
+            temporary = Self::connect_limited(s.clone(), password, self.reader.limit).await?;
+            temporary
+                .guarded_export(
+                    password,
+                    &format!("postberg_{} TEMPORARY", uuid::Uuid::new_v4().simple()),
+                )
+                .await?
+        } else {
+            self.create_owned_slot(password).await?
+        };
+        client
+            .batch_execute(&format!(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{id}'"
+            ))
+            .await
+            .or_raise(|| PgError::new("failed to import exported snapshot"))?;
+        let s = &self.source;
+        client
+            .batch_execute("SET LOCAL row_security = off")
+            .await
+            .or_raise(|| PgError::new("failed to disable row_security for COPY"))?;
+        for name in names {
+            identifier(name)?;
+            client
+                .batch_execute(&format!(
+                    "LOCK TABLE \"{}\".\"{}\" IN ACCESS SHARE MODE NOWAIT",
+                    s.namespace, name
+                ))
+                .await
+                .or_raise(|| {
+                    PgError::new(format!(
+                        "failed to lock table \"{}\".\"{name}\" before COPY",
+                        s.namespace
+                    ))
+                })?;
+        }
+        verify_contract(&client, s, expected)
+            .await
+            .or_raise(|| PgError::new("source contract changed before COPY"))?;
+        let mut tables = Vec::with_capacity(names.len());
+        let mut budget = 128usize << 20;
+        for name in names {
+            // CopyData, binary field scratch and decoded rows can coexist.
+            // Only the rows (including tuple overhead) survive this COPY.
+            let before = budget;
+            let copy = reserve(3 * before)?;
+            let (schema, rows) = self.copy_table(&client, name.clone(), &mut budget).await?;
+            drop(copy);
+            tables.push((schema, rows, reserve(before - budget)?));
+        }
+        // Fail closed if the guard connection died during the handoff.
+        guard
+            .client
+            .batch_execute("COMMIT")
+            .await
+            .or_raise(|| PgError::new("failed to commit snapshot guard transaction"))?;
+        client
+            .batch_execute("COMMIT")
+            .await
+            .or_raise(|| PgError::new("failed to commit COPY transaction"))?;
+        if persistent_export {
+            // The next replication command ends the exported snapshot.
+            // Restore session defaults before logical decoding starts.
+            self.feedback
+                .send(Some(b'Q'), b"RESET lock_timeout\0")
+                .await?;
+            while self.reader.recv().await?.0 != b'Z' {}
+        }
+        Ok((lsn, tables))
+    }
+
+    async fn copy_table(
+        &self,
+        client: &tokio_postgres::Client,
+        name: String,
+        budget: &mut usize,
+    ) -> Result<(Relation, Vec<PgTuple>)> {
+        let s = &self.source;
+        let table = format!("\"{}\".\"{}\"", s.namespace, name);
+        let cols=client.query("SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod,
+          EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
+          FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",&[&table]).await
+          .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
+        let rel = Relation {
+            id: cols
+                .first()
+                .ok_or_raise(|| PgError::new("missing source table"))?
+                .get(0),
+            namespace: s.namespace.clone(),
+            name,
+            identity: b'd',
+            columns: cols
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Column {
+                    name: r.get(1),
+                    oid: r.get(2),
+                    typmod: r.get(3),
+                    key: r.get(4),
+                    id: i as i32 + 1,
+                })
+                .collect(),
+        };
+        ensure!(
+            rel.columns.iter().any(|c| c.key),
+            PgError::new("primary key required")
+        );
+        // Size the exact binary representation on the server under the
+        // same snapshot and relation lock, before the driver can buffer
+        // CopyData. record_send includes an extra type OID per column.
+        let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
+        let framing = 2 + 4 * rel.columns.len();
+        let query = format!(
+            "SELECT coalesce(sum(n),0)::bigint + count(*) * ({overhead} - {framing}), coalesce(max(n),0)
+             FROM (SELECT octet_length(pg_catalog.record_send(t.*)) AS n FROM ONLY {table} t) sizes"
+        );
+        let sizes = client
+            .query_one(&query, &[])
+            .await
+            .or_raise(|| PgError::new(format!("failed to estimate COPY size for {table}")))?;
+        let total = usize::try_from(sizes.get::<_, i64>(0))
+            .or_raise(|| PgError::new("negative or overflowing COPY total size"))?;
+        let largest = usize::try_from(sizes.get::<_, i32>(1))
+            .or_raise(|| PgError::new("negative or overflowing COPY row size"))?;
+        // record_send uses an i32 field count and an OID per field.
+        // COPY uses an i16 count, no OIDs, a 19-byte initial header and
+        // a separate trailer. Backend lengths include their own four bytes.
+        let row = largest.saturating_sub(framing);
+        ensure!(
+            4 + 19 + row <= self.reader.limit as usize,
+            PgError::new("initial COPY exceeds pre-allocation limit (max_wire_frame_bytes)")
+        );
+        ensure!(
+            total + 21 <= *budget,
+            PgError::new("initial COPY exceeds pre-allocation limit (128 MiB decoded budget)")
+        );
+        let stream = client
+            .copy_out(&*format!("COPY {table} TO STDOUT (FORMAT binary)"))
+            .await
+            .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
+        pin_mut!(stream);
+        let mut rows = Vec::new();
+        let mut header = true;
+        let mut done = false;
+        // COPY OUT returns one CopyData per row, with header/trailer bytes
+        // attached to the first/last message or in their own message.
+        while let Some(chunk) = stream
+            .try_next()
+            .await
+            .or_raise(|| PgError::new(format!("failed reading binary COPY stream for {table}")))?
+        {
+            ensure!(
+                chunk.len() + 4 <= self.reader.limit as usize,
+                PgError::new("COPY exceeds max_wire_frame_bytes")
+            );
+            *budget = budget
+                .checked_sub(chunk.len())
+                .ok_or_raise(|| PgError::new("initial COPY exceeds 128 MiB admission limit"))?;
+            let mut r = Reader(&chunk);
+            if header {
+                copy_header(&mut r)?;
+                header = false;
+            }
+            while !r.0.is_empty() {
+                ensure!(!done, PgError::new("COPY trailing data"));
+                match copy_row(&rel, &mut r)? {
+                    Some(row) => {
+                        *budget = budget.checked_sub(overhead).ok_or_raise(|| {
+                            PgError::new("initial COPY exceeds 128 MiB admission limit")
+                        })?;
+                        rows.push(row);
+                    }
+                    None => done = true,
+                }
+            }
+        }
+        ensure!(done, PgError::new("truncated COPY"));
+        Ok((rel, rows))
+    }
+    pub async fn start(&mut self, lsn: u64) -> Result<()> {
+        let q = format!(
+            "START_REPLICATION SLOT {} LOGICAL {} (proto_version '2', publication_names '{}', binary 'true', streaming 'on', messages 'true')\0",
+            self.source.slot,
+            lsn_text(lsn),
+            self.source.publication
+        );
+        self.feedback.send(Some(b'Q'), q.as_bytes()).await?;
+        loop {
+            match self.reader.recv().await?.0 {
+                b'W' => return Ok(()),
+                b'N' => continue,
+                t => bail!(PgError::new(format!("expected CopyBoth, got {t}"))),
+            }
+        }
+    }
+    /// Transfer the writer to an independent heartbeat task after START_REPLICATION.
+    pub fn into_split(self) -> (PayloadReader, Feedback) {
+        (self.reader, self.feedback)
+    }
+
+    /// Allow feedback during a pending read, including while waiting for the rest of a frame.
+    pub fn split(&mut self) -> (&mut PayloadReader, &mut Feedback) {
+        (&mut self.reader, &mut self.feedback)
+    }
+
+    pub async fn acknowledge(&mut self, lsn: u64) -> Result<()> {
+        self.feedback.acknowledge(lsn).await
+    }
+    pub async fn next_frame(&mut self, durable: u64) -> Result<Frame> {
+        let data = self.next_payload(durable).await?;
+        let frame = decode(&data, self.streaming)?;
+        match frame.event {
+            Event::StreamStart { .. } => self.streaming = true,
+            Event::StreamStop => self.streaming = false,
+            _ => {}
+        }
+        Ok(frame)
+    }
+    pub async fn next_payload(&mut self, durable: u64) -> Result<bytes::Bytes> {
+        loop {
+            if let Some(payload) = self.reader.next_payload().await? {
+                return Ok(payload);
+            }
+            self.acknowledge(durable).await?;
+        }
+    }
+}
+
+impl Feedback {
+    pub fn new(output: impl tokio::io::AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self(Box::new(output))
+    }
+    async fn send(&mut self, tag: Option<u8>, b: &[u8]) -> Result<()> {
+        let mut msg = BytesMut::new();
+        if let Some(t) = tag {
+            msg.put_u8(t)
+        }
+        let len = u32::try_from(b.len() + 4)
+            .or_raise(|| PgError::new("replication message length exceeds u32"))?;
+        msg.put_u32(len);
+        msg.extend_from_slice(b);
+        self.0
+            .write_all(&msg)
+            .await
+            .or_raise(|| PgError::new("failed writing PostgreSQL replication message"))?;
+        Ok(())
+    }
+    /// Never acknowledge a keepalive's walEnd. Only acknowledge a durable commit.
+    pub async fn acknowledge(&mut self, lsn: u64) -> Result<()> {
+        let mut b = BytesMut::new();
+        b.put_u8(b'r');
+        for _ in 0..3 {
+            b.put_u64(lsn)
+        }
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .or_raise(|| PgError::new("system clock precedes Unix epoch"))?;
+        b.put_i64(elapsed.as_micros() as i64 - 946684800000000);
+        b.put_u8(0);
+        self.send(Some(b'd'), &b).await?;
+        self.0
+            .flush()
+            .await
+            .or_raise(|| PgError::new("failed flushing PostgreSQL replication status"))?;
+        Ok(())
+    }
+}
+
+impl PayloadReader {
+    pub fn new(
+        input: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        limit: u32,
+    ) -> Result<Self> {
+        validate_wire_limit(limit)?;
+        Ok(Self {
+            input: Box::new(input),
+            limit,
+            progress: Arc::default(),
+            streamed: false,
+        })
+    }
+
+    /// Bytes received in transaction frames, observable during a pinned read.
+    pub fn progress(&self) -> Arc<AtomicU64> {
+        self.progress.clone()
+    }
+
+    async fn recv(&mut self) -> Result<(u8, Vec<u8>)> {
+        let tag = self
+            .input
+            .read_u8()
+            .await
+            .or_raise(|| PgError::new("failed reading PostgreSQL backend frame tag"))?;
+        let len = self
+            .input
+            .read_u32()
+            .await
+            .or_raise(|| PgError::new("failed reading PostgreSQL backend frame length"))?;
+        ensure!(
+            (4..=self.limit).contains(&len),
+            PgError::new(format!(
+                "backend length {len} outside max_wire_frame_bytes {}",
+                self.limit
+            ))
+        );
+        let mut b = vec![0; len as usize - 4];
+        let mut filled = 0;
+        let mut counted = 0;
+        while filled < b.len() {
+            let n = self
+                .input
+                .read(&mut b[filled..])
+                .await
+                .or_raise(|| PgError::new("failed reading PostgreSQL backend frame body"))?;
+            ensure!(n > 0, PgError::new("unexpected EOF in backend frame"));
+            filled += n;
+            // XLogData has a 25-byte envelope. Wait for the pgoutput tag
+            // (and Message flags) so notices, keepalives and unrelated
+            // nontransactional logical messages cannot extend the deadline.
+            if tag == b'd'
+                && filled > 25
+                && b[0] == b'w'
+                && (b[25] != b'M' || self.streamed || (filled > 26 && b[26] & 1 != 0))
+            {
+                self.progress
+                    .fetch_add((filled - counted) as u64, Ordering::Relaxed);
+                counted = filled;
+            }
+        }
+        ensure!(
+            tag != b'E',
+            PgError::new(format!(
+                "PostgreSQL: {}",
+                String::from_utf8_lossy(&b).replace('\0', " ")
+            ))
+        );
+        Ok((tag, b))
+    }
+
+    /// A reply-requesting keepalive returns None so the caller can send its latest
+    /// durable LSN. Keep this future pinned across timeouts to preserve partial reads.
+    pub async fn next_payload(&mut self) -> Result<Option<bytes::Bytes>> {
+        loop {
+            let (tag, b) = self.recv().await?;
+            if tag == b'N' {
+                continue;
+            }
+            ensure!(tag == b'd', PgError::new("replication ended"));
+            let mut r = Reader(&b);
+            match r.byte()? {
+                b'k' => {
+                    r.take(16)?;
+                    if r.byte()? != 0 {
+                        return Ok(None);
+                    }
+                }
+                b'w' => {
+                    r.take(24)?;
+                    match r.0.first() {
+                        Some(b'S') => self.streamed = true,
+                        Some(b'E') => self.streamed = false,
+                        _ => {}
+                    }
+                    return Ok(Some(bytes::Bytes::from(b).slice(25..)));
+                }
+                other => bail!(PgError::new(format!("bad replication message {other}"))),
+            }
+        }
+    }
+}
+fn copy_header(r: &mut Reader<'_>) -> Result<()> {
+    ensure!(
+        r.take(11)? == b"PGCOPY\n\xff\r\n\0" && r.int()? >> 16 == 0,
+        PgError::new("invalid COPY header")
+    );
+    r.bytes()?;
+    Ok(())
+}
+fn copy_row(rel: &Relation, r: &mut Reader<'_>) -> Result<Option<PgTuple>> {
+    let n = r.short()?;
+    if n == u16::MAX {
+        return Ok(None);
+    }
+    ensure!(
+        n as usize == rel.columns.len(),
+        PgError::new("COPY schema mismatch")
+    );
+    let mut row = Vec::with_capacity(n as usize);
+    for c in &rel.columns {
+        let size = r.int()?;
+        row.push(if size == u32::MAX {
+            PgValue::Null
+        } else {
+            c.value(&Datum::Binary(r.take(size as usize)?.into()))?
+        });
+    }
+    Ok(Some(row))
+}
+pub fn copy_binary(rel: &Relation, data: &[u8]) -> Result<Vec<PgTuple>> {
+    let mut r = Reader(data);
+    copy_header(&mut r)?;
+    let mut rows = vec![];
+    while let Some(row) = copy_row(rel, &mut r)? {
+        rows.push(row)
+    }
+    ensure!(r.0.is_empty(), PgError::new("COPY trailing data"));
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_names_require_one_valid_selection() -> Result<()> {
+        let mut source = Source {
+            sslmode: None,
+            sslrootcert: None,
+            host: "localhost".into(),
+            port: 5432,
+            user: "postgres".into(),
+            database: "postgres".into(),
+            slot: "slot".into(),
+            publication: "pub".into(),
+            namespace: "public".into(),
+            table: Some("items".into()),
+            tables: None,
+        };
+        assert_eq!(source.table_names()?, ["items"]);
+        source.tables = Some(vec!["orders".into(), "item_2".into()]);
+        assert!(source.table_names().is_err());
+        source.table = None;
+        assert_eq!(source.table_names()?, ["orders", "item_2"]);
+        for invalid in [
+            vec![],
+            vec!["items", "items"],
+            vec!["items", "Bad"],
+            vec![""],
+            vec!["a.b"],
+        ] {
+            source.tables = Some(invalid.into_iter().map(String::from).collect());
+            assert!(source.table_names().is_err());
+        }
+        source.tables = None;
+        assert!(source.table_names().is_err());
+        source.table = Some("a".repeat(64));
+        assert!(source.table_names().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_oversize_header_before_body() -> Result<()> {
+        tokio::runtime::Runtime::new()
+            .or_raise(|| PgError::new("runtime init"))?
+            .block_on(async {
+                let (socket, mut server) = tokio::io::duplex(8);
+                let (read, _) = tokio::io::split(Box::new(socket) as Box<dyn tls::Socket>);
+                let mut reader = PayloadReader::new(read, MIN_WIRE_FRAME_BYTES)?;
+                server
+                    .write_all(b"d\x40\0\0\0")
+                    .await
+                    .or_raise(|| PgError::new("write header"))?;
+                let error = tokio::time::timeout(std::time::Duration::from_secs(1), reader.recv())
+                    .await
+                    .or_raise(|| PgError::new("recv timeout"))?
+                    .unwrap_err();
+                assert!(error.to_string().contains("max_wire_frame_bytes"));
+                Ok(())
+            })
+    }
+    #[test]
+    fn idle_feedback_preserves_partial_frame() -> Result<()> {
+        tokio::runtime::Runtime::new()
+            .or_raise(|| PgError::new("runtime init"))?
+            .block_on(async {
+                let (socket, mut server) = tokio::io::duplex(128);
+                let socket: Box<dyn tls::Socket> = Box::new(socket);
+                let (read, write) = tokio::io::split(socket);
+                let mut reader = PayloadReader::new(read, DEFAULT_MAX_WIRE_FRAME_BYTES)?;
+                let mut feedback = Feedback::new(write);
+                server
+                    .write_all(b"d\0\0\0\x1ew")
+                    .await
+                    .or_raise(|| PgError::new("write partial"))?;
+                let mut next = std::pin::pin!(reader.next_payload());
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(1), &mut next)
+                        .await
+                        .is_err()
+                );
+                feedback.acknowledge(42).await?;
+                let mut ack = [0; 39];
+                server
+                    .read_exact(&mut ack)
+                    .await
+                    .or_raise(|| PgError::new("read ack"))?;
+                assert_eq!(&ack[..6], b"d\0\0\0\x26r");
+                for pos in [6, 14, 22] {
+                    assert_eq!(&ack[pos..pos + 8], &42u64.to_be_bytes());
+                }
+                server
+                    .write_all(&[0; 24])
+                    .await
+                    .or_raise(|| PgError::new("write envelope"))?;
+                server
+                    .write_all(b"E")
+                    .await
+                    .or_raise(|| PgError::new("write payload"))?;
+                assert_eq!(next.await?.unwrap().as_ref(), b"E");
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn io_errors_preserved_in_exn_frame_tree() -> Result<()> {
+        tokio::runtime::Runtime::new()
+            .or_raise(|| PgError::new("runtime init"))?
+            .block_on(async {
+                let (socket, server) = tokio::io::duplex(8);
+                drop(server);
+                let mut reader = PayloadReader::new(socket, MIN_WIRE_FRAME_BYTES)?;
+                let err = reader.recv().await.unwrap_err();
+                assert!(
+                    err.frame()
+                        .children()
+                        .iter()
+                        .any(|child| child.error().is::<std::io::Error>()),
+                    "expected underlying std::io::Error frame, got: {err:?}"
+                );
+                Ok(())
+            })
+    }
+}
+
+#[test]
+fn slot_must_retain_required_wal() -> Result<()> {
+    let mut slot = SlotObservation {
+        confirmed: 10,
+        restart: Some(9),
+        wal_status: Some("reserved".into()),
+        invalidation_reason: None,
+        safe_wal_size: None,
+    };
+    assert_eq!(slot.validate()?, 10);
+    slot.wal_status = Some("extended".into());
+    slot.safe_wal_size = Some(1);
+    assert_eq!(slot.validate()?, 10);
+    for bad in [
+        SlotObservation {
+            restart: None,
+            ..slot.clone()
+        },
+        SlotObservation {
+            restart: Some(11),
+            ..slot.clone()
+        },
+        SlotObservation {
+            wal_status: None,
+            ..slot.clone()
+        },
+        SlotObservation {
+            wal_status: Some("lost".into()),
+            ..slot.clone()
+        },
+        SlotObservation {
+            wal_status: Some("unreserved".into()),
+            ..slot.clone()
+        },
+        SlotObservation {
+            invalidation_reason: Some("wal_removed".into()),
+            ..slot.clone()
+        },
+        SlotObservation {
+            safe_wal_size: Some(0),
+            ..slot.clone()
+        },
+        SlotObservation {
+            safe_wal_size: Some(-1),
+            ..slot
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    Ok(())
+}
