@@ -5,7 +5,7 @@ Thank you for your interest in contributing to Postberg!
 ## Development Prerequisites
 
 - Rust toolchain (Edition 2024, MSRV `1.98`; `stable` for builds/tests, `nightly` for `rustfmt`)
-- See [AGENTS.md](AGENTS.md) for architecture boundaries, crate conventions, and anti-drift rules.
+- See [README.md](README.md) for usage, [docs/](docs/) for architecture RFCs, and [AGENTS.md](AGENTS.md) for architecture boundaries, crate conventions, and anti-drift rules.
 - Optional for local lint parity with CI:
   - `taplo-cli` (`taplo format --check`)
   - `hawkeye` (`hawkeye check` for Apache-2.0 license headers)
