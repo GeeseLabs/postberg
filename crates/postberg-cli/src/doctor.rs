@@ -104,10 +104,6 @@ impl fmt::Display for DoctorReport {
 fn validate(config: &Config) -> Result<String> {
     config.validate_destination()?;
     ensure!(
-        config.remote.is_none() || config.s3_tables.is_none(),
-        CliError::new("conflicting destinations")
-    );
-    ensure!(
         matches!(config.version(), 2 | 3),
         CliError::new("unsupported Iceberg version")
     );
@@ -133,8 +129,9 @@ fn validate(config: &Config) -> Result<String> {
     );
     config.index_budget(tables.len())?;
     Ok(format!(
-        "{} table(s), Iceberg v{}",
+        "{} table(s), destination={}, Iceberg v{}",
         tables.len(),
+        config.destination_kind().as_str(),
         config.version()
     ))
 }
@@ -197,7 +194,22 @@ fn check_spool(path: &Path, config: &Config, space: Space) -> Result<()> {
     // Exercise the real admission predicate on a disposable in-memory quota.
     let mut quota =
         SpoolQuota::new(path, config.spool_limits(), config.allow_tmp_spool()).map_err(from_exn)?;
-    quota.reserve_at(1, 1, 1, None, space).map_err(failure)
+    quota.reserve_at(1, 1, 1, None, space).map_err(failure)?;
+    ensure!(
+        space.bytes == 0 || u128::from(space.free_bytes) * 100 >= u128::from(space.bytes) * 10,
+        CliError::new(format!(
+            "spool volume has {:.1}% free space (< 10% RED admission threshold); free disk space or move sync.spool_dir",
+            (space.free_bytes as f64 / space.bytes.max(1) as f64) * 100.0
+        ))
+    );
+    ensure!(
+        space.inodes == 0 || u128::from(space.free_inodes) * 100 >= u128::from(space.inodes) * 10,
+        CliError::new(format!(
+            "spool volume has {:.1}% free inodes (< 10% RED admission threshold); free inodes or move sync.spool_dir",
+            (space.free_inodes as f64 / space.inodes.max(1) as f64) * 100.0
+        ))
+    );
+    Ok(())
 }
 
 fn memory_limit() -> Option<u64> {
@@ -388,12 +400,44 @@ async fn postgres(source: &Source, report: &mut DoctorReport) -> Result<()> {
                     .iceberg_type()
                     .map_err(from_exn)?;
                 }
-                Ok(format!(
-                    "PK and {} column types compatible",
-                    info.all_columns.len()
-                ))
+                if info.validated.is_partitioned_root {
+                    Ok(format!(
+                        "partitioned root ({} leaf partition(s), publish_via_partition_root=true), PK and {} column types compatible",
+                        info.validated.leaf_oids.len(),
+                        info.all_columns.len()
+                    ))
+                } else {
+                    Ok(format!(
+                        "PK and {} column types compatible",
+                        info.all_columns.len()
+                    ))
+                }
             });
-        report.check(&format!("{}.{}",source.namespace,name),result,"Check publication coverage, SELECT and marker privileges, primary key and column types.");
+        match result {
+            Ok(detail) => report.push(
+                &format!("{}.{}", source.namespace, name),
+                CheckStatus::Pass,
+                detail,
+                "",
+            ),
+            Err(err) => {
+                let text = err.to_string();
+                let (detail, fix) = match text.split_once(". Fix: ") {
+                    Some((d, f)) => (d.to_owned(), f.to_owned()),
+                    None => (
+                        text,
+                        "Check publication coverage, SELECT and marker privileges, primary key and column types."
+                            .to_owned(),
+                    ),
+                };
+                report.push(
+                    &format!("{}.{}", source.namespace, name),
+                    CheckStatus::Fail,
+                    detail,
+                    &fix,
+                );
+            }
+        }
     }
     Ok(())
 }

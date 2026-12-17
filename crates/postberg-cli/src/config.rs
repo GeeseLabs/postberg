@@ -15,11 +15,6 @@
 //! Declarative 3-section Postberg configuration (`[source]`, `[destination]`, `[sync]`, plus
 //! `[advanced]`) with full backwards compatibility for legacy flat TOML files.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into main.rs during integration")
-)]
-
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -48,7 +43,8 @@ pub const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9108";
 const DEFAULT_PG_PORT: u16 = 5432;
 const DEFAULT_PG_NAMESPACE: &str = "public";
 
-/// Destination catalog backend selected by `[destination]`, `[remote]`, or `[s3_tables]`.
+/// Destination catalog backend selected by `[destination]`, `[remote]`, `[s3_tables]`, or
+/// `[iceberg_s3]`.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum DestinationKind {
     #[serde(rename = "local")]
@@ -57,6 +53,13 @@ pub enum DestinationKind {
     Rest,
     #[serde(rename = "s3-tables", alias = "s3_tables")]
     S3Tables,
+    #[serde(
+        rename = "iceberg-s3",
+        alias = "iceberg_s3",
+        alias = "s3-cas",
+        alias = "s3_cas"
+    )]
+    IcebergS3,
 }
 
 impl DestinationKind {
@@ -66,8 +69,22 @@ impl DestinationKind {
             Self::Local => "local",
             Self::Rest => "rest",
             Self::S3Tables => "s3-tables",
+            Self::IcebergS3 => "iceberg-s3",
         }
     }
+}
+
+/// Serverless S3-CAS Iceberg catalog (`iceberg-s3`) destination configuration.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergS3 {
+    pub warehouse: String,
+    pub namespace: Option<String>,
+    pub table: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub aws_profile: Option<String>,
+    pub target_ref: Option<String>,
 }
 
 /// REST catalog + S3 object-store destination configuration.
@@ -123,6 +140,7 @@ pub struct Config {
     pub iceberg_version: Option<u8>,
     pub remote: Option<Remote>,
     pub s3_tables: Option<S3Tables>,
+    pub iceberg_s3: Option<IcebergS3>,
     pub flush_interval_ms: Option<u64>,
     pub flush_max_events: Option<usize>,
     pub compaction_file_threshold: Option<usize>,
@@ -160,6 +178,7 @@ impl Default for Config {
             iceberg_version: None,
             remote: None,
             s3_tables: None,
+            iceberg_s3: None,
             flush_interval_ms: None,
             flush_max_events: None,
             compaction_file_threshold: None,
@@ -227,11 +246,74 @@ impl Config {
     pub fn destination_kind(&self) -> DestinationKind {
         if self.s3_tables.is_some() {
             DestinationKind::S3Tables
+        } else if self.iceberg_s3.is_some() {
+            DestinationKind::IcebergS3
         } else if self.remote.is_some() {
             DestinationKind::Rest
         } else {
             DestinationKind::Local
         }
+    }
+
+    /// Whether the configured destination publishes to a remote object-store catalog.
+    pub fn is_remote_destination(&self) -> bool {
+        self.remote.is_some() || self.s3_tables.is_some() || self.iceberg_s3.is_some()
+    }
+
+    /// Resolve the effective `iceberg-s3` namespace (falling back to `source.namespace` or
+    /// `"default"`).
+    pub fn resolved_iceberg_s3_namespace(&self) -> String {
+        self.iceberg_s3
+            .as_ref()
+            .and_then(|c| c.namespace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.source.as_ref().map(|s| s.namespace.as_str()))
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    /// Resolve the protected checkpoint prefix for an `iceberg-s3` destination.
+    ///
+    /// When `checkpoint_location` is omitted, defaults to
+    /// `<warehouse>/_postberg_checkpoints/<slot>` so single-bucket serverless deployments work
+    /// with only PostgreSQL connection details and `destination.warehouse`.
+    pub fn resolved_iceberg_s3_checkpoint_location(&self) -> Result<String> {
+        let cas = self
+            .iceberg_s3
+            .as_ref()
+            .ok_or_raise(|| CliError::new("missing iceberg-s3 destination"))?;
+        let warehouse = validate_s3_uri(&cas.warehouse, "destination.warehouse")?;
+        let ns = self.resolved_iceberg_s3_namespace();
+        let ns_path = postberg_iceberg::encoded_namespace_path(&ns).map_err(from_exn)?;
+        let catalog_prefix = format!("{warehouse}/_catalog");
+        let ns_prefix = format!("{warehouse}/{ns_path}");
+        let prefix = match self
+            .checkpoint_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => validate_s3_uri(explicit, "destination.checkpoint_location")?,
+            None => {
+                let slot = self
+                    .source
+                    .as_ref()
+                    .map(|s| s.slot.as_str())
+                    .unwrap_or("default");
+                format!("{warehouse}/_postberg_checkpoints/{slot}")
+            }
+        };
+        let overlaps = |a: &str, b: &str| {
+            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+        };
+        ensure!(
+            !overlaps(&prefix, &catalog_prefix) && !overlaps(&prefix, &ns_prefix),
+            CliError::new(
+                "iceberg-s3 checkpoint_location must not overlap _catalog or table data prefix"
+            )
+        );
+        Ok(prefix)
     }
 
     /// Declarative table list from `[source]`, or empty when `[source]` is omitted (e.g. `demo`).
@@ -244,9 +326,14 @@ impl Config {
 
     /// Validate destination backend exclusivity, multi-table ambiguity, and target ref.
     pub fn validate_destination(&self) -> Result<()> {
+        let remote_count = usize::from(self.remote.is_some())
+            + usize::from(self.s3_tables.is_some())
+            + usize::from(self.iceberg_s3.is_some());
         ensure!(
-            !(self.remote.is_some() && self.s3_tables.is_some()),
-            CliError::new("choose either [remote] or [s3_tables]")
+            remote_count <= 1,
+            CliError::new(
+                "choose at most one remote destination ([remote], [s3_tables], or [iceberg_s3])"
+            )
         );
         let multi = self.source.as_ref().is_some_and(|s| s.tables.is_some());
         for (table, target) in self
@@ -254,6 +341,7 @@ impl Config {
             .iter()
             .map(|r| (&r.table, &r.target_ref))
             .chain(self.s3_tables.iter().map(|t| (&t.table, &t.target_ref)))
+            .chain(self.iceberg_s3.iter().map(|c| (&c.table, &c.target_ref)))
         {
             ensure!(
                 !multi || table.is_none(),
@@ -263,6 +351,10 @@ impl Config {
                 target.as_deref().is_none_or(|v| v == "main"),
                 CliError::new("only target_ref main is supported")
             );
+        }
+        if let Some(cas) = &self.iceberg_s3 {
+            let _ = validate_s3_uri(&cas.warehouse, "destination.warehouse")?;
+            let _ = self.resolved_iceberg_s3_checkpoint_location()?;
         }
         Ok(())
     }
@@ -405,6 +497,8 @@ struct RawDestination {
     signing_service: Option<String>,
     aws_profile: Option<String>,
     managed_compaction: Option<bool>,
+    // Serverless iceberg-s3 fields
+    warehouse: Option<String>,
 }
 
 #[derive(Default)]
@@ -416,6 +510,7 @@ struct DestinationParts {
     trust_external_replacements: Option<bool>,
     remote: Option<Remote>,
     s3_tables: Option<S3Tables>,
+    iceberg_s3: Option<IcebergS3>,
 }
 
 impl RawDestination {
@@ -423,13 +518,18 @@ impl RawDestination {
         if let Some(kind) = self.kind {
             return Ok(kind);
         }
-        match (self.tables_url.is_some(), self.table_bucket_arn.is_some()) {
-            (true, true) => bail!(CliError::new(
-                "conflicting [destination] fields: cannot combine `tables_url` (rest) with `table_bucket_arn` (s3-tables)"
+        match (
+            self.tables_url.is_some(),
+            self.table_bucket_arn.is_some(),
+            self.warehouse.is_some(),
+        ) {
+            (true, false, false) => Ok(DestinationKind::Rest),
+            (false, true, false) => Ok(DestinationKind::S3Tables),
+            (false, false, true) => Ok(DestinationKind::IcebergS3),
+            (false, false, false) => Ok(DestinationKind::Local),
+            _ => bail!(CliError::new(
+                "conflicting [destination] fields: combine only one of `tables_url` (rest), `table_bucket_arn` (s3-tables), or `warehouse` (iceberg-s3)"
             )),
-            (true, false) => Ok(DestinationKind::Rest),
-            (false, true) => Ok(DestinationKind::S3Tables),
-            (false, false) => Ok(DestinationKind::Local),
         }
     }
 
@@ -482,6 +582,7 @@ impl RawDestination {
                 )?;
                 Self::forbid(self.table.is_some(), "table", kind)?;
                 Self::forbid(self.target_ref.is_some(), "target_ref", kind)?;
+                Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
                 Ok(DestinationParts {
                     directory: self.directory,
                     iceberg_version,
@@ -490,6 +591,7 @@ impl RawDestination {
                     trust_external_replacements,
                     remote: None,
                     s3_tables: None,
+                    iceberg_s3: None,
                 })
             }
             DestinationKind::Rest => {
@@ -508,6 +610,7 @@ impl RawDestination {
                     "managed_compaction",
                     kind,
                 )?;
+                Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
                 let remote = Remote {
                     target_ref: self.target_ref,
                     tables_url: Self::require_non_empty(self.tables_url, "tables_url", kind)?,
@@ -524,6 +627,7 @@ impl RawDestination {
                     trust_external_replacements,
                     remote: Some(remote),
                     s3_tables: None,
+                    iceberg_s3: None,
                 })
             }
             DestinationKind::S3Tables => {
@@ -535,6 +639,7 @@ impl RawDestination {
                 );
                 Self::forbid(self.tables_url.is_some(), "tables_url", kind)?;
                 Self::forbid(self.location.is_some(), "location", kind)?;
+                Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
                 let s3_tables = S3Tables {
                     managed_compaction: self.managed_compaction,
                     target_ref: self.target_ref,
@@ -559,6 +664,48 @@ impl RawDestination {
                     trust_external_replacements,
                     remote: None,
                     s3_tables: Some(s3_tables),
+                    iceberg_s3: None,
+                })
+            }
+            DestinationKind::IcebergS3 => {
+                ensure!(
+                    self.directory.is_none(),
+                    CliError::new(
+                        "destination.directory is only valid for local destinations; set sync.directory for local state"
+                    )
+                );
+                Self::forbid(self.tables_url.is_some(), "tables_url", kind)?;
+                Self::forbid(self.location.is_some(), "location", kind)?;
+                Self::forbid(self.table_bucket_arn.is_some(), "table_bucket_arn", kind)?;
+                Self::forbid(self.signing_service.is_some(), "signing_service", kind)?;
+                Self::forbid(
+                    self.managed_compaction.is_some(),
+                    "managed_compaction",
+                    kind,
+                )?;
+                let warehouse = Self::require_non_empty(self.warehouse, "warehouse", kind)?;
+                let _ = validate_s3_uri(&warehouse, "destination.warehouse")?;
+                if let Some(ns) = self.namespace.as_deref() {
+                    let _ = postberg_iceberg::encoded_namespace_path(ns).map_err(from_exn)?;
+                }
+                let iceberg_s3 = IcebergS3 {
+                    warehouse,
+                    namespace: self.namespace,
+                    table: self.table,
+                    endpoint: self.endpoint,
+                    region: self.region,
+                    aws_profile: self.aws_profile,
+                    target_ref: self.target_ref,
+                };
+                Ok(DestinationParts {
+                    directory: None,
+                    iceberg_version,
+                    checkpoint_location,
+                    retention,
+                    trust_external_replacements,
+                    remote: None,
+                    s3_tables: None,
+                    iceberg_s3: Some(iceberg_s3),
                 })
             }
         }
@@ -623,6 +770,7 @@ struct RawConfig {
     iceberg_version: Option<u8>,
     remote: Option<Remote>,
     s3_tables: Option<S3Tables>,
+    iceberg_s3: Option<IcebergS3>,
     flush_interval_ms: Option<u64>,
     flush_max_events: Option<usize>,
     compaction_file_threshold: Option<usize>,
@@ -660,6 +808,30 @@ fn merge_field<T>(
         (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
         (None, None) => Ok(None),
     }
+}
+
+fn validate_s3_uri(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("s3://")
+        .ok_or_raise(|| CliError::new(format!("{field} must be an s3:// URI")))?
+        .trim_end_matches('/');
+    let mut parts = rest.split('/');
+    let bucket = parts.next().unwrap_or_default();
+    ensure!(
+        !bucket.is_empty()
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+        CliError::new(format!("{field} must specify a valid S3 bucket name"))
+    );
+    for seg in parts {
+        ensure!(
+            !seg.is_empty() && !matches!(seg, "." | ".."),
+            CliError::new(format!("{field} contains an invalid path segment"))
+        );
+    }
+    Ok(format!("s3://{rest}"))
 }
 
 fn validate_iceberg_version(version: Option<u8>, field: &str) -> Result<()> {
@@ -720,10 +892,21 @@ impl RawConfig {
                     "conflicting destination config: cannot combine [destination] with legacy [s3_tables]"
                 )
             );
+            ensure!(
+                self.iceberg_s3.is_none(),
+                CliError::new(
+                    "conflicting destination config: cannot combine [destination] with legacy [iceberg_s3]"
+                )
+            );
         }
+        let legacy_remotes = usize::from(self.remote.is_some())
+            + usize::from(self.s3_tables.is_some())
+            + usize::from(self.iceberg_s3.is_some());
         ensure!(
-            !(self.remote.is_some() && self.s3_tables.is_some()),
-            CliError::new("choose either [remote] or [s3_tables]")
+            legacy_remotes <= 1,
+            CliError::new(
+                "choose at most one remote destination ([remote], [s3_tables], or [iceberg_s3])"
+            )
         );
 
         let has_destination = self.destination.is_some();
@@ -752,6 +935,7 @@ impl RawConfig {
 
         let remote = self.remote.or(dest.remote);
         let s3_tables = self.s3_tables.or(dest.s3_tables);
+        let iceberg_s3 = self.iceberg_s3.or(dest.iceberg_s3);
         let iceberg_version = merge_field(
             "iceberg_version",
             self.iceberg_version,
@@ -825,6 +1009,7 @@ impl RawConfig {
             iceberg_version,
             remote,
             s3_tables,
+            iceberg_s3,
             flush_interval_ms: merge_field(
                 "flush_interval_ms",
                 self.flush_interval_ms,

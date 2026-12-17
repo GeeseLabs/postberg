@@ -109,17 +109,27 @@ impl Sample {
         let mut cgroup = 0;
         if let Some(group) = groups.lines().find_map(|l| l.strip_prefix("0::/")) {
             let base = Path::new("/sys/fs/cgroup").join(group);
-            let current = match read_to_string(base.join("memory.current")) {
-                Ok(v) => Some(v.trim().parse::<u64>().map_err(failure)?),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(failure(e)),
-            };
-            if let Some(current) = current {
-                cgroup = match read_to_string(base.join("memory.stat")) {
-                    Ok(stat) => parse_cgroup_memory_stat(&stat, current),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => current,
+            // Only charge cgroup memory when this cgroup enforces a finite memory limit
+            // (e.g., a Docker/Kubernetes container). On bare-metal Linux hosts and systemd
+            // user slices where `memory.max` is `"max"`, `memory.current` aggregates every
+            // unrelated process in the session and must not trigger false RED pressure.
+            let finite_limit = read_to_string(base.join("memory.max"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some();
+            if finite_limit {
+                let current = match read_to_string(base.join("memory.current")) {
+                    Ok(v) => Some(v.trim().parse::<u64>().map_err(failure)?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(failure(e)),
                 };
+                if let Some(current) = current {
+                    cgroup = match read_to_string(base.join("memory.stat")) {
+                        Ok(stat) => parse_cgroup_memory_stat(&stat, current),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => current,
+                        Err(e) => return Err(failure(e)),
+                    };
+                }
             }
         }
         Ok(Self {

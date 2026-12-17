@@ -42,10 +42,11 @@ const MAX_KEY_BYTES: usize = 65531;
 fn append_key(pk: EncodedPk, name: &str, value: &V) -> Result<EncodedPk> {
     Ok(match value {
         V::I16(x) => pk.i16(*x),
-        V::I32(x) => pk.i32(*x),
-        V::I64(x) => pk.i64(*x),
+        V::I32(x) | V::Date(x) => pk.i32(*x),
+        V::I64(x) | V::Timestamp(x) => pk.i64(*x),
         V::Uuid(x) => pk.uuid(*x),
         V::Text(x) => pk.utf8(x),
+        V::Bytes(x) => pk.bytes(x),
         _ => bail!(EngineError::new(format!(
             "null, unresolved, or unsupported key {name}"
         ))),

@@ -224,7 +224,10 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
         );
         if c.key {
             ensure!(
-                matches!(c.oid, 20 | 21 | 23 | 25 | 1043 | 2950),
+                matches!(
+                    c.oid,
+                    17 | 20 | 21 | 23 | 25 | 1043 | 1082 | 1114 | 1184 | 2950
+                ),
                 EngineError::new(format!("unsupported PK type {}", c.oid))
             );
             keys.push(c.id);

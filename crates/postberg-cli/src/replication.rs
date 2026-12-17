@@ -222,11 +222,15 @@ type RelationResolver = Box<
         + Send,
 >;
 
+type PartitionLeavesRefresher = Box<dyn Fn(&[u32]) -> Result<BTreeMap<u32, Vec<u32>>> + Send>;
+
 pub struct ReplicationLoop {
     verify: Box<dyn Fn() -> Result<()> + Send>,
     resolve_relation: RelationResolver,
+    refresh_partition_leaves: Option<PartitionLeavesRefresher>,
     tables: Vec<Table>,
     routes: HashMap<u32, usize>,
+    partition_leaves: BTreeMap<u32, Vec<u32>>,
     sequencer: Sequencer,
     checkpoint: Arc<Checkpoint>,
     spool_dir: PathBuf,
@@ -576,11 +580,35 @@ impl CommittedChanges for &mut ReplicationLoop {
             Event::Insert { rel, .. } | Event::Delete { rel, .. } | Event::Update { rel, .. } => {
                 *rel
             }
-            Event::Truncate { relations, .. } => {
+            Event::Truncate {
+                relations, cascade, ..
+            } => {
+                if relations.iter().any(|oid| !self.routes.contains_key(oid))
+                    && let Some(refresher) = &self.refresh_partition_leaves
+                {
+                    let root_oids: Vec<u32> = self.routes.keys().copied().collect();
+                    let refreshed = refresher(&root_oids)?;
+                    for (root, leaves) in refreshed {
+                        self.partition_leaves.insert(root, leaves);
+                    }
+                }
+                for (&root_oid, leaves) in &self.partition_leaves {
+                    if self.routes.contains_key(&root_oid) {
+                        postberg_pg::validate_partition_truncate(
+                            root_oid,
+                            leaves,
+                            &[],
+                            relations,
+                            *cascade,
+                        )
+                        .map_err(from_exn)?;
+                    }
+                }
                 for oid in relations {
                     if let Some(&index) = self.routes.get(oid) {
                         let table = &mut self.tables[index];
                         if end > table.coordinator.acknowledged() {
+                            table.shutdown_worker();
                             self.overlay_bytes -= table.coordinator.overlay_bytes();
                             table.coordinator.truncate();
                             table
@@ -732,8 +760,10 @@ impl ReplicationLoop {
         Ok(Self {
             verify: Box::new(verify),
             resolve_relation: Box::new(|wire, _, _| Ok(wire.clone())),
+            refresh_partition_leaves: None,
             tables,
             routes,
+            partition_leaves: BTreeMap::new(),
             checkpoint,
             spool_dir,
             threshold,
@@ -804,6 +834,19 @@ impl ReplicationLoop {
 
     pub fn with_reload_rx(mut self, rx: std::sync::mpsc::Receiver<Vec<String>>) -> Self {
         self.reload_rx = Some(rx);
+        self
+    }
+
+    pub fn with_partition_leaves(mut self, leaves: BTreeMap<u32, Vec<u32>>) -> Self {
+        self.partition_leaves = leaves;
+        self
+    }
+
+    pub fn with_partition_leaves_refresher(
+        mut self,
+        refresher: impl Fn(&[u32]) -> Result<BTreeMap<u32, Vec<u32>>> + Send + 'static,
+    ) -> Self {
+        self.refresh_partition_leaves = Some(Box::new(refresher));
         self
     }
 
@@ -1524,14 +1567,30 @@ impl ReplicationLoop {
                         } else {
                             false
                         };
-                        if !drained && self.mem_disk.sample(sample_mem_disk()?) == MemDiskLevel::Red
-                        {
-                            if let Some(q) = transactions.quota() {
-                                watchdog
-                                    .replay(self.acked_lsn(), q, self.wal_headroom)
-                                    .map_err(failure)?;
+                        if !drained {
+                            let recheck = sample_mem_disk()?;
+                            if self.mem_disk.sample(recheck) == MemDiskLevel::Red {
+                                if let Some(q) = transactions.quota() {
+                                    watchdog.replay(self.acked_lsn(), q, self.wal_headroom).map_err(
+                                        |diag| {
+                                            let disk_pct = if recheck.disk.bytes > 0 {
+                                                (recheck.disk.free_bytes as f64
+                                                    / recheck.disk.bytes as f64)
+                                                    * 100.0
+                                            } else {
+                                                0.0
+                                            };
+                                            exn::Exn::new(diag).raise(CliError::new(format!(
+                                                "MEM_DISK RED persisted (rss={} MiB, cgroup={} MiB, disk_free={:.1}%)",
+                                                recheck.rss / (1 << 20),
+                                                recheck.cgroup / (1 << 20),
+                                                disk_pct
+                                            )))
+                                        },
+                                    )?;
+                                }
+                                return Err(failure(RedDrainDisconnect));
                             }
-                            return Err(failure(RedDrainDisconnect));
                         }
                     }
                 }

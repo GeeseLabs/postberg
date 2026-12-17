@@ -302,8 +302,13 @@ impl LocalStore {
                     // Compare without buffering even if a malformed prior
                     // object is much larger than the new value.
                     let mut hash = Sha256::new();
-                    let mut file = File::open(self.path(path)?)
-                        .or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
+                    let mut file = match File::open(self.path(path)?) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(crate::error::failure(PreconditionConflict));
+                        }
+                        Err(e) => return Err(crate::error::failure(e)),
+                    };
                     let mut buf = [0; 8192];
                     loop {
                         let n = std::io::Read::read(&mut file, &mut buf)
@@ -570,15 +575,44 @@ pub struct S3Store {
 
 impl S3Store {
     pub fn new(endpoint: &str, region: &str, location: &str) -> Result<Self> {
+        Self::from_options(
+            (!endpoint.is_empty()).then_some(endpoint),
+            (!region.is_empty()).then_some(region),
+            None,
+            location,
+        )
+    }
+
+    /// Construct an S3 store from optional endpoint, region, and AWS profile settings.
+    ///
+    /// When `endpoint` is `None` or empty, requests target the regional AWS S3 endpoint.
+    /// When `region` is `None` or empty, the region is resolved through the standard AWS
+    /// environment/profile/IMDS chain.
+    pub fn from_options(
+        endpoint: Option<&str>,
+        region: Option<&str>,
+        profile: Option<&str>,
+        location: &str,
+    ) -> Result<Self> {
         let options = AwsOptions {
-            region: (!region.is_empty()).then(|| region.into()),
+            region: region
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned),
+            profile: profile
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
             ..Default::default()
         };
-        let endpoint = endpoint.to_string();
+        let endpoint = endpoint
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
         let refresh = move || {
             let (region, credentials) = options.resolve()?;
             Ok(S3Session {
-                endpoint: Some(endpoint.clone()),
+                endpoint: endpoint.clone(),
                 region,
                 credentials,
             })
@@ -839,12 +873,28 @@ impl S3Store {
                 permit.release();
                 return Err(crate::error::failure(PreconditionConflict));
             }
+            if code == 404 && method == Method::PUT && matches!(header, Some(("if-match", _))) {
+                let body = read_bounded(response, 64 << 10).unwrap_or_default();
+                permit.release();
+                if body
+                    .windows(b"<Code>NoSuchKey</Code>".len())
+                    .any(|w| w == b"<Code>NoSuchKey</Code>")
+                {
+                    return Err(crate::error::failure(PreconditionConflict));
+                }
+                exn::bail!(IcebergError::new(format!(
+                    "S3 request for {path} failed: {status}"
+                )));
+            }
             let expected = match (&method, header) {
                 (&Method::GET, Some(("range", _))) => 206,
                 (&Method::DELETE, _) => 204,
                 _ => 200,
             };
-            if code == expected || (code == 404 && method == Method::GET && query.is_none()) {
+            if code == expected
+                || (code == 404 && method == Method::GET && query.is_none())
+                || (matches!(code, 200 | 404) && method == Method::DELETE)
+            {
                 permit.record_success();
                 return Ok(response);
             }

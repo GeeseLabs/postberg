@@ -203,7 +203,56 @@ pub struct Lineage {
     pub database_oid: u32,
     pub tables: std::collections::BTreeMap<String, u32>,
     pub attributes: std::collections::BTreeMap<String, String>,
+    pub partition_leaves: std::collections::BTreeMap<u32, Vec<u32>>,
     pub slot: Option<SlotObservation>,
+}
+
+/// Build an actionable diagnostic error when a configured PostgreSQL table lacks a primary key.
+pub fn missing_pk_error(
+    namespace: &str,
+    name: &str,
+    replident: &str,
+    candidate_unique_index: Option<&str>,
+) -> PgError {
+    let q_ns = quote_ident(namespace);
+    let q_name = quote_ident(name);
+    let fix = match candidate_unique_index {
+        Some(idx) => {
+            let q_idx = quote_ident(idx);
+            format!(
+                "promote existing UNIQUE NOT NULL index with: ALTER TABLE {q_ns}.{q_name} ADD PRIMARY KEY USING INDEX {q_idx};"
+            )
+        }
+        None => format!(
+            "add a primary key, e.g. ALTER TABLE {q_ns}.{q_name} ADD COLUMN _postberg_id bigserial PRIMARY KEY;"
+        ),
+    };
+    let msg = match replident {
+        "f" => format!(
+            "table {q_ns}.{q_name} has no primary key (REPLICA IDENTITY FULL without a primary key is not supported because Postberg indexes rows by primary key to avoid Iceberg equality deletes). Fix: {fix}"
+        ),
+        "n" => format!(
+            "table {q_ns}.{q_name} has no primary key and REPLICA IDENTITY NOTHING. Fix: {fix} Then set REPLICA IDENTITY DEFAULT or FULL."
+        ),
+        "i" => format!(
+            "table {q_ns}.{q_name} has no primary key (REPLICA IDENTITY USING INDEX requires a PRIMARY KEY constraint). Fix: {fix}"
+        ),
+        _ => format!(
+            "table {q_ns}.{q_name} has no primary key (valid immediate non-deferrable primary key required). Fix: {fix}"
+        ),
+    };
+    PgError::new(msg)
+}
+
+/// Build an actionable diagnostic error when a partitioned table is replicated through a
+/// publication with `publish_via_partition_root = false`.
+pub fn partitioned_via_root_error(namespace: &str, name: &str, publication: &str) -> PgError {
+    let q_ns = quote_ident(namespace);
+    let q_name = quote_ident(name);
+    let q_pub = quote_ident(publication);
+    PgError::new(format!(
+        "partitioned table {q_ns}.{q_name} requires publication {q_pub} to enable publish_via_partition_root = true. Fix: ALTER PUBLICATION {q_pub} SET (publish_via_partition_root = true);"
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -280,7 +329,7 @@ impl Certification {
             .client
             .query(
                 "SELECT c.oid,
-                        pg_relation_filenode(c.oid),
+                        COALESCE(pg_relation_filenode(c.oid), 0),
                         c.relreplident::text,
                         a.attnum,
                         a.attname,
@@ -359,6 +408,38 @@ impl Certification {
             columns,
         })
     }
+    /// Fetch live child partition leaf OIDs for the given partitioned root OIDs.
+    pub async fn fetch_partition_leaves(
+        &self,
+        root_oids: &[u32],
+    ) -> Result<std::collections::BTreeMap<u32, Vec<u32>>> {
+        let mut leaves = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        if root_oids.is_empty() {
+            return Ok(leaves);
+        }
+        let rows = self
+            .client
+            .query(
+                "SELECT ih.inhparent, ih.inhrelid
+                 FROM pg_inherits ih
+                 JOIN pg_class p ON p.oid = ih.inhparent
+                 JOIN pg_class ch ON ch.oid = ih.inhrelid
+                 WHERE ih.inhparent = ANY($1::oid[])
+                   AND p.relkind = 'p'
+                   AND ch.relispartition
+                 ORDER BY ih.inhparent, ih.inhrelid",
+                &[&root_oids],
+            )
+            .await
+            .or_raise(|| PgError::new("failed to refresh partition leaf OIDs"))?;
+        for row in rows {
+            let parent: u32 = row.get(0);
+            let child: u32 = row.get(1);
+            leaves.entry(parent).or_default().push(child);
+        }
+        Ok(leaves)
+    }
+
     pub async fn marker(&self) -> Result<(u64, Vec<u8>)> {
         let token = uuid::Uuid::new_v4().to_string();
         let row = self
@@ -624,9 +705,11 @@ pub fn resolve_wire_relation(
                 None => None,
             }
         } else {
-            if cat_col.has_default && (cat_col.not_null || relfilenode_changed) {
+            if cat_col.has_default
+                && (cat_col.not_null || relfilenode_changed || catalog.relfilenode == 0)
+            {
                 bail!(PgError::new(format!(
-                    "column '{}' was added with a volatile or table-rewriting default; manual resnapshot required",
+                    "column '{}' was added with a default that cannot be proven non-volatile via pg_attribute.atthasmissing (e.g. volatile or table-rewriting default, or partitioned table); manual resnapshot required",
                     wire_col.name
                 )));
             }
@@ -726,10 +809,10 @@ pub fn validate_live_catalog_against_relation(
                 );
                 if cat_col.has_default
                     && !cat_col.has_missing
-                    && (cat_col.not_null || relfilenode_changed)
+                    && (cat_col.not_null || relfilenode_changed || catalog.relfilenode == 0)
                 {
                     bail!(PgError::new(format!(
-                        "column '{}' was added with a volatile or table-rewriting default; manual resnapshot required",
+                        "column '{}' was added with a default that cannot be proven non-volatile via pg_attribute.atthasmissing (e.g. volatile or table-rewriting default, or partitioned table); manual resnapshot required",
                         cat_col.name
                     )));
                 }
@@ -850,28 +933,68 @@ async fn contract(
     let rows=client.query_raw("SELECT c.relname,c.oid,
         p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate,
         (to_jsonb(v)->>'rowfilter') IS NULL AND (to_jsonb(pr)->>'prqual') IS NULL,
-        (to_jsonb(pr)->>'prattrs') IS NULL AND ((to_jsonb(v)->>'attnames') IS NULL OR to_jsonb(v)->'attnames'=cols.names),
+        (to_jsonb(pr)->>'prattrs') IS NULL AND (p.puballtables OR pr.oid IS NOT NULL OR (to_jsonb(v)->>'attnames') IS NULL OR to_jsonb(v)->'attnames'=cols.names),
         json_build_array(p.oid,p.xmin::text,p.ctid::text,pr.oid,pr.xmin::text,pr.ctid::text,
             c.oid,c.relreplident,cols.attrs,pk.oid,i.indexrelid,i.indkey[0:i.indnkeyatts-1],
-            i.indclass,i.indcollation,i.indoption)::text,cols.supported,
+            i.indclass,i.indcollation,i.indoption)::text,
+        COALESCE(cols.supported, true),
+        (i.indexrelid IS NOT NULL),
         COALESCE(i.indisvalid AND i.indisunique AND i.indimmediate AND NOT pk.condeferrable,false),
         NOT c.relrowsecurity OR role.rolsuper OR role.rolbypassrls OR
             (NOT c.relforcerowsecurity AND pg_has_role(c.relowner,'USAGE')),
-        c.relreplident IN ('d','f') AND c.relkind='r' AND NOT c.relispartition
-            AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid),
-        p.puballtables OR pr.oid IS NOT NULL
-        FROM pg_publication p JOIN pg_publication_tables v ON v.pubname=p.pubname
-        JOIN pg_namespace n ON n.nspname=v.schemaname
-        JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=v.tablename
-        LEFT JOIN pg_publication_rel pr ON pr.prpubid=p.oid AND pr.prrelid=c.oid
-        JOIN pg_roles role ON role.rolname=current_user
-        LEFT JOIN pg_index i ON i.indrelid=c.oid AND i.indisprimary
-        LEFT JOIN pg_constraint pk ON pk.conrelid=c.oid AND pk.contype='p' AND pk.conindid=i.indexrelid
-        CROSS JOIN LATERAL (SELECT jsonb_agg(a.attname ORDER BY a.attnum) names,
-          jsonb_agg(jsonb_build_array(a.attnum,a.attname,a.atttypid,a.atttypmod) ORDER BY a.attnum) attrs,
+        c.relkind::text,
+        c.relispartition,
+        c.relreplident::text,
+        p.pubviaroot,
+        (v.tablename IS NOT NULL),
+        EXISTS(
+            SELECT 1 FROM pg_inherits ih
+            JOIN pg_class p2 ON p2.oid = ih.inhparent
+            WHERE ih.inhrelid = c.oid AND p2.relkind <> 'p'
+        ) OR EXISTS(
+            SELECT 1 FROM pg_inherits ih
+            JOIN pg_class ch ON ch.oid = ih.inhrelid
+            WHERE ih.inhparent = c.oid AND NOT ch.relispartition
+        ),
+        EXISTS(
+            SELECT 1 FROM pg_inherits ih
+            JOIN pg_class ch ON ch.oid = ih.inhrelid
+            WHERE ih.inhparent = c.oid AND ch.relkind = 'p'
+        ),
+        p.puballtables OR pr.oid IS NOT NULL,
+        CASE WHEN c.relkind = 'r' THEN
+            (SELECT ic.relname
+             FROM pg_index ui
+             JOIN pg_class ic ON ic.oid = ui.indexrelid
+             WHERE ui.indrelid = c.oid
+               AND ui.indisunique AND ui.indisvalid AND ui.indimmediate
+               AND ui.indpred IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_constraint ucon WHERE ucon.conindid = ui.indexrelid
+               )
+               AND ui.indnkeyatts > 0
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM unnest(ui.indkey[0:ui.indnkeyatts-1]) AS k(attnum)
+                   LEFT JOIN pg_attribute ua ON ua.attrelid = c.oid AND ua.attnum = k.attnum
+                   WHERE k.attnum <= 0 OR ua.attnum IS NULL OR NOT ua.attnotnull OR ua.attisdropped OR ua.attgenerated <> '' OR ua.atttypid NOT IN (17, 20, 21, 23, 25, 1043, 1082, 1114, 1184, 2950)
+               )
+             ORDER BY ic.relname
+             LIMIT 1)
+        ELSE NULL END
+        FROM pg_publication p
+        JOIN pg_namespace n ON n.nspname = $2
+        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = ANY($3::text[])
+        LEFT JOIN pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = c.oid
+        LEFT JOIN pg_publication_tables v ON v.pubname = p.pubname AND v.schemaname = n.nspname AND v.tablename = c.relname
+        JOIN pg_roles role ON role.rolname = current_user
+        LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+        LEFT JOIN pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p' AND pk.conindid = i.indexrelid
+        CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(a.attname ORDER BY a.attnum), '[]'::jsonb) names,
+          COALESCE(jsonb_agg(jsonb_build_array(a.attnum,a.attname,a.atttypid,a.atttypmod) ORDER BY a.attnum), '[]'::jsonb) attrs,
           bool_and(a.attgenerated='') supported
           FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) cols
-        WHERE p.pubname=$1 AND v.schemaname=$2 AND c.relname::text=ANY($3::text[])
+        WHERE p.pubname=$1
         ORDER BY c.relname::text COLLATE \"C\"",params).await
         .or_raise(|| PgError::new("failed to query source publication contract"))?;
     pin_mut!(rows);
@@ -887,6 +1010,71 @@ async fn contract(
         ensure!(
             selected.next().is_some_and(|n| n == name),
             PgError::new("missing or duplicate publication membership")
+        );
+        let relkind: &str = row
+            .try_get(10)
+            .or_raise(|| PgError::new("failed to decode relkind"))?;
+        let relispartition: bool = row.get(11);
+        let replident: &str = row
+            .try_get(12)
+            .or_raise(|| PgError::new("failed to decode relreplident"))?;
+        let pubviaroot: bool = row.get(13);
+        let in_pub_tables: bool = row.get(14);
+        let legacy_inheritance: bool = row.get(15);
+        let has_subpartitions: bool = row.get(16);
+        let explicit_or_all_tables: bool = row.get(17);
+        let candidate_uniq_idx: Option<&str> = row
+            .try_get(18)
+            .or_raise(|| PgError::new("failed to decode candidate unique index"))?;
+        ensure!(
+            !relispartition,
+            PgError::new(format!(
+                "direct replication of partition child \"{}\".\"{name}\" is not supported; replicate the partitioned root table with publish_via_partition_root = true",
+                s.namespace
+            ))
+        );
+        ensure!(
+            explicit_or_all_tables || in_pub_tables,
+            PgError::new(format!(
+                "missing publication membership for \"{}\".\"{name}\" in publication \"{}\"",
+                s.namespace, s.publication
+            ))
+        );
+        if relkind == "p" {
+            ensure!(
+                pubviaroot,
+                partitioned_via_root_error(&s.namespace, name, &s.publication)
+            );
+            ensure!(
+                !has_subpartitions,
+                PgError::new(format!(
+                    "multilevel sub-partitioned table \"{}\".\"{name}\" is not supported (single-level partitioning only)",
+                    s.namespace
+                ))
+            );
+        } else {
+            ensure!(
+                relkind == "r",
+                PgError::new(format!(
+                    "unsupported relation kind '{relkind}' for \"{}\".\"{name}\" (expected regular or partitioned table)",
+                    s.namespace
+                ))
+            );
+        }
+        ensure!(
+            !legacy_inheritance,
+            PgError::new(format!(
+                "traditional pg_inherits inheritance is not supported for \"{}\".\"{name}\"",
+                s.namespace
+            ))
+        );
+        ensure!(
+            in_pub_tables,
+            PgError::new("missing or duplicate publication membership")
+        );
+        ensure!(
+            explicit_or_all_tables,
+            PgError::new("explicit table membership or FOR ALL TABLES required")
         );
         ensure!(
             row.get::<_, bool>(2),
@@ -906,21 +1094,24 @@ async fn contract(
         );
         ensure!(
             row.get::<_, bool>(7),
+            missing_pk_error(&s.namespace, name, replident, candidate_uniq_idx)
+        );
+        ensure!(
+            row.get::<_, bool>(8),
             PgError::new(format!(
                 "valid immediate non-deferrable primary key required for {name}"
             ))
         );
         ensure!(
-            row.get::<_, bool>(8),
-            PgError::new(format!("RLS prevents complete visibility of {name}"))
+            matches!(replident, "d" | "f"),
+            PgError::new(format!(
+                "unsupported replica identity '{replident}' for \"{}\".\"{name}\" (expected DEFAULT or FULL)",
+                s.namespace
+            ))
         );
         ensure!(
             row.get::<_, bool>(9),
-            PgError::new(format!("unsupported identity or relation scope for {name}"))
-        );
-        ensure!(
-            row.get::<_, bool>(10),
-            PgError::new("explicit table membership or FOR ALL TABLES required")
+            PgError::new(format!("RLS prevents complete visibility of {name}"))
         );
         let evidence: &str = row
             .try_get(5)
@@ -1148,6 +1339,29 @@ impl Replication {
             Ok(())
         })
         .await?;
+        let mut partition_leaves = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        let oids: Vec<u32> = tables.values().copied().collect();
+        if !oids.is_empty() {
+            let leaf_rows = client
+                .query(
+                    "SELECT ih.inhparent, ih.inhrelid
+                     FROM pg_inherits ih
+                     JOIN pg_class p ON p.oid = ih.inhparent
+                     JOIN pg_class ch ON ch.oid = ih.inhrelid
+                     WHERE ih.inhparent = ANY($1::oid[])
+                       AND p.relkind = 'p'
+                       AND ch.relispartition
+                     ORDER BY ih.inhparent, ih.inhrelid",
+                    &[&oids],
+                )
+                .await
+                .or_raise(|| PgError::new("failed to query partition leaf OIDs"))?;
+            for row in leaf_rows {
+                let parent: u32 = row.get(0);
+                let child: u32 = row.get(1);
+                partition_leaves.entry(parent).or_default().push(child);
+            }
+        }
         // PG14-16 do not expose invalidation_reason. Missing columns
         // are NULL through to_jsonb, while wal_status is always required.
         let slot = if let Some(row) = client
@@ -1192,6 +1406,7 @@ impl Replication {
             tables,
             slot,
             attributes,
+            partition_leaves,
         })
     }
     pub async fn certification(
@@ -1457,28 +1672,35 @@ impl Replication {
     ) -> Result<(Relation, Vec<PgTuple>)> {
         let s = &self.source;
         let table = format!("\"{}\".\"{}\"", s.namespace, name);
-        let cols=client.query("SELECT a.attrelid, pg_relation_filenode(a.attrelid), a.attnum, a.attname, a.atttypid, a.atttypmod,
+        let cols=client.query("SELECT a.attrelid, COALESCE(pg_relation_filenode(a.attrelid), 0), c.relkind::text, c.relreplident::text, a.attnum, a.attname, a.atttypid, a.atttypmod,
           EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
-          FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",&[&table]).await
+          FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",&[&table]).await
           .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
         let first = cols
             .first()
             .ok_or_raise(|| PgError::new("missing source table"))?;
+        let is_partitioned = first.get::<_, &str>(2) == "p";
+        let identity = first
+            .get::<_, &str>(3)
+            .as_bytes()
+            .first()
+            .copied()
+            .unwrap_or(b'd');
         let rel = Relation {
             id: first.get(0),
             namespace: s.namespace.clone(),
             name,
-            identity: b'd',
+            identity,
             columns: cols
                 .iter()
                 .enumerate()
                 .map(|(i, r)| Column {
-                    name: r.get(3),
-                    oid: r.get(4),
-                    typmod: r.get(5),
-                    key: r.get(6),
+                    name: r.get(5),
+                    oid: r.get(6),
+                    typmod: r.get(7),
+                    key: r.get(8),
                     id: i as i32 + 1,
-                    attnum: r.get(2),
+                    attnum: r.get(4),
                     initial_default: None,
                 })
                 .collect(),
@@ -1494,9 +1716,14 @@ impl Replication {
         // CopyData. record_send includes an extra type OID per column.
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
         let framing = 2 + 4 * rel.columns.len();
+        let from_clause = if is_partitioned {
+            table.clone()
+        } else {
+            format!("ONLY {table}")
+        };
         let query = format!(
             "SELECT coalesce(sum(n),0)::bigint + count(*) * ({overhead} - {framing}), coalesce(max(n),0)
-             FROM (SELECT octet_length(pg_catalog.record_send(t.*)) AS n FROM ONLY {table} t) sizes"
+             FROM (SELECT octet_length(pg_catalog.record_send(t.*)) AS n FROM {from_clause} t) sizes"
         );
         let sizes = client
             .query_one(&query, &[])
@@ -1518,8 +1745,19 @@ impl Replication {
             total + 21 <= *budget,
             PgError::new("initial COPY exceeds pre-allocation limit (128 MiB decoded budget)")
         );
+        let copy_sql = if is_partitioned {
+            let col_list = rel
+                .columns
+                .iter()
+                .map(|c| quote_ident(&c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("COPY (SELECT {col_list} FROM {table}) TO STDOUT (FORMAT binary)")
+        } else {
+            format!("COPY {table} TO STDOUT (FORMAT binary)")
+        };
         let stream = client
-            .copy_out(&*format!("COPY {table} TO STDOUT (FORMAT binary)"))
+            .copy_out(&copy_sql)
             .await
             .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
         pin_mut!(stream);
@@ -1700,9 +1938,9 @@ impl Replication {
         let table = format!("\"{}\".\"{}\"", s.namespace, name);
         let cols = client
             .query(
-                "SELECT a.attrelid, pg_relation_filenode(a.attrelid), a.attnum, a.attname, a.atttypid, a.atttypmod,
+                "SELECT a.attrelid, COALESCE(pg_relation_filenode(a.attrelid), 0), c.relkind::text, c.relreplident::text, a.attnum, a.attname, a.atttypid, a.atttypmod,
                   EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
-                  FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",
+                  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",
                 &[&table],
             )
             .await
@@ -1710,21 +1948,28 @@ impl Replication {
         let first = cols
             .first()
             .ok_or_raise(|| PgError::new("missing source table"))?;
+        let is_partitioned = first.get::<_, &str>(2) == "p";
+        let identity = first
+            .get::<_, &str>(3)
+            .as_bytes()
+            .first()
+            .copied()
+            .unwrap_or(b'd');
         let rel = Relation {
             id: first.get(0),
             namespace: s.namespace.clone(),
             name,
-            identity: b'd',
+            identity,
             columns: cols
                 .iter()
                 .enumerate()
                 .map(|(i, r)| Column {
-                    name: r.get(3),
-                    oid: r.get(4),
-                    typmod: r.get(5),
-                    key: r.get(6),
+                    name: r.get(5),
+                    oid: r.get(6),
+                    typmod: r.get(7),
+                    key: r.get(8),
                     id: i as i32 + 1,
-                    attnum: r.get(2),
+                    attnum: r.get(4),
                     initial_default: None,
                 })
                 .collect(),
@@ -1737,8 +1982,13 @@ impl Replication {
         );
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
         let framing = 2 + 4 * rel.columns.len();
+        let from_clause = if is_partitioned {
+            table.clone()
+        } else {
+            format!("ONLY {table}")
+        };
         let query = format!(
-            "SELECT coalesce(max(octet_length(pg_catalog.record_send(t.*))), 0) FROM ONLY {table} t"
+            "SELECT coalesce(max(octet_length(pg_catalog.record_send(t.*))), 0) FROM {from_clause} t"
         );
         let largest = usize::try_from(
             client
@@ -1759,8 +2009,19 @@ impl Replication {
         );
         let worst_chunk = chunk_max_bytes.max(row.saturating_add(overhead));
         let _chunk_scratch = reserve(worst_chunk.saturating_mul(3).max(1 << 20))?;
+        let copy_sql = if is_partitioned {
+            let col_list = rel
+                .columns
+                .iter()
+                .map(|c| quote_ident(&c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("COPY (SELECT {col_list} FROM {table}) TO STDOUT (FORMAT binary)")
+        } else {
+            format!("COPY {table} TO STDOUT (FORMAT binary)")
+        };
         let stream = client
-            .copy_out(&*format!("COPY {table} TO STDOUT (FORMAT binary)"))
+            .copy_out(&copy_sql)
             .await
             .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
         pin_mut!(stream);

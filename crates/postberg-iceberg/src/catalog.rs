@@ -734,13 +734,7 @@ impl IcebergCatalog for LocalFsCatalog {
     fn prepare(&self, s: &State) -> Result<()> {
         let _lock = self.lock()?;
         if self.metadata()?.is_null() {
-            let mut meta = json!({"last-updated-ms":SystemTime::now().duration_since(UNIX_EPOCH).or_raise(|| IcebergError::new("invalid system time"))?.as_millis() as u64,"format-version":s.version,"table-uuid":Uuid::new_v4().to_string(),"location":self.store.root(),
-                "partition-specs":[{"spec-id":0,"fields":[]}],"default-spec-id":0,"last-partition-id":999,
-                "properties":{},"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,
-                "schemas":[s.schema],"current-schema-id":s.epoch,"last-column-id":s.last_column,"snapshots":[],"snapshot-log":[],"metadata-log":[],"last-sequence-number":0});
-            if s.version == 3 {
-                meta["next-row-id"] = json!(0);
-            }
+            let meta = initial_table_metadata(self.store.root(), s)?;
             self.install(&meta)?;
         }
         Ok(())
@@ -748,136 +742,196 @@ impl IcebergCatalog for LocalFsCatalog {
     fn submit(&self, body: &Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut meta = self.metadata()?;
-        let prev_updated = meta["last-updated-ms"].as_u64().unwrap_or(0);
-        ensure!(
-            body["requirements"] == requirements(&meta, current(&meta)),
-            crate::error::failure(CatalogRejection("catalog CAS conflict".into()))
-        );
-        for u in body["updates"]
-            .as_array()
-            .ok_or_raise(|| IcebergError::new("missing updates"))?
-        {
-            match u["action"].as_str() {
-                Some("remove-snapshots") => {
-                    let ids = u["snapshot-ids"]
-                        .as_array()
-                        .ok_or_raise(|| IcebergError::new("missing expired IDs"))?
-                        .iter()
-                        .map(|id| {
-                            id.as_u64()
-                                .ok_or_raise(|| IcebergError::new("invalid expired ID"))
-                        })
-                        .collect::<Result<std::collections::BTreeSet<_>>>()?;
-                    let expired = |s: &Value| {
-                        s["snapshot-id"]
-                            .as_u64()
-                            .is_some_and(|id| ids.contains(&id))
-                    };
-                    ensure!(
-                        !ids.contains(&current(&meta))
-                            && !meta["refs"]
-                                .as_object()
-                                .into_iter()
-                                .flat_map(|refs| refs.values())
-                                .any(expired),
-                        IcebergError::new("cannot expire a referenced snapshot")
-                    );
-                    meta["snapshots"]
-                        .as_array_mut()
-                        .ok_or_raise(|| IcebergError::new("missing snapshots"))?
-                        .retain(|s| !expired(s));
-                    let log = meta["snapshot-log"]
-                        .as_array_mut()
-                        .ok_or_raise(|| IcebergError::new("missing snapshot log"))?;
-                    if let Some(last) = log.iter().rposition(expired) {
-                        log.drain(..=last);
-                    }
-                }
-                Some("add-schema") => {
-                    let prev_last = meta["last-column-id"].as_u64().unwrap_or(0);
-                    let next_last = u["last-column-id"]
-                        .as_u64()
-                        .ok_or_raise(|| IcebergError::new("missing last-column-id"))?;
-                    ensure!(
-                        next_last >= prev_last,
-                        IcebergError::new("last-column-id regression")
-                    );
-                    meta["schemas"]
-                        .as_array_mut()
-                        .ok_or_raise(|| IcebergError::new("missing schemas"))?
-                        .push(u["schema"].clone());
-                    meta["last-column-id"] = json!(next_last);
-                }
-                Some("set-current-schema") => {
-                    meta["current-schema-id"] = if u["schema-id"] == -1 {
-                        meta["schemas"].as_array().unwrap().last().unwrap()["schema-id"].clone()
-                    } else {
-                        u["schema-id"].clone()
-                    };
-                }
-                Some("add-snapshot") => {
-                    let snap = &u["snapshot"];
-                    ensure!(
-                        (meta["format-version"] != 3
-                            || snap["first-row-id"] == meta["next-row-id"])
-                            && snap["sequence-number"]
-                                == meta["last-sequence-number"]
-                                    .as_u64()
-                                    .ok_or_raise(|| IcebergError::new("missing sequence"))?
-                                    + 1,
-                        crate::error::failure(CatalogRejection("out of order snapshot".into()))
-                    );
-                    meta["last-sequence-number"] = snap["sequence-number"].clone();
-                    meta["last-updated-ms"] = snap["timestamp-ms"].clone();
-
-                    meta["snapshots"]
-                        .as_array_mut()
-                        .ok_or_raise(|| IcebergError::new("missing snapshots"))?
-                        .push(snap.clone());
-                    if meta["format-version"] == 3 {
-                        meta["next-row-id"] = json!(
-                            snap["first-row-id"]
-                                .as_u64()
-                                .ok_or_raise(|| IcebergError::new("missing first-row-id"))?
-                                + snap["added-rows"]
-                                    .as_u64()
-                                    .ok_or_raise(|| IcebergError::new("missing added-rows"))?
-                        );
-                    }
-                }
-                Some("set-snapshot-ref") => {
-                    let name = u["ref-name"]
-                        .as_str()
-                        .ok_or_raise(|| IcebergError::new("missing ref name"))?;
-                    ensure!(
-                        u["type"] == "branch"
-                            && meta["snapshots"].as_array().is_some_and(|ss| ss
-                                .iter()
-                                .any(|s| s["snapshot-id"] == u["snapshot-id"])),
-                        IcebergError::new("invalid branch head")
-                    );
-                    if name == "main" {
-                        meta["current-snapshot-id"] = u["snapshot-id"].clone();
-                        let entry = json!({"snapshot-id":u["snapshot-id"],"timestamp-ms":meta["last-updated-ms"]});
-                        meta["snapshot-log"]
-                            .as_array_mut()
-                            .ok_or_raise(|| IcebergError::new("missing log"))?
-                            .push(entry);
-                    }
-                    meta["refs"][name] = json!({"snapshot-id":u["snapshot-id"],"type":"branch"})
-                }
-                _ => bail!(IcebergError::new("unknown update")),
-            }
-        }
-        if meta["last-updated-ms"].as_u64().unwrap_or(0) <= prev_updated {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .or_raise(|| IcebergError::new("invalid system time"))?
-                .as_millis() as u64;
-            meta["last-updated-ms"] = json!(now.max(prev_updated.saturating_add(1)));
-        }
+        apply_catalog_updates(&mut meta, body, None)?;
         self.install(&meta)
     }
+}
+
+pub(crate) fn initial_table_metadata(location: &str, s: &State) -> Result<Value> {
+    let mut meta = json!({
+        "last-updated-ms": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .or_raise(|| IcebergError::new("invalid system time"))?
+            .as_millis() as u64,
+        "format-version": s.version,
+        "table-uuid": Uuid::new_v4().to_string(),
+        "location": location,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "default-spec-id": 0,
+        "last-partition-id": 999,
+        "properties": {},
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "default-sort-order-id": 0,
+        "schemas": [s.schema],
+        "current-schema-id": s.epoch,
+        "last-column-id": s.last_column,
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "refs": {},
+        "last-sequence-number": 0,
+    });
+    if s.version == 3 {
+        meta["next-row-id"] = json!(0);
+    }
+    Ok(meta)
+}
+
+const MAX_METADATA_LOG_ENTRIES: usize = 100;
+
+pub(crate) fn apply_catalog_updates(
+    meta: &mut Value,
+    body: &Value,
+    prev_metadata_location: Option<&str>,
+) -> Result<()> {
+    let prev_updated = meta["last-updated-ms"].as_u64().unwrap_or(0);
+    ensure!(
+        body["requirements"] == requirements(meta, current(meta)),
+        crate::error::failure(CatalogRejection("catalog CAS conflict".into()))
+    );
+    for u in body["updates"]
+        .as_array()
+        .ok_or_raise(|| IcebergError::new("missing updates"))?
+    {
+        match u["action"].as_str() {
+            Some("remove-snapshots") => {
+                let ids = u["snapshot-ids"]
+                    .as_array()
+                    .ok_or_raise(|| IcebergError::new("missing expired IDs"))?
+                    .iter()
+                    .map(|id| {
+                        id.as_u64()
+                            .ok_or_raise(|| IcebergError::new("invalid expired ID"))
+                    })
+                    .collect::<Result<std::collections::BTreeSet<_>>>()?;
+                let expired = |s: &Value| {
+                    s["snapshot-id"]
+                        .as_u64()
+                        .is_some_and(|id| ids.contains(&id))
+                };
+                ensure!(
+                    !ids.contains(&current(meta))
+                        && !meta["refs"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|refs| refs.values())
+                            .any(expired),
+                    IcebergError::new("cannot expire a referenced snapshot")
+                );
+                meta["snapshots"]
+                    .as_array_mut()
+                    .ok_or_raise(|| IcebergError::new("missing snapshots"))?
+                    .retain(|s| !expired(s));
+                let log = meta["snapshot-log"]
+                    .as_array_mut()
+                    .ok_or_raise(|| IcebergError::new("missing snapshot log"))?;
+                if let Some(last) = log.iter().rposition(expired) {
+                    log.drain(..=last);
+                }
+            }
+            Some("add-schema") => {
+                let prev_last = meta["last-column-id"].as_u64().unwrap_or(0);
+                let next_last = u["last-column-id"]
+                    .as_u64()
+                    .ok_or_raise(|| IcebergError::new("missing last-column-id"))?;
+                ensure!(
+                    next_last >= prev_last,
+                    IcebergError::new("last-column-id regression")
+                );
+                meta["schemas"]
+                    .as_array_mut()
+                    .ok_or_raise(|| IcebergError::new("missing schemas"))?
+                    .push(u["schema"].clone());
+                meta["last-column-id"] = json!(next_last);
+            }
+            Some("set-current-schema") => {
+                meta["current-schema-id"] = if u["schema-id"] == -1 {
+                    meta["schemas"].as_array().unwrap().last().unwrap()["schema-id"].clone()
+                } else {
+                    u["schema-id"].clone()
+                };
+            }
+            Some("add-snapshot") => {
+                let snap = &u["snapshot"];
+                ensure!(
+                    (meta["format-version"] != 3 || snap["first-row-id"] == meta["next-row-id"])
+                        && snap["sequence-number"]
+                            == meta["last-sequence-number"]
+                                .as_u64()
+                                .ok_or_raise(|| IcebergError::new("missing sequence"))?
+                                + 1,
+                    crate::error::failure(CatalogRejection("out of order snapshot".into()))
+                );
+                meta["last-sequence-number"] = snap["sequence-number"].clone();
+                meta["last-updated-ms"] = snap["timestamp-ms"].clone();
+
+                meta["snapshots"]
+                    .as_array_mut()
+                    .ok_or_raise(|| IcebergError::new("missing snapshots"))?
+                    .push(snap.clone());
+                if meta["format-version"] == 3 {
+                    meta["next-row-id"] = json!(
+                        snap["first-row-id"]
+                            .as_u64()
+                            .ok_or_raise(|| IcebergError::new("missing first-row-id"))?
+                            + snap["added-rows"]
+                                .as_u64()
+                                .ok_or_raise(|| IcebergError::new("missing added-rows"))?
+                    );
+                }
+            }
+            Some("set-snapshot-ref") => {
+                let name = u["ref-name"]
+                    .as_str()
+                    .ok_or_raise(|| IcebergError::new("missing ref name"))?;
+                ensure!(
+                    u["type"] == "branch"
+                        && meta["snapshots"].as_array().is_some_and(|ss| ss
+                            .iter()
+                            .any(|s| s["snapshot-id"] == u["snapshot-id"])),
+                    IcebergError::new("invalid branch head")
+                );
+                if name == "main" {
+                    meta["current-snapshot-id"] = u["snapshot-id"].clone();
+                    let entry = json!({
+                        "snapshot-id": u["snapshot-id"],
+                        "timestamp-ms": meta["last-updated-ms"],
+                    });
+                    meta["snapshot-log"]
+                        .as_array_mut()
+                        .ok_or_raise(|| IcebergError::new("missing log"))?
+                        .push(entry);
+                }
+                meta["refs"][name] = json!({"snapshot-id": u["snapshot-id"], "type": "branch"});
+            }
+            _ => bail!(IcebergError::new("unknown update")),
+        }
+    }
+    if meta["last-updated-ms"].as_u64().unwrap_or(0) <= prev_updated {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .or_raise(|| IcebergError::new("invalid system time"))?
+            .as_millis() as u64;
+        meta["last-updated-ms"] = json!(now.max(prev_updated.saturating_add(1)));
+    }
+    if let Some(prev_loc) = prev_metadata_location {
+        let log = meta
+            .as_object_mut()
+            .ok_or_raise(|| IcebergError::new("invalid table metadata object"))?
+            .entry("metadata-log")
+            .or_insert_with(|| json!([]));
+        if let Some(entries) = log.as_array_mut() {
+            entries.push(json!({
+                "timestamp-ms": prev_updated,
+                "metadata-file": prev_loc,
+            }));
+            if entries.len() > MAX_METADATA_LOG_ENTRIES {
+                let drop_count = entries.len() - MAX_METADATA_LOG_ENTRIES;
+                entries.drain(..drop_count);
+            }
+        }
+    }
+    Ok(())
 }
 impl LocalFsCatalog {
     fn lock(&self) -> Result<File> {

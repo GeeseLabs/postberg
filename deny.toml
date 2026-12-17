@@ -39,5 +39,6 @@ multiple-versions = "allow"
 wildcards = "deny"
 
 [sources]
+allow-git = ["https://github.com/GeeseLabs/goose-iceberg.git"]
 unknown-git = "deny"
 unknown-registry = "deny"

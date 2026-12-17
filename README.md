@@ -75,7 +75,7 @@ immutable base → background compactor → per-table commit coordinator ← con
 | --- | --- |
 | `postberg-pg` | PostgreSQL TLS/replication client, `pgoutput` v2 binary decoder, `COPY BINARY` snapshotter, typed Arrow conversion, timed heartbeat writer, WAL lag monitor, and fenced backfill SQL queries. |
 | `postberg-index` | Order-preserving `EncodedPk` codec, 16-byte `RowLocation`, `PkIndex` trait, `InMemoryPkIndex`, native WAL-less SST `LsmPkIndex` (with `export`/`restore`), and `SpillStore`. |
-| `postberg-iceberg` | Zstd-1 Parquet writer, Avro manifests & manifest lists, Iceberg v3 Puffin Multi-DV & v2 position-delete writers, Local / REST / AWS S3 Tables catalogs, retention enforcement, and S3 AIMD limiter. |
+| `postberg-iceberg` | Zstd-1 Parquet writer, Avro manifests & manifest lists, Iceberg v3 Puffin Multi-DV & v2 position-delete writers, Local / REST / AWS S3 Tables / serverless S3-CAS (`iceberg-s3`) catalogs, retention enforcement, and S3 AIMD limiter. |
 | `postberg-engine` | Coalescing write buffer, cross-buffer TOAST resolver, tiered compaction & `RowRemapTable`, sharded CAS `CheckpointRoot`, external replacement reconciliation, admission controllers, and online backfill/cutover state machines. |
 | `postberg-cli` | Single `postberg` binary (`init`, `doctor`, `apply`, `run`, `preflight`, `backfill`, `status`, `compact`, `gc`, `demo`), declarative TOML config, signal handling, and HTTP observability server. |
 
@@ -130,10 +130,11 @@ duckdb -c "INSTALL iceberg; LOAD iceberg; SELECT count(*) FROM iceberg_scan('pos
 ### 2. Replicate from PostgreSQL
 
 Generate a declarative 3-section `postberg.toml` and matching PostgreSQL setup
-SQL (`local`, `rest`, or `s3-tables`):
+SQL (`local`, `rest`, `s3-tables`, or serverless `iceberg-s3`):
 
 ```sh
-postberg init --target local --output postberg.toml
+postberg init --target iceberg-s3 --output postberg.toml
+# or: postberg init --target local --output postberg.toml
 # or: postberg init --target rest --output postberg.toml
 # or: postberg init --target s3-tables --output postberg.toml
 ```
@@ -205,13 +206,13 @@ tables = ["orders", "items", "region"]
 # sslrootcert = "./ca.pem"
 
 [destination]
-kind = "rest"  # local | rest | s3-tables
-iceberg_version = 3  # default: 3 for local/rest, 2 for s3-tables
-tables_url = "http://127.0.0.1:8181/v1/namespaces/analytics/tables"
-location = "s3://warehouse/analytics"
-endpoint = "http://127.0.0.1:9000"
+kind = "iceberg-s3"  # local | rest | s3-tables | iceberg-s3
+iceberg_version = 3  # default: 3 for local/rest/iceberg-s3, 2 for s3-tables
+warehouse = "s3://warehouse/postberg"
+namespace = "public"  # defaults to source.namespace
+endpoint = "http://127.0.0.1:9000"  # omit for AWS S3
 region = "us-east-1"
-checkpoint_location = "s3://warehouse/checkpoints/postberg"
+# checkpoint_location = "s3://warehouse/checkpoints/postberg"  # defaults to <warehouse>/_postberg_checkpoints/<slot>
 
 [sync]
 directory = "./postberg-data"
@@ -244,6 +245,15 @@ flush_max_events = 10000
 
 ### Destination Backends
 
+- **`kind = "iceberg-s3"`** (aliases `iceberg_s3`, `s3-cas`): Serverless
+  S3-CAS Iceberg catalog requiring no external REST or Glue server—only an S3
+  (or S3-compatible) bucket supporting conditional writes (`If-None-Match` /
+  `If-Match`). Only `warehouse = "s3://bucket/prefix"` is required; `namespace`
+  defaults to `source.namespace`, `endpoint` defaults to AWS S3, `region`
+  resolves from the AWS credential chain, and `checkpoint_location` defaults to
+  `<warehouse>/_postberg_checkpoints/<slot>`. Tables are stored under
+  `<warehouse>/_catalog/` and `<warehouse>/<namespace>/<table>/` and can be
+  queried directly with GooseDB's `type = "iceberg-s3"` catalog mount.
 - **`kind = "local"`**: Writes local Iceberg catalogs and `LsmPkIndex` files
   under `sync.directory` (or `destination.directory` for local-only configs).
   With `source.tables`, each table lives under `<directory>/<name>/`.
@@ -262,8 +272,39 @@ flush_max_events = 10000
 Legacy flat TOML files (`directory`, `[remote]`, `[s3_tables]`, `[retention]`,
 and top-level tuning keys) remain supported for backwards compatibility; mixing
 legacy and declarative equivalents for the same setting is rejected at parse
-time. See [postberg.example.toml](postberg.example.toml) and
+time. See [postberg.example.toml](postberg.example.toml),
+[postberg.iceberg-s3.example.toml](postberg.iceberg-s3.example.toml), and
 [postberg.rds-s3tables.example.toml](postberg.rds-s3tables.example.toml).
+
+### Serverless S3-CAS (`iceberg-s3`) → GooseDB
+
+Start from `postberg init --target iceberg-s3` (or
+[postberg.iceberg-s3.example.toml](postberg.iceberg-s3.example.toml)): only a
+PostgreSQL connection and an S3 bucket (`destination.warehouse`) are required—no
+Iceberg REST or Glue catalog service. Once `postberg run` has committed
+snapshots, mount the warehouse in a `Goosefile` and query the live tables
+directly with GooseDB:
+
+```toml
+# Goosefile
+[auth.s3_lake]
+type = "s3"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:9000"  # omit for AWS S3
+url_style = "path"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
+
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://warehouse/postberg"
+auth = "s3_lake"
+read_only = true
+```
+
+```sh
+goose sql -w Goosefile "SELECT count(*) FROM lake.public.items;"
+```
 
 ## CLI & Operations
 
@@ -271,7 +312,7 @@ time. See [postberg.example.toml](postberg.example.toml) and
 
 | Command | Description | Key Flags |
 | --- | --- | --- |
-| `postberg init` | Generate a 3-section `postberg.toml` template and PostgreSQL setup SQL. | `--target local\|rest\|s3-tables`, `--output FILE` (`-o`, default `postberg.toml`), `--force` (`-f`) |
+| `postberg init` | Generate a 3-section `postberg.toml` template and PostgreSQL setup SQL. | `--target local\|rest\|s3-tables\|iceberg-s3`, `--output FILE` (`-o`, default `postberg.toml`), `--force` (`-f`) |
 | `postberg doctor` | Run read-only preflight diagnostics (config, persistent dirs, spool reserves, cgroup memory, PG TLS/privileges/slot/schemas). Never acquires writer lock or writes files. | `--config FILE`, `--offline`, `--json` |
 | `postberg apply` | Reconcile declared tables in `postberg.toml` against checkpoint state (prints `add`, `resume_backfill`, `cutover`, `unchanged`, `remove`; removing stops tracking without deleting Iceberg data) and runs preflight + backfill for pending tables. | `--config FILE`, `--dry-run`, `--json`, `--chunk-max-rows N` (default `1000`), `--chunk-max-bytes N` (default `16 MiB`) |
 | `postberg run` | Run consistent initial `COPY BINARY` snapshot (if needed) and continuous logical replication with background compaction and HTTP observability. | `--config FILE`, `--iceberg-version 2\|3`, `--metrics-addr ADDR\|off` |
@@ -468,22 +509,42 @@ single-table catalog outage while global feedback stays pinned.
 - **PostgreSQL TLS**: Both replication and SQL/COPY connections share
   `source.sslmode` (`disable`, `prefer` [default], `require`, `verify-ca`,
   `verify-full`) and optional `source.sslrootcert` PEM bundle.
-- **Primary keys**: Signed integers (`int2`, `int4`, `int8`), `uuid`, `text`,
-  and `varchar`, including composite keys. Online backfill (`pk_codec_version =
-  1`) additionally requires `UTF8` database encoding, immediate non-deferrable
-  primary keys, `COLLATE "C"` with default B-Tree `ASC` operator class for text
-  keys, and rejects `bpchar`/`character(n)` and generated-column primary keys.
+- **Primary keys & replica identity**: Signed integers (`int2`, `int4`, `int8`),
+  `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, `text`, and `varchar`,
+  including composite keys (such as `(id, day)` on range-partitioned tables). Both
+  `REPLICA IDENTITY DEFAULT` and `REPLICA IDENTITY FULL` are supported on tables
+  that have an immediate, non-deferrable primary key. Tables **without** a
+  primary key (including `REPLICA IDENTITY FULL` tables without a PK) are
+  rejected with actionable remediation (`ALTER TABLE ... ADD PRIMARY KEY ...`)
+  because Postberg indexes rows by primary key to avoid Iceberg equality
+  deletes. Online backfill (`pk_codec_version = 1`) additionally requires `UTF8`
+  database encoding, immediate non-deferrable primary keys, `COLLATE "C"` with
+  default B-Tree `ASC` operator class for text keys, and rejects
+  `bpchar`/`character(n)` and generated-column primary keys.
+- **Partitioned tables & `TRUNCATE`**: Single-level PostgreSQL declaratively
+  partitioned tables (`relkind = 'p'`) with a primary key are supported when
+  their publication sets `WITH (publish_via_partition_root = true)` (for example
+  `CREATE PUBLICATION postberg_pub FOR TABLE public.events WITH (publish_via_partition_root = true);`).
+  Table-level `TRUNCATE` events reset the Iceberg snapshot and local primary-key
+  index atomically and remain idempotent across restarts. Direct child-partition
+  `TRUNCATE` without the root, multilevel sub-partitioning, and `DETACH PARTITION`
+  (which PostgreSQL logical replication does not emit as row deletes) are not
+  supported.
 - **Column types**: `bool`, `int2`, `int4`, `int8`, `float4`, `float8`,
   `numeric` (up to precision 38; unconstrained maps to `decimal(38, 10)`,
   rejecting values that require rounding), `bytea`, `date`, `timestamp`,
   `timestamptz`, `uuid` (`fixed[16]`), `text`, `varchar`, `bpchar`, `json`, and
   `jsonb` (UTF-8 string).
-- **Schema & publication contract**: Uncoordinated deployments enforce a strict
-  schema and publication freeze—verifying all four publication actions
-  (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`), unfiltered whole rows, table OIDs,
-  attribute numbers/names/types, immediate primary key constraint, and full
-  visibility under RLS. Unproven DDL changes fail closed and require a
-  resnapshot.
+- **Online incremental DDL & publication contract**: Postberg verifies all four
+  publication actions (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`), unfiltered whole
+  rows, table OIDs, primary key stability, and full visibility under RLS. Safe
+  non-PK online schema evolution (`ADD COLUMN` with nullable or non-volatile
+  default on Iceberg v3, `DROP COLUMN`, `RENAME COLUMN`, and lossless type
+  widening such as `int2 -> int4 -> int8`, `float4 -> float8`, and
+  `numeric(p,s)` precision widening) is applied seamlessly using stable
+  `pg_attnum` field IDs. Destructive or unproven DDL changes (PK changes,
+  type narrowing, volatile/table-rewriting defaults, publication tampering) fail
+  closed and require a resnapshot.
 - **Out of scope**: Iceberg equality deletes, partitioned Iceberg destinations,
   and untrusted concurrent external writers.
 
@@ -494,6 +555,7 @@ postberg/
 ├── Cargo.toml                           # Rust 2024 workspace (MSRV 1.98)
 ├── Dockerfile                           # Minimal non-root runtime image (port 9108)
 ├── postberg.example.toml                # Declarative local / REST config example
+├── postberg.iceberg-s3.example.toml     # Declarative serverless iceberg-s3 config example
 ├── postberg.rds-s3tables.example.toml   # Declarative AWS RDS -> S3 Tables example
 ├── crates/
 │   ├── postberg-pg/                     # PG logical replication, pgoutput v2, COPY, TLS, backfill SQL

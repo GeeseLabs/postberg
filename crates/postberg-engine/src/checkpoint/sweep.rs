@@ -48,6 +48,8 @@ enum MetadataNamingScheme {
     LocalV,
     /// Standard Iceberg REST/S3 naming: `<version>-<uuid>.metadata.json`.
     VersionedUuid,
+    /// Serverless S3-CAS naming: `v<version>-<uuid>.metadata.json`.
+    VVersionedUuid,
 }
 
 /// Parse an Iceberg metadata filename into its monotonic version scheme and
@@ -55,14 +57,23 @@ enum MetadataNamingScheme {
 /// (such as operator backups or opaque catalog-assigned names).
 fn parse_versioned_metadata_name(name: &str) -> Option<(MetadataNamingScheme, u64)> {
     let stem = name.strip_suffix(".metadata.json")?;
-    if let Some(digits) = stem.strip_prefix('v')
-        && !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        return digits
-            .parse::<u64>()
-            .ok()
-            .map(|ver| (MetadataNamingScheme::LocalV, ver));
+    if let Some(after_v) = stem.strip_prefix('v') {
+        if !after_v.is_empty() && after_v.bytes().all(|b| b.is_ascii_digit()) {
+            return after_v
+                .parse::<u64>()
+                .ok()
+                .map(|ver| (MetadataNamingScheme::LocalV, ver));
+        }
+        if let Some((prefix, rest)) = after_v.split_once('-')
+            && !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_digit())
+            && Uuid::parse_str(rest).is_ok()
+        {
+            return prefix
+                .parse::<u64>()
+                .ok()
+                .map(|ver| (MetadataNamingScheme::VVersionedUuid, ver));
+        }
     }
     if let Some((prefix, rest)) = stem.split_once('-')
         && !prefix.is_empty()
