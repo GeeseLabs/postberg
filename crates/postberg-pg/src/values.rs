@@ -349,8 +349,9 @@ impl Column {
     pub fn data_type(&self) -> Result<DataType> {
         Ok(match self.oid {
             16 => DataType::Boolean,
-            21 => DataType::Int16,
-            23 => DataType::Int32,
+            // Apache Iceberg has no int16 type; PG int2/smallint maps to Iceberg `int` (Parquet
+            // INT32).
+            21 | 23 => DataType::Int32,
             20 => DataType::Int64,
             700 => DataType::Float32,
             701 => DataType::Float64,
@@ -542,8 +543,19 @@ impl Relation {
             }
             arrays.push(match dt {
                 DataType::Boolean => Arc::new(BooleanArray::from(vals!(Bool))),
-                DataType::Int16 => Arc::new(Int16Array::from(vals!(I16))),
-                DataType::Int32 => Arc::new(Int32Array::from(vals!(I32))),
+                DataType::Int32 => Arc::new(Int32Array::from(
+                    rows.iter()
+                        .map(|r| match &r[i] {
+                            V::Null => Ok(None),
+                            V::I16(x) => Ok(Some(i32::from(*x))),
+                            V::I32(x) => Ok(Some(*x)),
+                            _ => bail!(PgError::new(format!(
+                                "wrong type or unresolved TOAST for {}",
+                                c.name
+                            ))),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )),
                 DataType::Int64 => Arc::new(Int64Array::from(vals!(I64))),
                 DataType::Float32 => Arc::new(Float32Array::from(vals!(F32))),
                 DataType::Float64 => Arc::new(Float64Array::from(vals!(F64))),

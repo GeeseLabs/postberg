@@ -256,7 +256,10 @@ pub async fn live_preflight(
                    SELECT i.inhrelid, t.depth + 1 \
                    FROM pg_inherits i JOIN tree t ON i.inhparent = t.oid \
                  ) \
-                 SELECT oid, depth FROM tree ORDER BY oid",
+                 SELECT t.oid, t.depth, ch.relkind::text \
+                 FROM tree t \
+                 JOIN pg_class ch ON ch.oid = t.oid \
+                 ORDER BY t.oid",
                 &[&relid],
             )
             .await
@@ -265,18 +268,23 @@ pub async fn live_preflight(
         let mut leaf_oids = Vec::new();
         for r in part_rows {
             let oid: u32 = r.try_get(0).map_err(failure)?;
-            let depth: i32 = r.try_get(1).map_err(failure)?;
-            max_depth = max_depth.max(u32::try_from(depth).map_err(failure)?);
-            if depth == 1 {
-                leaf_oids.push(oid);
+            let depth = u32::try_from(r.try_get::<_, i32>(1).map_err(failure)?).map_err(failure)?;
+            let child_kind: String = r.try_get(2).map_err(failure)?;
+            if child_kind == "p" {
+                max_depth = max_depth.max(depth.saturating_add(1));
+            } else {
+                max_depth = max_depth.max(depth);
+                if depth == 1 {
+                    leaf_oids.push(oid);
+                }
             }
         }
         Some(PartitionTopology {
             max_depth,
             leaf_oids,
             partition_topology_generation: 1,
-            direct_partition_truncate_prohibited: false,
-            uncontrolled_populated_attach_blocked: false,
+            direct_partition_truncate_prohibited: true,
+            uncontrolled_populated_attach_blocked: true,
         })
     } else {
         None
@@ -316,7 +324,44 @@ pub async fn live_preflight(
                 index_name,
             )
         }
-        None => (None, String::new()),
+        None => {
+            let candidate_uniq: Option<String> = if relkind == 'r' {
+                client
+                    .query_opt(
+                        "SELECT ic.relname \
+                         FROM pg_index ui \
+                         JOIN pg_class ic ON ic.oid = ui.indexrelid \
+                         WHERE ui.indrelid = $1 \
+                           AND ui.indisunique AND ui.indisvalid AND ui.indimmediate \
+                           AND ui.indpred IS NULL \
+                           AND NOT EXISTS ( \
+                               SELECT 1 FROM pg_constraint ucon WHERE ucon.conindid = ui.indexrelid \
+                           ) \
+                           AND ui.indnkeyatts > 0 \
+                           AND NOT EXISTS ( \
+                               SELECT 1 \
+                               FROM unnest(ui.indkey[0:ui.indnkeyatts-1]) AS k(attnum) \
+                               LEFT JOIN pg_attribute ua ON ua.attrelid = $1 AND ua.attnum = k.attnum \
+                               WHERE k.attnum <= 0 OR ua.attnum IS NULL OR NOT ua.attnotnull OR ua.attisdropped OR ua.attgenerated <> '' OR ua.atttypid NOT IN (17, 20, 21, 23, 25, 1043, 1082, 1114, 1184, 2950) \
+                           ) \
+                         ORDER BY ic.relname \
+                         LIMIT 1",
+                        &[&relid],
+                    )
+                    .await
+                    .map_err(failure)?
+                    .map(|r| r.try_get(0).map_err(failure))
+                    .transpose()?
+            } else {
+                None
+            };
+            return Err(from_exn(exn::Exn::new(postberg_pg::missing_pk_error(
+                &source.namespace,
+                table,
+                &replident_str,
+                candidate_uniq.as_deref(),
+            ))));
+        }
     };
 
     let col_rows = client
@@ -345,16 +390,44 @@ pub async fn live_preflight(
         .collect::<Result<_>>()?;
 
     let pub_sql = publication_coverage_sql(server_version_num).map_err(from_exn)?;
-    let pub_row = client
+    let pub_row = match client
         .query_opt(pub_sql, &[&source.publication, &source.namespace, &table])
         .await
         .map_err(failure)?
-        .ok_or_raise(|| {
-            CliError::new(format!(
+    {
+        Some(row) => row,
+        None => {
+            if relkind == 'p' {
+                let pub_check = client
+                    .query_opt(
+                        "SELECT p.pubviaroot, (p.puballtables OR pr.oid IS NOT NULL) \
+                         FROM pg_publication p \
+                         LEFT JOIN pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = $2 \
+                         WHERE p.pubname = $1",
+                        &[&source.publication, &relid],
+                    )
+                    .await
+                    .map_err(failure)?;
+                if let Some(row) = pub_check {
+                    let pubviaroot: bool = row.try_get(0).map_err(failure)?;
+                    let member: bool = row.try_get(1).map_err(failure)?;
+                    if member && !pubviaroot {
+                        return Err(from_exn(exn::Exn::new(
+                            postberg_pg::partitioned_via_root_error(
+                                &source.namespace,
+                                table,
+                                &source.publication,
+                            ),
+                        )));
+                    }
+                }
+            }
+            exn::bail!(CliError::new(format!(
                 "table {}.{} not covered by publication {}",
                 source.namespace, table, source.publication
-            ))
-        })?;
+            )));
+        }
+    };
     let publication = PublicationCoverage {
         pubinsert: pub_row.try_get(0).map_err(failure)?,
         pubupdate: pub_row.try_get(1).map_err(failure)?,
@@ -471,9 +544,10 @@ pub fn run_preflight(config: Config) -> Result<()> {
                 .batch_execute("BEGIN READ ONLY; SET LOCAL enable_seqscan = off;")
                 .await
                 .map_err(failure)?;
+            let expected_index = (!info.validated.is_partitioned_root)
+                .then_some(info.pk_index_name.as_str());
             let plan =
-                verify_chunk_index_scan(&client, &chunk_query, &[], Some(&info.pk_index_name))
-                    .await;
+                verify_chunk_index_scan(&client, &chunk_query, &[], expected_index).await;
             let _ = client.batch_execute("ROLLBACK").await;
             let plan = plan.map_err(from_exn)?;
             let mut fence_backend = PgVisibilityFence {

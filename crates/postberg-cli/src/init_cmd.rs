@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Implementation of `postberg init [--target local|rest|s3-tables] [--output FILE] [--force]`.
+//! Implementation of `postberg init [--target local|rest|s3-tables|iceberg-s3] [--output FILE]
+//! [--force]`.
 
 #![cfg_attr(
     not(test),
@@ -42,17 +43,19 @@ pub enum InitTarget {
     Local,
     Rest,
     S3Tables,
+    IcebergS3,
 }
 
 impl InitTarget {
-    /// Parse `--target` CLI argument value (`local`, `rest`, `s3-tables`).
+    /// Parse `--target` CLI argument value (`local`, `rest`, `s3-tables`, `iceberg-s3`).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim() {
             "local" => Ok(Self::Local),
             "rest" => Ok(Self::Rest),
             "s3-tables" | "s3_tables" => Ok(Self::S3Tables),
+            "iceberg-s3" | "iceberg_s3" | "s3-cas" | "s3_cas" => Ok(Self::IcebergS3),
             other => bail!(CliError::new(format!(
-                "unsupported --target `{other}` (expected local, rest, or s3-tables)"
+                "unsupported --target `{other}` (expected local, rest, s3-tables, or iceberg-s3)"
             ))),
         }
     }
@@ -63,6 +66,7 @@ impl InitTarget {
             Self::Local => "local",
             Self::Rest => "rest",
             Self::S3Tables => "s3-tables",
+            Self::IcebergS3 => "iceberg-s3",
         }
     }
 }
@@ -103,7 +107,7 @@ pub struct InitOutput {
 
 /// Usage line for `postberg init`.
 pub fn usage() -> &'static str {
-    "usage: postberg init [--target local|rest|s3-tables] [--output FILE] [--force]"
+    "usage: postberg init [--target local|rest|s3-tables|iceberg-s3] [--output FILE] [--force]"
 }
 
 /// Parse arguments following the `init` subcommand.
@@ -252,13 +256,49 @@ spool_dir = "./postberg-data/spool"
 metrics_addr = "{DEFAULT_METRICS_ADDR}"
 "#
         ),
+        InitTarget::IcebergS3 => format!(
+            r#"# Postberg configuration (target: iceberg-s3 — serverless S3-CAS Iceberg catalog)
+# Set PGPASSWORD and AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or aws_profile / IAM role)
+# in the environment before running `postberg run`. No external catalog server is required.
+
+[source]
+host = "127.0.0.1"
+port = 5432
+database = "postgres"
+user = "postberg"
+slot = "postberg_slot"
+publication = "postberg_pub"
+namespace = "public"
+tables = ["items"]
+
+[destination]
+kind = "iceberg-s3"
+iceberg_version = 3
+warehouse = "s3://warehouse/postberg"
+namespace = "public"
+endpoint = "http://127.0.0.1:9000"  # omit for AWS S3
+region = "us-east-1"
+# aws_profile = "postberg"
+# checkpoint_location = "s3://warehouse/checkpoints/postberg"  # defaults to <warehouse>/_postberg_checkpoints/<slot>
+
+[destination.retention]
+retention_owner = "postberg"
+exclusion = "inception_exclusion"
+list_delete_granted = false
+
+[sync]
+directory = "./postberg-data"
+spool_dir = "./postberg-data/spool"
+metrics_addr = "{DEFAULT_METRICS_ADDR}"
+"#
+        ),
     }
 }
 
 /// Render the PostgreSQL role, replication privilege, and publication setup SQL for `target`.
 pub fn render_postgres_setup_sql(target: InitTarget) -> String {
     match target {
-        InitTarget::Local | InitTarget::Rest => r#"-- 1. Verify logical replication is enabled (requires wal_level = logical):
+        InitTarget::Local | InitTarget::Rest | InitTarget::IcebergS3 => r#"-- 1. Verify logical replication is enabled (requires wal_level = logical):
 SHOW wal_level;
 
 -- 2. Create the Postberg role and grant replication + read privileges:
@@ -473,6 +513,10 @@ mod tests {
                     let s3t = cfg.s3_tables.as_ref().unwrap();
                     assert_eq!(s3t.checkpoint_region()?, "us-east-1");
                     assert!(cfg.checkpoint_location.is_some());
+                    assert!(cfg.retention.is_some());
+                }
+                InitTarget::IcebergS3 => {
+                    assert!(cfg.iceberg_s3.is_some());
                     assert!(cfg.retention.is_some());
                 }
             }

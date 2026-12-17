@@ -51,6 +51,8 @@ use postberg_iceberg::LocalStore;
 use postberg_iceberg::PermitPool;
 use postberg_iceberg::RestCatalog;
 use postberg_iceberg::S3AimdLimiter;
+use postberg_iceberg::S3CasCatalog;
+use postberg_iceberg::S3CasConfig;
 use postberg_iceberg::S3Store;
 use postberg_iceberg::S3TablesCatalog;
 use postberg_iceberg::S3TablesConfig;
@@ -120,8 +122,8 @@ impl Config {
         };
         let catalog: Arc<dyn IcebergCatalog> = if let Some(t) = &self.s3_tables {
             ensure!(
-                self.remote.is_none(),
-                CliError::new("choose either [remote] or [s3_tables]")
+                self.remote.is_none() && self.iceberg_s3.is_none(),
+                CliError::new("choose a single remote destination")
             );
             let policy = self.retention.ok_or_raise(|| {
                 CliError::new("S3 Tables requires retention ownership or verified catalog bounds")
@@ -148,6 +150,28 @@ impl Config {
                 })
                 .map_err(from_exn)?
                 .governed(policy, managed),
+            )
+        } else if let Some(cas) = &self.iceberg_s3 {
+            let table = name
+                .as_ref()
+                .or(cas.table.as_ref())
+                .or_else(|| self.source.as_ref().and_then(|s| s.table.as_ref()))
+                .ok_or_raise(|| CliError::new("missing destination.table for iceberg-s3"))?
+                .clone();
+            Arc::new(
+                S3CasCatalog::with_aimd(
+                    &S3CasConfig {
+                        warehouse: cas.warehouse.clone(),
+                        namespace: self.resolved_iceberg_s3_namespace(),
+                        table,
+                        endpoint: cas.endpoint.clone(),
+                        region: cas.region.clone(),
+                        aws_profile: cas.aws_profile.clone(),
+                    },
+                    aimd.clone(),
+                )
+                .map_err(from_exn)?
+                .governed(self.retention),
             )
         } else if let Some(r) = &self.remote {
             let table = name
@@ -386,6 +410,20 @@ impl Config {
                     .with_default_pool(PermitPool::Control),
             ));
         }
+        if let Some(cas) = &self.iceberg_s3 {
+            let prefix = self.resolved_iceberg_s3_checkpoint_location()?;
+            return Ok(Arc::new(
+                S3Store::from_options(
+                    cas.endpoint.as_deref(),
+                    cas.region.as_deref(),
+                    cas.aws_profile.as_deref(),
+                    &prefix,
+                )
+                .map_err(from_exn)?
+                .with_aimd(aimd.clone())
+                .with_default_pool(PermitPool::Control),
+            ));
+        }
         Ok(Arc::new(
             LocalStore::new(&self.directory.join("checkpoint")).map_err(from_exn)?,
         ))
@@ -400,6 +438,13 @@ impl Config {
                 t.table_bucket_arn,
                 t.namespace,
                 t.table.as_deref().unwrap_or(name)
+            )
+        } else if let Some(cas) = &self.iceberg_s3 {
+            format!(
+                "{}/{}/{}",
+                cas.warehouse.trim().trim_end_matches('/'),
+                self.resolved_iceberg_s3_namespace(),
+                cas.table.as_deref().unwrap_or(name)
             )
         } else {
             self.directory
@@ -433,7 +478,7 @@ impl Config {
     }
 
     fn checkpoint_epoch(&self, store: &dyn Store) -> Result<u64> {
-        let epoch = if self.remote.is_none() && self.s3_tables.is_none() {
+        let epoch = if !self.is_remote_destination() {
             Checkpoint::next_epoch(store).map_err(from_exn)?
         } else {
             self.writer_epoch.unwrap_or(1)
@@ -453,8 +498,7 @@ impl Config {
             // Local DELETE requests are synchronous under the exclusive directory
             // lock. Remote handoff needs a sweep-specific drain attestation.
             ensure!(
-                (self.remote.is_none() && self.s3_tables.is_none())
-                    || self.drained_sweep.as_ref() == Some(&token),
+                !self.is_remote_destination() || self.drained_sweep.as_ref() == Some(&token),
                 CliError::new(format!(
                     "terminate old writer, drain DELETE requests and set drained_sweep to {token}"
                 ))
@@ -592,6 +636,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
     ))?;
     let store = config.protected_store_with_aimd(&aimd)?;
     let epoch = config.checkpoint_epoch(&*store)?;
+    let mut partition_leaves = lineage.partition_leaves.clone();
     let (mut slot, observation) = live_slot(source, lineage)?;
     let existing =
         Checkpoint::verify_slot(&*store, observation.as_ref(), &mut slot).map_err(from_exn)?;
@@ -879,18 +924,28 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         reload_tx,
     );
     let build_loop = |coords: Vec<Coordinator>,
-                      rx: Option<std::sync::mpsc::Receiver<Vec<String>>>|
+                      rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+                      leaves: std::collections::BTreeMap<u32, Vec<u32>>|
      -> Result<replication::ReplicationLoop> {
         let verifier = certification.clone();
         let handle = rt.handle().clone();
         let resolver_cert = certification.clone();
         let resolver_handle = rt.handle().clone();
+        let leaves_cert = certification.clone();
+        let leaves_handle = rt.handle().clone();
         let mut lp = replication::ReplicationLoop::certified(coords, &config, move || {
             let current = verifier.lock().unwrap().clone();
             handle
                 .block_on(current.verify())
                 .map_err(replication::classify_pg_transport)
         })?
+        .with_partition_leaves(leaves)
+        .with_partition_leaves_refresher(move |root_oids| {
+            let cert = leaves_cert.lock().unwrap().clone();
+            leaves_handle
+                .block_on(cert.fetch_partition_leaves(root_oids))
+                .map_err(replication::classify_pg_transport)
+        })
         .with_relation_resolver(move |wire, current, tx_xid| {
             let cert = resolver_cert.lock().unwrap().clone();
             let cat = resolver_handle
@@ -907,7 +962,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
         }
         Ok(lp)
     };
-    let mut replication = build_loop(coordinators, Some(reload_rx))?;
+    let mut replication = build_loop(coordinators, Some(reload_rx), partition_leaves.clone())?;
     let mut watchdog = ProgressWatchdog::new(
         replication.acked_lsn(),
         config.max_no_progress_replays.unwrap_or(3),
@@ -941,6 +996,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                     config.wire_limit(),
                     &mut source_credits,
                 ))?;
+                partition_leaves = new_lineage.partition_leaves.clone();
                 let (mut new_slot, new_obs) = live_slot(source, new_lineage)?;
                 let _ = Checkpoint::verify_slot(&*store, new_obs.as_ref(), &mut new_slot)
                     .map_err(from_exn)?;
@@ -950,7 +1006,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                         open(i, binding, None)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                replication = build_loop(fresh_coords, saved_rx)?;
+                replication = build_loop(fresh_coords, saved_rx, partition_leaves.clone())?;
                 rt.block_on(reconnected.start(replication.acked_lsn()))
                     .map_err(from_exn)?;
                 current_pg = reconnected;
@@ -984,6 +1040,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                     ));
                     match conn_res {
                         Ok((mut next_pg, new_lineage)) => {
+                            let new_leaves = new_lineage.partition_leaves.clone();
                             // Verify slot lineage and WAL coverage against the durable
                             // checkpoint OUTSIDE Tokio; fail closed immediately on any
                             // slot recreation or frontier mismatch (do not retry).
@@ -1012,8 +1069,12 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                                     let start_lsn = cp.root().checkpointed_lsn;
                                     match rt.block_on(next_pg.start(start_lsn)).map_err(from_exn) {
                                         Ok(()) => {
-                                            reconnected_state =
-                                                Some((next_pg, next_cert, verified_slot));
+                                            reconnected_state = Some((
+                                                next_pg,
+                                                next_cert,
+                                                verified_slot,
+                                                new_leaves,
+                                            ));
                                             break;
                                         }
                                         Err(s_err) => {
@@ -1047,7 +1108,8 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                     break Ok(());
                 }
                 match reconnected_state {
-                    Some((next_pg, next_cert, verified_slot)) => {
+                    Some((next_pg, next_cert, verified_slot, new_leaves)) => {
+                        partition_leaves = new_leaves;
                         *certification.lock().unwrap() = Arc::new(next_cert);
                         let fresh_coords = (0..names.len())
                             .map(|i| {
@@ -1064,7 +1126,7 @@ fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> 
                             postberg_pg::validate_live_catalog_against_relation(rel, &cat)
                                 .map_err(from_exn)?;
                         }
-                        replication = build_loop(fresh_coords, saved_rx)?;
+                        replication = build_loop(fresh_coords, saved_rx, partition_leaves.clone())?;
                         current_pg = next_pg;
                     }
                     None => break Err(err),
@@ -1486,10 +1548,7 @@ fn run_maintenance_with_checkpoint(
                 .map_err(from_exn)?
                 .ok_or_raise(|| CliError::new("no snapshot"))?;
             ensure!(
-                s.slot == "demo"
-                    && config.source.is_none()
-                    && config.remote.is_none()
-                    && config.s3_tables.is_none(),
+                s.slot == "demo" && config.source.is_none() && !config.is_remote_destination(),
                 CliError::new("manual compaction requires the slot checkpoint")
             );
             Coordinator::open(

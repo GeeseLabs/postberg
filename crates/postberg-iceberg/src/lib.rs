@@ -14,6 +14,10 @@
 
 mod error;
 pub use error::*;
+mod s3_cas;
+pub use s3_cas::S3CasCatalog;
+pub use s3_cas::S3CasConfig;
+pub use s3_cas::encoded_namespace_path;
 mod s3_tables;
 pub use s3_tables::S3TablesCatalog;
 pub use s3_tables::S3TablesConfig;

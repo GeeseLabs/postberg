@@ -84,8 +84,11 @@ impl EncodedPk {
         self.0.extend(v);
         self
     }
-    pub fn utf8(mut self, v: &str) -> Self {
-        for b in v.bytes() {
+    pub fn utf8(self, v: &str) -> Self {
+        self.bytes(v.as_bytes())
+    }
+    pub fn bytes(mut self, v: &[u8]) -> Self {
+        for &b in v {
             self.0.push(b);
             if b == 0 {
                 self.0.push(255)

@@ -53,7 +53,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/postberg dist/
-          cp LICENSE README.md postberg.example.toml postberg.rds-s3tables.example.toml dist/
+          cp LICENSE README.md postberg.example.toml postberg.iceberg-s3.example.toml postberg.rds-s3tables.example.toml dist/
           tar -C dist -czf postberg-${{ github.ref_name }}-${{ matrix.target }}.tar.gz .
 
       - uses: actions/upload-artifact@v4
