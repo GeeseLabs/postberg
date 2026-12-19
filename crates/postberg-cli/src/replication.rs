@@ -992,14 +992,7 @@ impl ReplicationLoop {
                 }
             }
             let s = t.coordinator.state();
-            let rows: u64 = s
-                .files
-                .iter()
-                .map(|(id, f)| {
-                    let deleted = s.stats.get(id).map_or(0, |st| st.deleted);
-                    f.count.saturating_sub(deleted)
-                })
-                .sum();
+            let rows = crate::metrics::estimated_rows(s);
             table_updates.push((name, s.lsn, s.id, rows, s.files.len() as u64));
         }
         // Prefer live OS RSS / cgroup anon memory; fall back to tracked resident

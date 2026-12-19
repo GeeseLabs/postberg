@@ -344,7 +344,7 @@ pub fn execute_init(args: &InitArgs) -> Result<InitOutput> {
     }
     if args.output.exists() && !args.force {
         bail!(CliError::new(format!(
-            "refusing to overwrite existing file `{}` (pass --force to overwrite)",
+            "refusing to overwrite existing file `{}` (choose another path with --output FILE or pass --force to overwrite)",
             args.output.display()
         )));
     }
