@@ -24,6 +24,10 @@ use exn::OptionExt;
 use exn::ResultExt;
 use exn::bail;
 use exn::ensure;
+use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+use goose_iceberg_catalog::WriteOrigin;
+use goose_iceberg_catalog::check_managed_write;
 use reqwest::blocking::Client;
 use reqwest::blocking::RequestBuilder;
 use serde::Deserialize;
@@ -733,21 +737,119 @@ impl IcebergCatalog for LocalFsCatalog {
     }
     fn prepare(&self, s: &State) -> Result<()> {
         let _lock = self.lock()?;
-        if self.metadata()?.is_null() {
+        let meta = self.metadata()?;
+        if meta.is_null() {
             let meta = initial_table_metadata(self.store.root(), s)?;
             self.install(&meta)?;
+        } else {
+            check_postberg_ownership(self.store.root(), &meta)?;
         }
         Ok(())
     }
     fn submit(&self, body: &Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut meta = self.metadata()?;
-        apply_catalog_updates(&mut meta, body, None)?;
+        apply_catalog_updates(self.store.root(), &mut meta, body, None)?;
         self.install(&meta)
     }
 }
 
+pub(crate) fn postberg_write_origin() -> WriteOrigin {
+    WriteOrigin::managed(MANAGED_BY_POSTBERG)
+}
+
+pub(crate) fn initial_table_properties(version: u8) -> serde_json::Map<String, Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "format-version".to_owned(),
+        Value::String(version.to_string()),
+    );
+    properties.insert(
+        MANAGED_BY_PROPERTY.to_owned(),
+        Value::String(MANAGED_BY_POSTBERG.to_owned()),
+    );
+    properties
+}
+
+/// Build the Iceberg REST `CreateTable` request payload with Postberg ownership properties.
+pub fn rest_create_table_payload(name: &str, location: &str, state: &State) -> Value {
+    json!({
+        "name": name,
+        "location": location,
+        "schema": state.schema,
+        "properties": initial_table_properties(state.version),
+    })
+}
+
+fn extract_properties(meta: &Value) -> BTreeMap<String, String> {
+    meta.get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect()
+}
+
+/// Verify that Postberg is authorized to mutate `meta` under `goose.managed_by`.
+///
+/// Unmanaged tables (missing or blank property) and `"postberg"`-owned tables pass;
+/// tables owned by another manager fail closed with [`crate::CatalogError::OwnershipConflict`].
+pub fn check_postberg_ownership(table_name: &str, meta: &Value) -> Result<()> {
+    if meta.is_null() {
+        return Ok(());
+    }
+    let properties = extract_properties(meta);
+    check_managed_write(table_name, &properties, &postberg_write_origin())
+        .map_err(crate::error::failure)
+}
+
+pub(crate) fn ensure_postberg_managed_property(table_name: &str, meta: &mut Value) -> Result<()> {
+    check_postberg_ownership(table_name, meta)?;
+    let properties = meta
+        .as_object_mut()
+        .ok_or_raise(|| IcebergError::new("invalid table metadata object"))?
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !properties.is_object() {
+        *properties = Value::Object(serde_json::Map::new());
+    }
+    let map = properties
+        .as_object_mut()
+        .ok_or_raise(|| IcebergError::new("invalid table properties object"))?;
+    let needs_stamp = map
+        .get(MANAGED_BY_PROPERTY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if needs_stamp {
+        map.insert(
+            MANAGED_BY_PROPERTY.to_owned(),
+            Value::String(MANAGED_BY_POSTBERG.to_owned()),
+        );
+    }
+    Ok(())
+}
+
+/// Iceberg `set-properties` update that stamps `goose.managed_by = "postberg"` on an
+/// unmanaged table. Returns `None` when the table already carries an owner.
+pub(crate) fn postberg_stamp_update(meta: &Value) -> Option<Value> {
+    let unmanaged = extract_properties(meta)
+        .get(MANAGED_BY_PROPERTY)
+        .is_none_or(|owner| owner.trim().is_empty());
+    unmanaged.then(|| {
+        json!({
+            "action": "set-properties",
+            "updates": { MANAGED_BY_PROPERTY: MANAGED_BY_POSTBERG },
+        })
+    })
+}
+
 pub(crate) fn initial_table_metadata(location: &str, s: &State) -> Result<Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        MANAGED_BY_PROPERTY.to_owned(),
+        Value::String(MANAGED_BY_POSTBERG.to_owned()),
+    );
     let mut meta = json!({
         "last-updated-ms": SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -759,7 +861,7 @@ pub(crate) fn initial_table_metadata(location: &str, s: &State) -> Result<Value>
         "partition-specs": [{"spec-id": 0, "fields": []}],
         "default-spec-id": 0,
         "last-partition-id": 999,
-        "properties": {},
+        "properties": properties,
         "sort-orders": [{"order-id": 0, "fields": []}],
         "default-sort-order-id": 0,
         "schemas": [s.schema],
@@ -780,10 +882,12 @@ pub(crate) fn initial_table_metadata(location: &str, s: &State) -> Result<Value>
 const MAX_METADATA_LOG_ENTRIES: usize = 100;
 
 pub(crate) fn apply_catalog_updates(
+    table_name: &str,
     meta: &mut Value,
     body: &Value,
     prev_metadata_location: Option<&str>,
 ) -> Result<()> {
+    ensure_postberg_managed_property(table_name, meta)?;
     let prev_updated = meta["last-updated-ms"].as_u64().unwrap_or(0);
     ensure!(
         body["requirements"] == requirements(meta, current(meta)),
@@ -843,6 +947,33 @@ pub(crate) fn apply_catalog_updates(
                     .ok_or_raise(|| IcebergError::new("missing schemas"))?
                     .push(u["schema"].clone());
                 meta["last-column-id"] = json!(next_last);
+            }
+            Some("set-properties") => {
+                let updates = u["updates"]
+                    .as_object()
+                    .ok_or_raise(|| IcebergError::new("missing property updates"))?;
+                let properties = meta
+                    .as_object_mut()
+                    .ok_or_raise(|| IcebergError::new("invalid table metadata object"))?
+                    .entry("properties")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !properties.is_object() {
+                    *properties = Value::Object(serde_json::Map::new());
+                }
+                let map = properties
+                    .as_object_mut()
+                    .ok_or_raise(|| IcebergError::new("invalid table properties object"))?;
+                for (key, value) in updates {
+                    if value.is_null() {
+                        map.remove(key);
+                    } else {
+                        ensure!(
+                            value.is_string(),
+                            IcebergError::new("invalid property value")
+                        );
+                        map.insert(key.clone(), value.clone());
+                    }
+                }
             }
             Some("set-current-schema") => {
                 meta["current-schema-id"] = if u["schema-id"] == -1 {
@@ -1252,13 +1383,11 @@ impl IcebergCatalog for RestCatalog {
         self.load_metadata()
     }
     fn prepare(&self, s: &State) -> Result<()> {
-        if self.metadata()?.is_null() {
-            self.send_create(&json!({
-                "name": self.name,
-                "location": self.store.root(),
-                "schema": s.schema,
-                "properties": {"format-version": s.version.to_string()}
-            }))?;
+        let meta = self.metadata()?;
+        if meta.is_null() {
+            self.send_create(&rest_create_table_payload(&self.name, self.store.root(), s))?;
+        } else {
+            check_postberg_ownership(&self.name, &meta)?;
         }
         Ok(())
     }
@@ -1339,6 +1468,7 @@ fn requirements(meta: &Value, expected: u64) -> Value {
 /// Build a conditional Iceberg catalog update that expires unreferenced historical snapshots.
 pub fn expire_snapshots_request(meta: &Value, snapshot_ids: &[u64]) -> Result<Value> {
     validate_descriptor(meta)?;
+    check_postberg_ownership(meta["location"].as_str().unwrap_or("<unknown>"), meta)?;
     ensure!(
         !snapshot_ids.is_empty(),
         IcebergError::new("empty snapshot expiration list")
@@ -1361,9 +1491,13 @@ pub fn expire_snapshots_request(meta: &Value, snapshot_ids: &[u64]) -> Result<Va
         snapshot_ids.iter().all(|id| !protected.contains(id)),
         IcebergError::new("cannot expire a referenced snapshot")
     );
+    let mut updates = vec![json!({"action": "remove-snapshots", "snapshot-ids": snapshot_ids})];
+    if let Some(stamp) = postberg_stamp_update(meta) {
+        updates.push(stamp);
+    }
     Ok(json!({
         "requirements": requirements(meta, head_id),
-        "updates": [{"action": "remove-snapshots", "snapshot-ids": snapshot_ids}]
+        "updates": updates
     }))
 }
 
@@ -1390,6 +1524,7 @@ fn stage(
         IcebergError::new("partitioned publication requires a matching writer")
     );
     validate_descriptor(meta)?;
+    check_postberg_ownership(meta["location"].as_str().unwrap_or("<unknown>"), meta)?;
     ensure!(
         head(meta)? == (expected != 0).then_some(expected),
         IcebergError::new("catalog CAS conflict")
@@ -1473,6 +1608,9 @@ fn stage(
         json!({"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":s.id}),
     );
     retain_history(meta, &mut updates, s)?;
+    if let Some(stamp) = postberg_stamp_update(meta) {
+        updates.push(stamp);
+    }
     let requirements = requirements(meta, expected);
     Ok(json!({"requirements":requirements,"updates":updates}))
 }

@@ -260,6 +260,8 @@ impl Coordinator {
         let _metadata = Credits::catalog()?;
         let loaded = if managed {
             let meta = catalog.metadata().map_err(from_exn)?;
+            postberg_iceberg::check_postberg_ownership(catalog.store().root(), &meta)
+                .map_err(from_exn)?;
             // Only the relation is needed before bind. Decode immutable
             // manifests once, after pending proposals have been resolved.
             if let Some(id) = postberg_iceberg::head(&meta).map_err(from_exn)? {
@@ -296,6 +298,11 @@ impl Coordinator {
             version,
             ..State::default()
         });
+        if state.version != version || state.slot != slot {
+            let meta = catalog.metadata().map_err(from_exn)?;
+            postberg_iceberg::check_postberg_ownership(catalog.store().root(), &meta)
+                .map_err(from_exn)?;
+        }
         ensure!(
             state.version == version && state.slot == slot,
             EngineError::new("slot or version mismatch")
@@ -348,6 +355,8 @@ impl Coordinator {
     fn recover_loaded(&mut self) -> Result<()> {
         let _metadata = Credits::catalog()?;
         let meta = self.catalog.metadata().map_err(from_exn)?;
+        postberg_iceberg::check_postberg_ownership(self.catalog.store().root(), &meta)
+            .map_err(from_exn)?;
         if self.state.id != 0 {
             bind_dictionary(&mut self.state, &meta, 0)?;
         }

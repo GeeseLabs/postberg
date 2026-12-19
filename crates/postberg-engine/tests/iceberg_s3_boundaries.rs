@@ -23,13 +23,18 @@ use common::slot;
 use postberg_engine::Coordinator;
 use postberg_engine::Crash;
 use postberg_engine::checkpoint::Checkpoint;
+use postberg_iceberg::CatalogError;
 use postberg_iceberg::Exclusion;
 use postberg_iceberg::IcebergCatalog;
 use postberg_iceberg::LocalStore;
+use postberg_iceberg::MANAGED_BY_GOOSEFLOW;
+use postberg_iceberg::MANAGED_BY_POSTBERG;
+use postberg_iceberg::MANAGED_BY_PROPERTY;
 use postberg_iceberg::MemoryStore;
 use postberg_iceberg::Retention;
 use postberg_iceberg::S3CasCatalog;
 use postberg_iceberg::Store;
+use postberg_iceberg::WriteOrigin;
 use postberg_iceberg::read_parquet;
 use postberg_iceberg::read_puffin;
 use postberg_index::InMemoryPkIndex;
@@ -277,5 +282,198 @@ fn s3_cas_gc_sweeps_retired_v_versioned_uuid_metadata_files() -> TestResult<()> 
             .is_ok(),
         "active metadata file must survive"
     );
+    Ok(())
+}
+
+#[test]
+fn s3_cas_coordinator_enforces_managed_by_postberg_ownership() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = open_local_s3_cas(dir.path(), "public", "orders", None)?;
+
+    let rel = Relation {
+        id: 7,
+        namespace: "public".into(),
+        name: "orders".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                name: "id".into(),
+                oid: 25,
+                typmod: -1,
+                key: true,
+                id: 1,
+                attnum: 1,
+                initial_default: None,
+            },
+            Column {
+                name: "val".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                id: 2,
+                attnum: 2,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: [(1, 1), (2, 2)].into_iter().collect(),
+        relfilenode: Some(0),
+    };
+
+    // 1. Coordinator-created S3-CAS table is stamped goose.managed_by = "postberg"
+    // and protected against ad-hoc writes/drops.
+    let mut coord = Coordinator::open(
+        cat.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+        Some(rel.clone()),
+        "slot",
+        3,
+    )?;
+    coord.insert(row("k1"))?;
+    coord.flush(10, Crash::None)?;
+
+    let meta = cat.metadata()?;
+    assert_eq!(meta["properties"][MANAGED_BY_PROPERTY], MANAGED_BY_POSTBERG);
+
+    let ident = cat
+        .inner()
+        .list_tables(&cat.inner().list_namespaces(None).unwrap()[0])
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "orders")
+        .expect("orders table ident");
+    let loaded = cat.inner().load_table(&ident).unwrap();
+    let adhoc_err = cat
+        .inner()
+        .commit_table(&ident, &loaded.etag, &loaded.metadata)
+        .unwrap_err();
+    assert!(
+        matches!(
+            adhoc_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ),
+        "expected OwnershipConflict on ad-hoc commit, got: {adhoc_err}"
+    );
+    let drop_err = cat.inner().drop_table(&ident, false).unwrap_err();
+    assert!(
+        matches!(
+            drop_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ),
+        "expected OwnershipConflict on ad-hoc drop, got: {drop_err}"
+    );
+
+    // 2. Coordinator::open fails closed when targeting a foreign-managed (gooseflow) table.
+    let foreign_dir = tempfile::tempdir()?;
+    let foreign_cat = open_local_s3_cas(foreign_dir.path(), "public", "flow_orders", None)?;
+    // Seed a table managed by gooseflow using an explicit gooseflow write origin.
+    let mut seed_meta = meta.clone();
+    seed_meta["location"] = json!(foreign_cat.table_location());
+    seed_meta["snapshots"] = json!([]);
+    seed_meta["snapshot-log"] = json!([]);
+    seed_meta["metadata-log"] = json!([]);
+    seed_meta["refs"] = json!({});
+    seed_meta["last-sequence-number"] = json!(0);
+    seed_meta["next-row-id"] = json!(0);
+    seed_meta
+        .as_object_mut()
+        .unwrap()
+        .remove("current-snapshot-id");
+    seed_meta["properties"][MANAGED_BY_PROPERTY] = json!(MANAGED_BY_GOOSEFLOW);
+    let foreign_ns = ident.namespace.clone();
+    foreign_cat
+        .inner()
+        .create_namespace(&foreign_ns, std::collections::BTreeMap::new())
+        .unwrap();
+    let foreign_ident = {
+        let mut i = ident.clone();
+        i.name = "flow_orders".into();
+        i
+    };
+    let foreign_handle = foreign_cat
+        .inner()
+        .table_handle(foreign_ident, foreign_cat.table_location())
+        .unwrap()
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW));
+    let foreign_bytes = serde_json::to_vec(&seed_meta)?;
+    goose_iceberg_catalog_cas_create(&foreign_handle, &foreign_bytes)?;
+
+    let err = match Coordinator::open(
+        foreign_cat,
+        Arc::new(InMemoryPkIndex::default()),
+        Some(rel.clone()),
+        "slot",
+        3,
+    ) {
+        Ok(_) => panic!("expected Coordinator::open to reject foreign-managed table"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            postberg_engine::find_error::<CatalogError>(&err),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_GOOSEFLOW && writer == MANAGED_BY_POSTBERG
+        ),
+        "expected OwnershipConflict from Coordinator::open, got: {err}"
+    );
+
+    // 3. Coordinator::open accepts an unmanaged pre-v1.0 table and stamps goose.managed_by on
+    //    flush.
+    let legacy_dir = tempfile::tempdir()?;
+    let legacy_cat = open_local_s3_cas(legacy_dir.path(), "public", "legacy_orders", None)?;
+    seed_meta["location"] = json!(legacy_cat.table_location());
+    seed_meta["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove(MANAGED_BY_PROPERTY);
+    legacy_cat
+        .inner()
+        .create_namespace(&foreign_ns, std::collections::BTreeMap::new())
+        .unwrap();
+    let legacy_ident = {
+        let mut i = ident;
+        i.name = "legacy_orders".into();
+        i
+    };
+    let legacy_handle = legacy_cat
+        .inner()
+        .table_handle(legacy_ident, legacy_cat.table_location())
+        .unwrap();
+    let legacy_bytes = serde_json::to_vec(&seed_meta)?;
+    goose_iceberg_catalog_cas_create(&legacy_handle, &legacy_bytes)?;
+
+    let mut legacy_coord = Coordinator::open(
+        legacy_cat.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+        Some(rel),
+        "slot",
+        3,
+    )?;
+    legacy_coord.insert(row("k1"))?;
+    legacy_coord.flush(10, Crash::None)?;
+    assert_eq!(
+        legacy_cat.metadata()?["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+    Ok(())
+}
+
+fn goose_iceberg_catalog_cas_create(
+    handle: &impl postberg_iceberg::GooseCatalog,
+    metadata: &[u8],
+) -> TestResult<()> {
+    handle
+        .compare_and_swap(None, metadata)
+        .map_err(|e| exn::Exn::new(postberg_iceberg::IcebergError::new(e.to_string())))?;
     Ok(())
 }

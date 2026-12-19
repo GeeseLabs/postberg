@@ -154,6 +154,10 @@ impl Mock {
                     data["properties"]["format-version"],
                     self.version.to_string()
                 );
+                assert_eq!(
+                    data["properties"][postberg_iceberg::MANAGED_BY_PROPERTY],
+                    postberg_iceberg::MANAGED_BY_POSTBERG
+                );
                 self.meta = json!({"table-uuid":"uuid","location":LOCATION,"format-version":self.version,
                     "last-updated-ms":1,"last-sequence-number":0,"last-column-id":2,"last-partition-id":999,
                     "default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"next-row-id":0,"schemas":[data["schema"]],"current-schema-id":0,"snapshots":[]});

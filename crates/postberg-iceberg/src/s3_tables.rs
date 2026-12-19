@@ -144,6 +144,15 @@ fn delegated(request: RequestBuilder) -> RequestBuilder {
     request.header("X-Iceberg-Access-Delegation", "vended-credentials")
 }
 
+/// Build the AWS S3 Tables `CreateTable` request payload with Postberg ownership properties.
+pub fn s3_tables_create_table_payload(name: &str, initial: &State) -> Value {
+    json!({
+        "name": name,
+        "schema": initial.schema,
+        "properties": crate::catalog::initial_table_properties(initial.version),
+    })
+}
+
 struct Table {
     client: SignedClient,
     base: String,
@@ -173,11 +182,11 @@ impl Table {
     }
 
     fn create(&self, initial: &State) -> Result<Value> {
-        let request = self.client.http.post(&self.base).json(&json!({
-            "name":self.name,
-            "schema":initial.schema,
-            "properties":{"format-version":initial.version.to_string()}
-        }));
+        let request = self
+            .client
+            .http
+            .post(&self.base)
+            .json(&s3_tables_create_table_payload(&self.name, initial));
         let response = self.client.send(delegated(request))?;
         if response.status() == 409 {
             return self.reload();
@@ -546,6 +555,7 @@ impl IcebergCatalog for S3TablesCatalog {
             None => self.table.create(initial)?,
         };
         let meta = &result["metadata"];
+        crate::catalog::check_postberg_ownership(&self.table.name, meta)?;
         ensure!(
             current(meta) == 0 && meta["format-version"] == initial.version,
             IcebergError::new("expected empty table with matching format")

@@ -14,17 +14,27 @@
 
 use std::sync::Arc;
 
+use goose_iceberg_catalog::Catalog as _;
+use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use postberg_iceberg::CatalogRejection;
 use postberg_iceberg::IcebergCatalog;
+use postberg_iceberg::LocalFsCatalog;
 use postberg_iceberg::LocalStore;
+use postberg_iceberg::RestCatalog;
 use postberg_iceberg::S3CasCatalog;
 use postberg_iceberg::State;
 use postberg_iceberg::Store;
 use postberg_iceberg::commit_request;
 use postberg_iceberg::expire_snapshots_request;
 use postberg_iceberg::find_error;
+use postberg_iceberg::rest_create_table_payload;
+use postberg_iceberg::s3_tables_create_table_payload;
 use serde_json::json;
 
 type TestResult<T = ()> = std::result::Result<T, exn::Exn>;
@@ -86,6 +96,10 @@ fn s3_cas_prepare_commit_reload_schema_evolution_and_expire() -> TestResult<()> 
     let (meta0, loc0) = catalog.metadata_with_location()?;
     assert_eq!(meta0["format-version"], 3);
     assert_eq!(meta0["location"], catalog.table_location());
+    assert_eq!(
+        meta0["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
     assert!(
         loc0.as_deref()
             .is_some_and(|p| p.contains("/metadata/v00001-") && p.ends_with(".metadata.json")),
@@ -440,5 +454,537 @@ fn local_store_put_if_match_on_missing_key_returns_precondition_conflict() -> Te
         find_error::<postberg_iceberg::PreconditionConflict>(&err).is_some(),
         "expected PreconditionConflict, got: {err}"
     );
+    Ok(())
+}
+
+fn raw_table_metadata(
+    location: &str,
+    state: &State,
+    managed_by: Option<&str>,
+) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    if let Some(owner) = managed_by {
+        properties.insert(
+            MANAGED_BY_PROPERTY.to_owned(),
+            serde_json::Value::String(owner.to_owned()),
+        );
+    }
+    let mut meta = json!({
+        "format-version": state.version,
+        "table-uuid": uuid::Uuid::new_v4().to_string(),
+        "location": location,
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_700_000_000_000u64,
+        "last-column-id": state.last_column,
+        "schemas": [state.schema],
+        "current-schema-id": state.epoch,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "default-spec-id": 0,
+        "last-partition-id": 999,
+        "properties": properties,
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "default-sort-order-id": 0,
+        "refs": {}
+    });
+    if state.version == 3 {
+        meta["next-row-id"] = json!(0);
+    }
+    meta
+}
+
+#[test]
+fn created_tables_and_payload_builders_stamp_managed_by_postberg() -> TestResult<()> {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    let state = initial_state(3);
+
+    // Offline payload builders for REST and S3 Tables carry goose.managed_by = "postberg".
+    let rest_payload = rest_create_table_payload("orders", "s3://bucket/wh/orders", &state);
+    assert_eq!(rest_payload["properties"]["format-version"], "3");
+    assert_eq!(
+        rest_payload["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    let s3_tables_payload = s3_tables_create_table_payload("orders", &state);
+    assert_eq!(s3_tables_payload["properties"]["format-version"], "3");
+    assert_eq!(
+        s3_tables_payload["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    // LocalFsCatalog stamps goose.managed_by = "postberg" on create.
+    let local_dir = tempfile::tempdir()?;
+    let local_cat = LocalFsCatalog::new(local_dir.path())?;
+    local_cat.prepare(&state)?;
+    let local_meta = local_cat.metadata()?;
+    assert_eq!(
+        local_meta["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    // RestCatalog::prepare sends goose.managed_by = "postberg" on create and rejects foreign
+    // existing tables fail-closed.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let captured_create: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let server_captured = captured_create.clone();
+    let foreign_meta =
+        raw_table_metadata("file:///tmp/foreign", &state, Some(MANAGED_BY_GOOSEFLOW));
+    let created_meta = raw_table_metadata("file:///tmp/created", &state, Some(MANAGED_BY_POSTBERG));
+
+    let server = std::thread::spawn(move || {
+        // Expect 3 requests:
+        // 1) GET /v1/namespaces/public/tables/orders -> 404
+        // 2) POST /v1/namespaces/public/tables -> 200 (captures payload)
+        // 3) GET /v1/namespaces/public/tables/foreign -> 200 with gooseflow owner
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let mut lines = head.lines();
+            let req_line = lines.next().unwrap_or("");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+            let mut content_len = 0usize;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = &buf[header_end..header_end + content_len];
+            let (status, resp_body) = match (method, path) {
+                ("GET", "/v1/namespaces/public/tables/orders") => ("404 Not Found", Vec::new()),
+                ("POST", "/v1/namespaces/public/tables") => {
+                    let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    *server_captured.lock().unwrap() = Some(parsed);
+                    let resp = json!({
+                        "metadata-location": "file:///tmp/created/metadata/v1.metadata.json",
+                        "metadata": created_meta,
+                    });
+                    ("200 OK", serde_json::to_vec(&resp).unwrap())
+                }
+                ("GET", "/v1/namespaces/public/tables/foreign") => {
+                    let resp = json!({
+                        "metadata-location": "file:///tmp/foreign/metadata/v1.metadata.json",
+                        "metadata": foreign_meta,
+                    });
+                    ("200 OK", serde_json::to_vec(&resp).unwrap())
+                }
+                _ => ("404 Not Found", Vec::new()),
+            };
+            let resp_head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp_head.as_bytes());
+            let _ = stream.write_all(&resp_body);
+        }
+    });
+
+    let rest_dir = tempfile::tempdir()?;
+    let rest_store = Arc::new(LocalStore::new(rest_dir.path())?);
+    let base = format!("http://{addr}/v1/namespaces/public/tables");
+    let rest_create = RestCatalog::new(rest_store.clone(), base.clone(), "orders".into(), None);
+    rest_create.prepare(&state)?;
+
+    let create_req = captured_create
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured REST create request");
+    assert_eq!(create_req["properties"]["format-version"], "3");
+    assert_eq!(
+        create_req["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    let rest_foreign = RestCatalog::new(rest_store, base, "foreign".into(), None);
+    let err = rest_foreign.prepare(&state).unwrap_err();
+    assert!(
+        matches!(
+            find_error::<CatalogError>(&err),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_GOOSEFLOW && writer == MANAGED_BY_POSTBERG
+        ),
+        "expected OwnershipConflict on foreign REST table, got: {err}"
+    );
+
+    let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn s3_cas_upgrade_stamps_preexisting_unmanaged_table_on_next_commit() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "public", "legacy_orders")?;
+    let ident = TableIdent::new(Namespace::single("public").unwrap(), "legacy_orders").unwrap();
+
+    // Seed a pre-v1.0 unmanaged table (no goose.managed_by property) directly in S3-CAS.
+    catalog
+        .inner()
+        .create_namespace(&ident.namespace, std::collections::BTreeMap::new())
+        .unwrap();
+    let mut state = initial_state(3);
+    let legacy_meta = raw_table_metadata(catalog.table_location(), &state, None);
+    let raw_bytes = serde_json::to_vec(&legacy_meta)?;
+    catalog
+        .inner()
+        .table_handle(ident.clone(), catalog.table_location())
+        .unwrap()
+        .compare_and_swap(None, &raw_bytes)
+        .unwrap();
+
+    let before = catalog.inner().load_table(&ident).unwrap();
+    assert!(
+        before.metadata.json()["properties"]
+            .get(MANAGED_BY_PROPERTY)
+            .is_none(),
+        "pre-existing table must start unmanaged"
+    );
+
+    // Postberg accepts the unmanaged table in prepare() and stamps goose.managed_by on next commit.
+    catalog.prepare(&state)?;
+    state = state.successor();
+    state.lsn = 100;
+    state.allocate(&catalog.metadata()?)?;
+    catalog.commit(0, &state, "append")?;
+
+    let after = catalog.inner().load_table(&ident).unwrap();
+    assert_eq!(
+        after.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    // Now that the table is stamped, ad-hoc mutations are fenced with OwnershipConflict.
+    let err = catalog
+        .inner()
+        .commit_table(&ident, &after.etag, &after.metadata)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ),
+        "expected OwnershipConflict after upgrade stamp, got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_cas_rejects_foreign_managed_table_fail_closed() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "analytics", "flow_rollup")?;
+    let ident = TableIdent::new(Namespace::single("analytics").unwrap(), "flow_rollup").unwrap();
+
+    // Seed a GooseFlow-managed table directly in S3-CAS.
+    catalog
+        .inner()
+        .create_namespace(&ident.namespace, std::collections::BTreeMap::new())
+        .unwrap();
+    let mut state = initial_state(3);
+    let foreign_meta =
+        raw_table_metadata(catalog.table_location(), &state, Some(MANAGED_BY_GOOSEFLOW));
+    let raw_bytes = serde_json::to_vec(&foreign_meta)?;
+    catalog
+        .inner()
+        .table_handle(ident.clone(), catalog.table_location())
+        .unwrap()
+        .with_write_origin(WriteOrigin::managed(MANAGED_BY_GOOSEFLOW))
+        .compare_and_swap(None, &raw_bytes)
+        .unwrap();
+
+    // 1. prepare() fails closed with OwnershipConflict carrying owner and table context.
+    let prep_err = catalog.prepare(&state).unwrap_err();
+    assert!(
+        matches!(
+            find_error::<CatalogError>(&prep_err),
+            Some(CatalogError::OwnershipConflict {
+                table,
+                managed_by,
+                writer,
+            }) if table == "analytics.flow_rollup"
+                && managed_by == MANAGED_BY_GOOSEFLOW
+                && writer == MANAGED_BY_POSTBERG
+        ),
+        "expected OwnershipConflict on prepare, got: {prep_err}"
+    );
+    assert!(prep_err.to_string().contains(MANAGED_BY_GOOSEFLOW));
+    assert!(prep_err.to_string().contains("analytics.flow_rollup"));
+
+    // 2. commit() fails closed with OwnershipConflict.
+    state = state.successor();
+    state.lsn = 42;
+    state.allocate(&catalog.metadata()?)?;
+    let commit_err = catalog.commit(0, &state, "append").unwrap_err();
+    assert!(
+        matches!(
+            find_error::<CatalogError>(&commit_err),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_GOOSEFLOW && writer == MANAGED_BY_POSTBERG
+        ),
+        "expected OwnershipConflict on commit, got: {commit_err}"
+    );
+
+    // 3. Direct submit() fails closed with OwnershipConflict.
+    let submit_err = catalog
+        .submit(&json!({"requirements": [], "updates": []}))
+        .unwrap_err();
+    assert!(
+        matches!(
+            find_error::<CatalogError>(&submit_err),
+            Some(CatalogError::OwnershipConflict {
+                table,
+                managed_by,
+                writer,
+            }) if table == "analytics.flow_rollup"
+                && managed_by == MANAGED_BY_GOOSEFLOW
+                && writer == MANAGED_BY_POSTBERG
+        ),
+        "expected OwnershipConflict on submit, got: {submit_err}"
+    );
+
+    // Confirm the foreign table remained completely untouched.
+    let loaded = catalog.inner().load_table(&ident).unwrap();
+    assert_eq!(loaded.pointer.metadata_version, 1);
+    assert_eq!(
+        loaded.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_GOOSEFLOW
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_cas_fences_adhoc_commit_drop_rename_and_allows_postberg_origin() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "public", "events")?;
+    let ident = TableIdent::new(Namespace::single("public").unwrap(), "events").unwrap();
+    let renamed = TableIdent::new(Namespace::single("public").unwrap(), "events_renamed").unwrap();
+
+    let mut state = initial_state(3);
+    catalog.prepare(&state)?;
+    state = state.successor();
+    state.lsn = 10;
+    state.allocate(&catalog.metadata()?)?;
+    catalog.commit(0, &state, "append")?;
+
+    let loaded = catalog.inner().load_table(&ident).unwrap();
+    assert_eq!(
+        loaded.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+
+    // Ad-hoc S3CasCatalog::commit_table (default WriteOrigin::Adhoc) is rejected.
+    let adhoc_commit_err = catalog
+        .inner()
+        .commit_table(&ident, &loaded.etag, &loaded.metadata)
+        .unwrap_err();
+    assert!(
+        matches!(
+            adhoc_commit_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                table,
+                managed_by,
+                writer,
+            }) if table == "public.events"
+                && managed_by == MANAGED_BY_POSTBERG
+                && writer == "adhoc"
+        ),
+        "expected OwnershipConflict on ad-hoc commit_table, got: {adhoc_commit_err}"
+    );
+
+    // Ad-hoc S3CasCatalog::drop_table is rejected.
+    let adhoc_drop_err = catalog.inner().drop_table(&ident, false).unwrap_err();
+    assert!(
+        matches!(
+            adhoc_drop_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                table,
+                managed_by,
+                writer,
+            }) if table == "public.events"
+                && managed_by == MANAGED_BY_POSTBERG
+                && writer == "adhoc"
+        ),
+        "expected OwnershipConflict on ad-hoc drop_table, got: {adhoc_drop_err}"
+    );
+
+    // Ad-hoc S3CasCatalog::rename_table is rejected.
+    let adhoc_rename_err = catalog.inner().rename_table(&ident, &renamed).unwrap_err();
+    assert!(
+        matches!(
+            adhoc_rename_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_POSTBERG && writer == "adhoc"
+        ),
+        "expected OwnershipConflict on ad-hoc rename_table, got: {adhoc_rename_err}"
+    );
+
+    // Mismatched managed origin (e.g. GooseFlow) is also rejected.
+    let foreign_commit_err = catalog
+        .inner()
+        .commit_table_with_origin(
+            &ident,
+            &loaded.etag,
+            &loaded.metadata,
+            &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            foreign_commit_err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::OwnershipConflict {
+                managed_by,
+                writer,
+                ..
+            }) if managed_by == MANAGED_BY_POSTBERG && writer == MANAGED_BY_GOOSEFLOW
+        ),
+        "expected OwnershipConflict for foreign managed writer, got: {foreign_commit_err}"
+    );
+
+    // Authorized Managed("postberg") commit via S3CasCatalog::commit_table_with_origin succeeds.
+    let committed = catalog
+        .inner()
+        .commit_table_with_origin(
+            &ident,
+            &loaded.etag,
+            &loaded.metadata,
+            &WriteOrigin::managed(MANAGED_BY_POSTBERG),
+        )
+        .unwrap();
+    assert_eq!(
+        committed.pointer.metadata_version,
+        loaded.pointer.metadata_version + 1
+    );
+
+    // Postberg's own handle continues committing cleanly after the authorized commit.
+    let prev = state.id;
+    state = state.successor();
+    state.lsn = 20;
+    state.allocate(&catalog.metadata()?)?;
+    catalog.commit(prev, &state, "append")?;
+    assert_eq!(catalog.load()?.unwrap().lsn, 20);
+
+    // Authorized Managed("postberg") drop_table_with_origin succeeds.
+    catalog
+        .inner()
+        .drop_table_with_origin(&ident, false, &WriteOrigin::managed(MANAGED_BY_POSTBERG))
+        .unwrap();
+    assert!(!catalog.inner().table_exists(&ident).unwrap());
+    Ok(())
+}
+
+#[test]
+fn unmanaged_tables_get_postberg_stamp_in_commit_and_expire_requests() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "public", "legacy")?;
+    let mut state = initial_state(3);
+    let unmanaged = raw_table_metadata(catalog.table_location(), &state, None);
+    let stamp = json!({
+        "action": "set-properties",
+        "updates": { MANAGED_BY_PROPERTY: MANAGED_BY_POSTBERG },
+    });
+
+    state = state.successor();
+    state.lsn = 10;
+    state.allocate(&unmanaged)?;
+    let request = commit_request(catalog.store().as_ref(), &unmanaged, 0, &state, "append")?;
+    assert_eq!(
+        request["updates"].as_array().unwrap().last(),
+        Some(&stamp),
+        "unmanaged commit must stage a goose.managed_by stamp"
+    );
+
+    // Already-owned tables are not stamped again.
+    let owned = raw_table_metadata(catalog.table_location(), &state, Some(MANAGED_BY_POSTBERG));
+    let mut owned_state = initial_state(3).successor();
+    owned_state.lsn = 20;
+    owned_state.allocate(&owned)?;
+    let owned_request =
+        commit_request(catalog.store().as_ref(), &owned, 0, &owned_state, "append")?;
+    assert!(
+        !owned_request["updates"]
+            .as_array()
+            .unwrap()
+            .contains(&stamp)
+    );
+
+    // Snapshot expiration on an unmanaged table stamps it too.
+    let expired = expire_snapshots_request(&unmanaged, &[7])?;
+    assert_eq!(expired["updates"].as_array().unwrap().last(), Some(&stamp));
+    Ok(())
+}
+
+#[test]
+fn local_fs_upgrade_commit_applies_postberg_stamp_update() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = LocalFsCatalog::new(dir.path())?;
+    let mut state = initial_state(3);
+    let location = catalog.store().root().to_owned();
+    let meta = raw_table_metadata(&location, &state, None);
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::write(metadata_dir.join("version-hint.text"), "1")?;
+    std::fs::write(
+        metadata_dir.join("v1.metadata.json"),
+        serde_json::to_vec(&meta)?,
+    )?;
+
+    catalog.prepare(&state)?;
+    state = state.successor();
+    state.lsn = 30;
+    state.allocate(&meta)?;
+    catalog.commit(0, &state, "append")?;
+
+    let after = catalog.metadata()?;
+    assert_eq!(
+        after["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+    assert_eq!(after["snapshots"].as_array().unwrap().len(), 1);
     Ok(())
 }

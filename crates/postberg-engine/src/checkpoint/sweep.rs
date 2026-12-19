@@ -890,7 +890,11 @@ impl Checkpoint {
             }
             Err(err)
                 if postberg_iceberg::find_error::<postberg_iceberg::CatalogRejection>(&err)
-                    .is_some() =>
+                    .is_some()
+                    || matches!(
+                        postberg_iceberg::find_error::<postberg_iceberg::CatalogError>(&err),
+                        Some(postberg_iceberg::CatalogError::OwnershipConflict { .. })
+                    ) =>
             {
                 // Definitive catalog rejection: the expiration did not apply, so
                 // release the pending expiration lease cleanly.
