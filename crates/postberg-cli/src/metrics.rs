@@ -38,6 +38,17 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::error::failure;
 
+pub(crate) fn estimated_rows(state: &postberg_iceberg::State) -> u64 {
+    state
+        .files
+        .iter()
+        .map(|(id, file)| {
+            let deleted = state.stats.get(id).map_or(0, |stats| stats.deleted);
+            file.count.saturating_sub(deleted)
+        })
+        .sum()
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TableStatus {
     pub committed_lsn: u64,
@@ -220,7 +231,13 @@ impl MetricsRegistry {
     }
 
     pub fn serve(&self, addr: impl ToSocketAddrs) -> Result<MetricsServerHandle> {
-        let listener = TcpListener::bind(addr).map_err(failure)?;
+        let listener = TcpListener::bind(addr).map_err(|err| {
+            if err.kind() == io::ErrorKind::AddrInUse {
+                failure(err).raise(crate::error::CliError::new("metrics address in use; check the listener or choose another port with --metrics-addr HOST:PORT"))
+            } else {
+                failure(err)
+            }
+        })?;
         listener.set_nonblocking(true).map_err(failure)?;
         let addr = listener.local_addr().map_err(failure)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -440,7 +457,8 @@ mod tests {
         let reg = MetricsRegistry::default();
         let server = reg.serve("127.0.0.1:0").unwrap();
         let addr = server.local_addr();
-        assert!(reg.serve(addr).is_err());
+        let err = reg.serve(addr).err().unwrap();
+        assert!(err.to_string().contains("--metrics-addr"));
         get(addr, "/healthz", 503);
         get(addr, "/readyz", 503);
         reg.update(|s| s.healthy = true);

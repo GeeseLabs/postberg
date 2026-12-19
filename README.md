@@ -343,6 +343,14 @@ bound to `sync.metrics_addr` (default `127.0.0.1:9108`; disable with
   `committed_lsn`, `snapshot_id`, `rows`, `files`, `lag_bytes`,
   `compaction_debt_bytes`, and backfill progress.
 
+`postberg status` shows `estimated_rows` for a committed snapshot. In
+`status --json`, the numeric `tables.<name>.rows` field uses the same estimate
+and the top-level `rows_note` explains it. With no snapshot, `snapshot_id` is
+null and `rows` defaults to zero. The estimate sums data file record counts
+minus known deletions. Missing deletion statistics can make it too high.
+Run `SELECT COUNT(*) FROM lake.public.orders` against the destination for
+the current row count, adjusting the table name as needed.
+
 Unix signal behavior during `postberg run`:
 
 - **`SIGTERM` / `SIGINT`**: Immediately marks `shutting_down = true` (`/readyz`

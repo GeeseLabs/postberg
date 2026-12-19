@@ -209,17 +209,20 @@ impl Config {
         })
     }
 }
+const ROWS_NOTE: &str = "Estimated rows = snapshot file records minus known deletions. Use SQL COUNT(*) for the current table row count.";
+
 fn status(catalog: &dyn IcebergCatalog) -> Result<()> {
     if let Some(s) = catalog.load().map_err(from_exn)? {
         println!(
-            "Iceberg v{} snapshot={} sequence={} slot={} postberg.lsn={} files={} schema={}",
+            "Iceberg v{} snapshot={} sequence={} slot={} postberg.lsn={} files={} schema={} estimated_rows={}\n{ROWS_NOTE}",
             s.version,
             s.id,
             s.sequence,
             s.slot,
             lsn_text(s.lsn),
             s.files.len(),
-            s.epoch
+            s.epoch,
+            metrics::estimated_rows(&s)
         );
     } else {
         println!("No committed snapshot")
@@ -1270,12 +1273,23 @@ fn run_status(config: &Config, json_output: bool) -> Result<()> {
             ts.committed_lsn = s.lsn;
             ts.snapshot_id = (s.id != 0).then_some(s.id);
             ts.files = s.files.len() as u64;
+            ts.rows = metrics::estimated_rows(&s);
         }
         report.tables.insert(name, ts);
     }
+    #[derive(serde::Serialize)]
+    struct SnapshotReport {
+        #[serde(flatten)]
+        report: metrics::StatusReport,
+        rows_note: &'static str,
+    }
     println!(
         "{}",
-        serde_json::to_string_pretty(&report).map_err(failure)?
+        serde_json::to_string_pretty(&SnapshotReport {
+            report,
+            rows_note: ROWS_NOTE
+        })
+        .map_err(failure)?
     );
     Ok(())
 }
@@ -2104,5 +2118,18 @@ fn exhaustive_compact_drains_multiple_batches_in_one_call() -> TestResult<()> {
         "all 24 small L0 files must consolidate down to 1 clean file"
     );
     assert_eq!(c.live()?.len(), 24);
+    Ok(())
+}
+
+#[test]
+fn snapshot_rows_subtract_only_known_deletions() -> TestResult<()> {
+    let mut state = postberg_iceberg::State::default();
+    let file: postberg_iceberg::DataFile = serde_json::from_value(serde_json::json!({
+        "path": "part", "count": 4, "size": 20, "snapshot": 1, "sequence": 1, "lsn": 2
+    }))?;
+    state.files.insert(1, file);
+    assert_eq!(metrics::estimated_rows(&state), 4);
+    state.stats.entry(1).or_default().deleted = 1;
+    assert_eq!(metrics::estimated_rows(&state), 3);
     Ok(())
 }
