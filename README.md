@@ -425,6 +425,8 @@ configure `postberg.toml` (starting from
 curl -fSLo global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 cp postberg.rds-s3tables.example.toml postberg.toml
 # Edit RDS host, database, user, table_bucket_arn, checkpoint_location, and [destination.retention].
+# Create the sync directory and spool directory from postberg.toml before the first check.
+mkdir -p ./postberg-data/items ./postberg-data/spool
 postberg doctor --config postberg.toml
 postberg run --config postberg.toml
 ```
