@@ -394,7 +394,7 @@ pub fn execute_init(args: &InitArgs) -> Result<InitOutput> {
 pub fn format_summary(output: &InitOutput) -> String {
     let path = output.path.display();
     format!(
-        "Wrote {path} (target: {})\n\nPostgreSQL setup SQL:\n{}\nNext steps:\n  1. Edit {path} and export PGPASSWORD\n  2. postberg doctor --config {path}\n  3. postberg run --config {path}\n",
+        "Wrote {path} (target: {})\n\nPostgreSQL setup SQL:\n{}\nNext steps:\n  1. Edit {path} and export PGPASSWORD\n  2. Create sync.directory and sync.spool_dir before the first check. For the default paths, run\n     mkdir -p ./postberg-data/spool\n  3. postberg doctor --config {path}\n  4. postberg run --config {path}\n",
         output.target.as_str(),
         output.setup_sql,
     )
@@ -575,7 +575,8 @@ mod tests {
         let summary = format_summary(&first);
         assert!(summary.contains("target: rest"));
         assert!(summary.contains("CREATE PUBLICATION postberg_pub"));
-        assert!(summary.contains("postberg doctor --config"));
+        let (setup, _) = summary.split_once("postberg doctor --config").unwrap();
+        assert!(setup.contains("mkdir -p ./postberg-data/spool"));
 
         // Second run without --force must fail and preserve the original file.
         let err = execute_init(&InitArgs {

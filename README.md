@@ -166,6 +166,10 @@ and start replication:
 ```sh
 export PGPASSWORD='<strong-password>'
 
+# Create the default sync directory and its spool subdirectory before the first check.
+# If you changed sync.directory or sync.spool_dir, create those paths instead.
+mkdir -p ./postberg-data/spool
+
 # Verify config, directories, cgroup memory, PostgreSQL privileges, and schemas
 postberg doctor --config postberg.toml
 
