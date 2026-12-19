@@ -12,6 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use goose_iceberg_catalog::Catalog as GooseCatalog;
+pub use goose_iceberg_catalog::CatalogError;
+pub use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+pub use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
+pub use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+pub use goose_iceberg_catalog::WriteOrigin;
+pub use goose_iceberg_catalog::check_managed_write;
 mod error;
 pub use error::*;
 mod s3_cas;
@@ -22,6 +29,7 @@ mod s3_tables;
 pub use s3_tables::S3TablesCatalog;
 pub use s3_tables::S3TablesConfig;
 pub use s3_tables::bucket_region;
+pub use s3_tables::s3_tables_create_table_payload;
 mod aimd;
 pub use aimd::*;
 mod aws;

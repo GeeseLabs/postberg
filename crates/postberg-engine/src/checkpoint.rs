@@ -829,7 +829,11 @@ impl Prepared {
                 if postberg_iceberg::find_error::<postberg_iceberg::InvalidCommitResponse>(&e)
                     .is_some()
                     || postberg_iceberg::find_error::<postberg_iceberg::DurabilityFailure>(&e)
-                        .is_some() =>
+                        .is_some()
+                    || matches!(
+                        postberg_iceberg::find_error::<postberg_iceberg::CatalogError>(&e),
+                        Some(postberg_iceberg::CatalogError::OwnershipConflict { .. })
+                    ) =>
             {
                 Err(from_exn(e))
             }

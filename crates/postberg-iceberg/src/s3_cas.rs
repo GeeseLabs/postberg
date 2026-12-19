@@ -28,13 +28,17 @@ use exn::bail;
 use exn::ensure;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog as GooseCatalog;
+use goose_iceberg_catalog::CatalogError;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::Conflict;
+use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
 use goose_iceberg_catalog::ObjectIO;
 use goose_iceberg_catalog::S3CasCatalog as InnerS3CasCatalog;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::S3CasTableHandle;
 use goose_iceberg_catalog::VersionedObject;
+use goose_iceberg_catalog::WriteOrigin;
+use goose_iceberg_catalog::check_managed_table_write;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use serde_json::Value;
@@ -232,7 +236,8 @@ impl S3CasCatalog {
                 exn::Exn::new(IcebergError::new(format!(
                     "failed to open table handle: {e}"
                 )))
-            })?;
+            })?
+            .with_write_origin(WriteOrigin::managed(MANAGED_BY_POSTBERG));
         let table_store = make_table_store(&table_location)?;
         Ok(Self {
             retention: None,
@@ -320,12 +325,27 @@ impl IcebergCatalog for S3CasCatalog {
 
     fn prepare(&self, initial: &State) -> Result<()> {
         self.ensure_namespace()?;
-        if self.catalog.table_exists(&self.ident).map_err(|e| {
-            exn::Exn::new(IcebergError::new(format!(
-                "failed to check table existence: {e}"
-            )))
-        })? {
-            return Ok(());
+        match self.catalog.load_table(&self.ident) {
+            Ok(loaded) => {
+                check_managed_table_write(
+                    &self.ident.to_string(),
+                    &loaded.metadata,
+                    self.handle.write_origin(),
+                )
+                .map_err(crate::error::failure)?;
+                return Ok(());
+            }
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) => {}
+            Err(err) => {
+                bail!(IcebergError::new(format!(
+                    "failed to load iceberg-s3 table {}: {err}",
+                    self.ident
+                )));
+            }
         }
         let meta = initial_table_metadata(self.table_store.root(), initial)?;
         let bytes = serde_json::to_vec(&meta)
@@ -336,20 +356,31 @@ impl IcebergCatalog for S3CasCatalog {
         );
         match self.handle.compare_and_swap(None, &bytes) {
             Ok(_) => Ok(()),
-            Err(err) if err.is::<Conflict>() => {
-                // Another writer created the table concurrently; confirm it is visible.
-                let exists = self.catalog.table_exists(&self.ident).map_err(|e| {
-                    exn::Exn::new(IcebergError::new(format!(
-                        "failed to reload table after create race: {e}"
-                    )))
-                })?;
-                ensure!(exists, IcebergError::new("table disappeared after create"));
-                Ok(())
+            Err(err) => {
+                if let Some(catalog_err) = err.downcast_ref::<CatalogError>() {
+                    return Err(crate::error::failure(catalog_err.clone()));
+                }
+                if err.is::<Conflict>() {
+                    // Another writer created the table concurrently; confirm it is visible
+                    // and not owned by another manager.
+                    let loaded = self.catalog.load_table(&self.ident).map_err(|e| {
+                        exn::Exn::new(IcebergError::new(format!(
+                            "failed to reload table after create race: {e}"
+                        )))
+                    })?;
+                    check_managed_table_write(
+                        &self.ident.to_string(),
+                        &loaded.metadata,
+                        self.handle.write_origin(),
+                    )
+                    .map_err(crate::error::failure)?;
+                    return Ok(());
+                }
+                bail!(IcebergError::new(format!(
+                    "failed to initialize iceberg-s3 table {}: {err}",
+                    self.ident
+                )))
             }
-            Err(err) => bail!(IcebergError::new(format!(
-                "failed to initialize iceberg-s3 table {}: {err}",
-                self.ident
-            ))),
         }
     }
 
@@ -393,9 +424,17 @@ impl IcebergCatalog for S3CasCatalog {
                 )));
             }
         };
+        let table_name = self.ident.to_string();
+        check_managed_table_write(&table_name, &loaded.metadata, self.handle.write_origin())
+            .map_err(crate::error::failure)?;
         let mut meta: Value = serde_json::from_slice(&loaded.raw_metadata)
             .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
-        apply_catalog_updates(&mut meta, body, Some(&loaded.pointer.metadata_location))?;
+        apply_catalog_updates(
+            &table_name,
+            &mut meta,
+            body,
+            Some(&loaded.pointer.metadata_location),
+        )?;
         let bytes = serde_json::to_vec(&meta)
             .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
         ensure!(
@@ -404,13 +443,20 @@ impl IcebergCatalog for S3CasCatalog {
         );
         match self.handle.compare_and_swap(Some(&loaded.etag), &bytes) {
             Ok(_) => Ok(()),
-            Err(err) if err.is::<Conflict>() => Err(crate::error::failure(CatalogRejection(
-                "catalog CAS conflict".into(),
-            ))),
-            Err(err) => bail!(IcebergError::new(format!(
-                "iceberg-s3 commit failed for {}: {err}",
-                self.ident
-            ))),
+            Err(err) => {
+                if let Some(catalog_err) = err.downcast_ref::<CatalogError>() {
+                    return Err(crate::error::failure(catalog_err.clone()));
+                }
+                if err.is::<Conflict>() {
+                    return Err(crate::error::failure(CatalogRejection(
+                        "catalog CAS conflict".into(),
+                    )));
+                }
+                bail!(IcebergError::new(format!(
+                    "iceberg-s3 commit failed for {}: {err}",
+                    self.ident
+                )))
+            }
         }
     }
 }
