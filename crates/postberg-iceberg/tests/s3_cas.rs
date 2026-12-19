@@ -918,3 +918,73 @@ fn s3_cas_fences_adhoc_commit_drop_rename_and_allows_postberg_origin() -> TestRe
     assert!(!catalog.inner().table_exists(&ident).unwrap());
     Ok(())
 }
+
+#[test]
+fn unmanaged_tables_get_postberg_stamp_in_commit_and_expire_requests() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "public", "legacy")?;
+    let mut state = initial_state(3);
+    let unmanaged = raw_table_metadata(catalog.table_location(), &state, None);
+    let stamp = json!({
+        "action": "set-properties",
+        "updates": { MANAGED_BY_PROPERTY: MANAGED_BY_POSTBERG },
+    });
+
+    state = state.successor();
+    state.lsn = 10;
+    state.allocate(&unmanaged)?;
+    let request = commit_request(catalog.store().as_ref(), &unmanaged, 0, &state, "append")?;
+    assert_eq!(
+        request["updates"].as_array().unwrap().last(),
+        Some(&stamp),
+        "unmanaged commit must stage a goose.managed_by stamp"
+    );
+
+    // Already-owned tables are not stamped again.
+    let owned = raw_table_metadata(catalog.table_location(), &state, Some(MANAGED_BY_POSTBERG));
+    let mut owned_state = initial_state(3).successor();
+    owned_state.lsn = 20;
+    owned_state.allocate(&owned)?;
+    let owned_request =
+        commit_request(catalog.store().as_ref(), &owned, 0, &owned_state, "append")?;
+    assert!(
+        !owned_request["updates"]
+            .as_array()
+            .unwrap()
+            .contains(&stamp)
+    );
+
+    // Snapshot expiration on an unmanaged table stamps it too.
+    let expired = expire_snapshots_request(&unmanaged, &[7])?;
+    assert_eq!(expired["updates"].as_array().unwrap().last(), Some(&stamp));
+    Ok(())
+}
+
+#[test]
+fn local_fs_upgrade_commit_applies_postberg_stamp_update() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = LocalFsCatalog::new(dir.path())?;
+    let mut state = initial_state(3);
+    let location = catalog.store().root().to_owned();
+    let meta = raw_table_metadata(&location, &state, None);
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::write(metadata_dir.join("version-hint.text"), "1")?;
+    std::fs::write(
+        metadata_dir.join("v1.metadata.json"),
+        serde_json::to_vec(&meta)?,
+    )?;
+
+    catalog.prepare(&state)?;
+    state = state.successor();
+    state.lsn = 30;
+    state.allocate(&meta)?;
+    catalog.commit(0, &state, "append")?;
+
+    let after = catalog.metadata()?;
+    assert_eq!(
+        after["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_POSTBERG
+    );
+    assert_eq!(after["snapshots"].as_array().unwrap().len(), 1);
+    Ok(())
+}

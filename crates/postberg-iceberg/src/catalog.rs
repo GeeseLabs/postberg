@@ -830,6 +830,20 @@ pub(crate) fn ensure_postberg_managed_property(table_name: &str, meta: &mut Valu
     Ok(())
 }
 
+/// Iceberg `set-properties` update that stamps `goose.managed_by = "postberg"` on an
+/// unmanaged table. Returns `None` when the table already carries an owner.
+pub(crate) fn postberg_stamp_update(meta: &Value) -> Option<Value> {
+    let unmanaged = extract_properties(meta)
+        .get(MANAGED_BY_PROPERTY)
+        .is_none_or(|owner| owner.trim().is_empty());
+    unmanaged.then(|| {
+        json!({
+            "action": "set-properties",
+            "updates": { MANAGED_BY_PROPERTY: MANAGED_BY_POSTBERG },
+        })
+    })
+}
+
 pub(crate) fn initial_table_metadata(location: &str, s: &State) -> Result<Value> {
     let mut properties = serde_json::Map::new();
     properties.insert(
@@ -933,6 +947,33 @@ pub(crate) fn apply_catalog_updates(
                     .ok_or_raise(|| IcebergError::new("missing schemas"))?
                     .push(u["schema"].clone());
                 meta["last-column-id"] = json!(next_last);
+            }
+            Some("set-properties") => {
+                let updates = u["updates"]
+                    .as_object()
+                    .ok_or_raise(|| IcebergError::new("missing property updates"))?;
+                let properties = meta
+                    .as_object_mut()
+                    .ok_or_raise(|| IcebergError::new("invalid table metadata object"))?
+                    .entry("properties")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !properties.is_object() {
+                    *properties = Value::Object(serde_json::Map::new());
+                }
+                let map = properties
+                    .as_object_mut()
+                    .ok_or_raise(|| IcebergError::new("invalid table properties object"))?;
+                for (key, value) in updates {
+                    if value.is_null() {
+                        map.remove(key);
+                    } else {
+                        ensure!(
+                            value.is_string(),
+                            IcebergError::new("invalid property value")
+                        );
+                        map.insert(key.clone(), value.clone());
+                    }
+                }
             }
             Some("set-current-schema") => {
                 meta["current-schema-id"] = if u["schema-id"] == -1 {
@@ -1450,9 +1491,13 @@ pub fn expire_snapshots_request(meta: &Value, snapshot_ids: &[u64]) -> Result<Va
         snapshot_ids.iter().all(|id| !protected.contains(id)),
         IcebergError::new("cannot expire a referenced snapshot")
     );
+    let mut updates = vec![json!({"action": "remove-snapshots", "snapshot-ids": snapshot_ids})];
+    if let Some(stamp) = postberg_stamp_update(meta) {
+        updates.push(stamp);
+    }
     Ok(json!({
         "requirements": requirements(meta, head_id),
-        "updates": [{"action": "remove-snapshots", "snapshot-ids": snapshot_ids}]
+        "updates": updates
     }))
 }
 
@@ -1563,6 +1608,9 @@ fn stage(
         json!({"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":s.id}),
     );
     retain_history(meta, &mut updates, s)?;
+    if let Some(stamp) = postberg_stamp_update(meta) {
+        updates.push(stamp);
+    }
     let requirements = requirements(meta, expected);
     Ok(json!({"requirements":requirements,"updates":updates}))
 }
