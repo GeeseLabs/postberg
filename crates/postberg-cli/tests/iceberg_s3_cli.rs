@@ -310,14 +310,26 @@ uri="./lake/raw"
             cmd.arg("demo");
             "type='iceberg'\nuri='./lake/raw'"
         };
+        let cfg_dir = if bound {
+            let sub = root.join("postberg");
+            fs::create_dir_all(&sub).unwrap();
+            sub
+        } else {
+            root.to_path_buf()
+        };
+        let cfg_arg = if bound {
+            "postberg/config.toml"
+        } else {
+            "config.toml"
+        };
         fs::write(
-            root.join("config.toml"),
+            cfg_dir.join("config.toml"),
             format!("[scratch]\ndirectory='work'\n[destination]\ntable='items'\n{dest}"),
         )
         .unwrap();
         let out = cmd
             .current_dir(root)
-            .args(["--config", "config.toml"])
+            .args(["--config", cfg_arg])
             .output()
             .unwrap();
         assert!(

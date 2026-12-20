@@ -94,11 +94,14 @@ pub(super) fn bind(
             && dest.aws_profile.is_none(),
         CliError::new("catalog binding conflicts with direct destination settings")
     );
-    let file = base.join(
-        workspace
-            .or(dest.workspace.as_deref())
-            .ok_or_raise(|| CliError::new("missing workspace"))?,
-    );
+    let file = match workspace {
+        Some(path) => path.to_path_buf(),
+        None => base.join(
+            dest.workspace
+                .as_deref()
+                .ok_or_raise(|| CliError::new("missing workspace"))?,
+        ),
+    };
     let parent = file
         .parent()
         .ok_or_raise(|| CliError::new("invalid workspace path"))?;
