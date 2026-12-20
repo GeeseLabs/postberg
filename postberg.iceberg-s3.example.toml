@@ -29,7 +29,7 @@ tables = ["items"]
 user = "postberg"
 
 [destination]
-endpoint = "http://127.0.0.1:9000"    # omit for AWS S3
+endpoint = "http://127.0.0.1:9000" # omit for AWS S3
 iceberg_version = 3
 namespace = "public"
 region = "us-east-1"
