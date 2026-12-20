@@ -45,6 +45,7 @@ use postberg_engine::checkpoint::Checkpoint;
 use postberg_engine::checkpoint::SlotIncarnation;
 use postberg_engine::checkpoint::SourceRelationIncarnation;
 use postberg_iceberg::AimdConfig;
+use postberg_iceberg::AwsOptions;
 use postberg_iceberg::IcebergCatalog;
 use postberg_iceberg::LocalFsCatalog;
 use postberg_iceberg::LocalStore;
@@ -52,7 +53,6 @@ use postberg_iceberg::PermitPool;
 use postberg_iceberg::RestCatalog;
 use postberg_iceberg::S3AimdLimiter;
 use postberg_iceberg::S3CasCatalog;
-use postberg_iceberg::S3CasConfig;
 use postberg_iceberg::S3Store;
 use postberg_iceberg::S3TablesCatalog;
 use postberg_iceberg::S3TablesConfig;
@@ -95,6 +95,38 @@ impl Destination {
 }
 
 impl Config {
+    fn cas_store(
+        &self,
+        cas: &config::IcebergS3,
+        uri: &str,
+        aimd: &Arc<S3AimdLimiter>,
+        pool: PermitPool,
+    ) -> postberg_iceberg::Result<Arc<dyn Store>> {
+        if let Some(path) = uri.strip_prefix("file://") {
+            return Ok(Arc::new(LocalStore::new(Path::new(path))?));
+        }
+        let options = AwsOptions {
+            region: cas.region.clone(),
+            profile: cas.aws_profile.clone(),
+            credentials: self.credentials.clone(),
+        };
+        Ok(Arc::new(
+            S3Store::from_aws_options(cas.endpoint.as_deref(), uri, options)?
+                .with_aimd(aimd.clone())
+                .with_default_pool(pool),
+        ))
+    }
+    fn rest_store(&self, r: &config::Remote, uri: &str) -> postberg_iceberg::Result<S3Store> {
+        S3Store::from_aws_options(
+            Some(&r.endpoint),
+            uri,
+            AwsOptions {
+                region: Some(r.region.clone()),
+                profile: self.rest_profile.clone(),
+                credentials: self.credentials.clone(),
+            },
+        )
+    }
     fn destinations(&self) -> Result<Vec<Destination>> {
         let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
         self.destinations_with_aimd(&aimd)
@@ -159,16 +191,13 @@ impl Config {
                 .ok_or_raise(|| CliError::new("missing destination.table for iceberg-s3"))?
                 .clone();
             Arc::new(
-                S3CasCatalog::with_aimd(
-                    &S3CasConfig {
-                        warehouse: cas.warehouse.clone(),
-                        namespace: self.resolved_iceberg_s3_namespace(),
-                        table,
-                        endpoint: cas.endpoint.clone(),
-                        region: cas.region.clone(),
-                        aws_profile: cas.aws_profile.clone(),
-                    },
-                    aimd.clone(),
+                S3CasCatalog::from_stores(
+                    &cas.warehouse,
+                    &self.resolved_iceberg_s3_namespace(),
+                    &table,
+                    self.cas_store(cas, &cas.warehouse, aimd, PermitPool::Control)
+                        .map_err(from_exn)?,
+                    |uri| self.cas_store(cas, uri, aimd, PermitPool::DataPut),
                 )
                 .map_err(from_exn)?
                 .governed(self.retention),
@@ -182,7 +211,8 @@ impl Config {
                 Some(name) => format!("{}/{name}", r.location.trim_end_matches('/')),
                 None => r.location.clone(),
             };
-            let store = S3Store::new(&r.endpoint, &r.region, &location)
+            let store = self
+                .rest_store(r, &location)
                 .map_err(from_exn)?
                 .with_aimd(aimd.clone());
             Arc::new(
@@ -284,6 +314,9 @@ fn compact(c: &mut Coordinator) -> Result<usize> {
 }
 fn demo(dir: &Path, version: u8) -> Result<()> {
     let catalog = Arc::new(LocalFsCatalog::new(dir.join("table")).map_err(from_exn)?);
+    demo_catalog(dir, version, catalog)
+}
+fn demo_catalog(dir: &Path, version: u8, catalog: Arc<dyn IcebergCatalog>) -> Result<()> {
     ensure!(
         catalog.load().map_err(from_exn)?.is_none(),
         CliError::new("demo needs an empty table directory")
@@ -382,7 +415,7 @@ impl Config {
                 CliError::new("use a separate protected checkpoint prefix")
             );
             return Ok(Arc::new(
-                S3Store::new(&r.endpoint, &r.region, prefix)
+                self.rest_store(r, prefix)
                     .map_err(from_exn)?
                     .with_aimd(aimd.clone())
                     .with_default_pool(PermitPool::Control),
@@ -415,17 +448,41 @@ impl Config {
         }
         if let Some(cas) = &self.iceberg_s3 {
             let prefix = self.resolved_iceberg_s3_checkpoint_location()?;
-            return Ok(Arc::new(
-                S3Store::from_options(
-                    cas.endpoint.as_deref(),
-                    cas.region.as_deref(),
-                    cas.aws_profile.as_deref(),
-                    &prefix,
-                )
-                .map_err(from_exn)?
-                .with_aimd(aimd.clone())
-                .with_default_pool(PermitPool::Control),
-            ));
+            let open = |uri: &str| {
+                self.cas_store(cas, uri, aimd, PermitPool::Control)
+                    .map_err(from_exn)
+            };
+            let current = open(&prefix)?;
+            let has_root = |store: &dyn Store| {
+                store
+                    .get_with_etag(&format!("{}/root.json", store.root()), 4095)
+                    .map(|v| v.is_some())
+                    .map_err(from_exn)
+            };
+            // Continue using a legacy root until explicitly migrated. Never split writes across
+            // roots.
+            if self.checkpoint_location.is_none() && !has_root(current.as_ref())? {
+                let slot = self.source.as_ref().map_or("default", |s| s.slot.as_str());
+                let legacy = format!("{}/_postberg_checkpoints/{slot}", cas.warehouse);
+                let ns =
+                    postberg_iceberg::encoded_namespace_path(&self.resolved_iceberg_s3_namespace())
+                        .map_err(from_exn)?;
+                if ns.split('/').next() != Some("_postberg_checkpoints")
+                    && match legacy.strip_prefix("file://") {
+                        Some(path) => Path::new(path)
+                            .join("root.json")
+                            .try_exists()
+                            .map_err(failure)?,
+                        None => true,
+                    }
+                {
+                    let old = open(&legacy)?;
+                    if has_root(old.as_ref())? {
+                        return Ok(old);
+                    }
+                }
+            }
+            return Ok(current);
         }
         Ok(Arc::new(
             LocalStore::new(&self.directory.join("checkpoint")).map_err(from_exn)?,
@@ -601,7 +658,7 @@ fn live_slot(
     Ok((slot, lineage.slot))
 }
 
-fn run(config: Config, version: u8, config_path: Option<PathBuf>) -> Result<()> {
+fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<()> {
     let _lock = config.writer_lock()?;
     let spool = config
         .spool_dir
@@ -1149,7 +1206,7 @@ fn install_signal_handlers(
     rt: &tokio::runtime::Runtime,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     registry: metrics::MetricsRegistry,
-    config_path: Option<PathBuf>,
+    config_path: Option<ConfigPath>,
     reload_tx: std::sync::mpsc::Sender<Vec<String>>,
 ) {
     #[cfg(unix)]
@@ -1182,7 +1239,12 @@ fn install_signal_handlers(
     }
 
     #[cfg(unix)]
-    if let Some(path) = config_path {
+    if let Some(ConfigPath {
+        path,
+        workspace,
+        profile,
+    }) = config_path
+    {
         rt.spawn(async move {
             use tokio::signal::unix::SignalKind;
             use tokio::signal::unix::signal;
@@ -1193,7 +1255,7 @@ fn install_signal_handlers(
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                match Config::from_file(&path) {
+                match Config::from_file_with(&path,workspace.as_deref(),profile.as_deref()) {
                     Ok(reloaded) => {
                         let Some(src) = reloaded.source.as_ref() else {
                             eprintln!(
@@ -1340,12 +1402,38 @@ fn run_apply(
     backfill_cmd::run_backfill(config, chunk_max_rows, chunk_max_bytes)
 }
 
+struct ConfigPath {
+    path: PathBuf,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+}
 fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
+    let mut workspace = env::var_os("GOOSE_WORKSPACE").map(PathBuf::from);
+    let mut profile = env::var("GOOSE_PROFILE").ok();
+    let mut raw = env::args().skip(1);
+    let mut rest = Vec::new();
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "-w" | "--workspace" => {
+                workspace = Some(PathBuf::from(
+                    raw.next()
+                        .ok_or_raise(|| CliError::new("missing workspace path"))?,
+                ))
+            }
+            "--profile" => {
+                profile = Some(
+                    raw.next()
+                        .ok_or_raise(|| CliError::new("missing profile name"))?,
+                )
+            }
+            _ => rest.push(arg),
+        }
+    }
+    let mut args = rest.into_iter();
     let cmd = args.next().unwrap_or_default();
     if matches!(cmd.as_str(), "" | "-h" | "--help" | "help") {
         println!(
-            "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
+            "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
         );
         return Ok(());
     }
@@ -1364,7 +1452,7 @@ fn main() -> Result<()> {
         match flag.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
+                    "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
                 );
                 return Ok(());
             }
@@ -1420,7 +1508,7 @@ fn main() -> Result<()> {
             .then(|| PathBuf::from("postberg.toml"))
     });
     let mut config: Config = if let Some(cfg_path) = &resolved_path {
-        Config::from_file(cfg_path)?
+        Config::from_file_with(cfg_path, workspace.as_deref(), profile.as_deref())?
     } else {
         Config {
             directory: "postberg-data".into(),
@@ -1436,8 +1524,30 @@ fn main() -> Result<()> {
         CliError::new("expected Iceberg version 2 or 3")
     );
     match cmd.as_str() {
+        "demo" if config.iceberg_s3.is_some() => {
+            ensure!(
+                config
+                    .iceberg_s3
+                    .as_ref()
+                    .is_some_and(|c| c.warehouse.starts_with("file://")),
+                CliError::new("demo requires local storage")
+            );
+            let [dest]: [Destination; 1] = config
+                .destinations()?
+                .try_into()
+                .map_err(|_| failure(CliError::new("demo requires one table")))?;
+            demo_catalog(&dest.directory, version, dest.catalog)
+        }
         "demo" => demo(&config.directory, version),
-        "run" => run(config, version, resolved_path),
+        "run" => run(
+            config,
+            version,
+            resolved_path.map(|path| ConfigPath {
+                path,
+                workspace,
+                profile,
+            }),
+        ),
         "doctor" => {
             let report = doctor::run(&config, !offline)?;
             if json_output {
@@ -1503,7 +1613,7 @@ fn main() -> Result<()> {
         }
         _ => {
             bail!(CliError::new(
-                "usage: postberg run|preflight|backfill|status|compact|gc|demo [--config FILE] [--iceberg-version 2|3]"
+                "usage: postberg run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3]"
             ))
         }
     }
@@ -2131,5 +2241,125 @@ fn snapshot_rows_subtract_only_known_deletions() -> TestResult<()> {
     assert_eq!(metrics::estimated_rows(&state), 4);
     state.stats.entry(1).or_default().deleted = 1;
     assert_eq!(metrics::estimated_rows(&state), 3);
+    Ok(())
+}
+
+#[test]
+fn legacy_checkpoint_is_reused_only_when_default_root_is_absent() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[sync]
+directory="./work"
+[destination]
+kind="iceberg-s3"
+warehouse="./lake"
+table="items"
+"#,
+    )?;
+    let mut cfg = Config::from_file(&path)?;
+    assert!(cfg.retention.is_some());
+    let new = cfg.protected_store()?;
+    assert!(new.root().ends_with("/lake/_postberg_state/default"));
+    let old = LocalStore::new(&dir.path().join("lake/_postberg_checkpoints/default"))?;
+    old.put(&format!("{}/root.json", old.root()), vec![1])?;
+    assert_eq!(cfg.protected_store()?.root(), old.root());
+    cfg.checkpoint_location = Some(new.root().to_owned());
+    assert_eq!(cfg.protected_store()?.root(), new.root());
+    cfg.checkpoint_location = None;
+    new.put(&format!("{}/root.json", new.root()), vec![2])?;
+    assert_eq!(cfg.protected_store()?.root(), new.root());
+    Ok(())
+}
+
+#[test]
+fn workspace_overlay_resolves_relative_files_and_scoped_credentials() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("config.toml");
+    let ws = dir.path().join("project");
+    std::fs::create_dir(&ws)?;
+    std::fs::write(ws.join("key"), "test-secret\n")?;
+    std::fs::write(
+        ws.join("Goosefile.toml"),
+        r#"
+[catalogs.raw]
+type="iceberg"
+uri="./lake/raw"
+read_only=true
+[profiles.prod.catalogs.raw]
+uri="s3://bucket/raw"
+auth="writer"
+[auth.writer]
+type="s3"
+region="us-east-1"
+endpoint="https://example.invalid"
+access_key_id={literal="test-id"}
+secret_access_key={file="key"}
+session_token={env="CARGO_PKG_NAME"}
+[profiles.chain.catalogs.raw]
+uri="s3://bucket/raw"
+auth="chain"
+[auth.chain]
+type="aws_chain"
+profile="writer"
+"#,
+    )?;
+    std::fs::write(
+        &file,
+        r#"
+[scratch]
+directory="./work"
+[destination]
+workspace="project/Goosefile.toml"
+catalog="raw"
+"#,
+    )?;
+    let cfg = Config::from_file(&file)?;
+    assert_eq!(
+        cfg.iceberg_s3.unwrap().warehouse,
+        format!("file://{}/lake/raw", ws.canonicalize()?.display())
+    );
+    let cfg = Config::from_file_with(&file, None, Some("prod"))?;
+    let cas = cfg.iceberg_s3.as_ref().unwrap();
+    assert_eq!(cas.warehouse, "s3://bucket/raw");
+    assert_eq!(cas.region.as_deref(), Some("us-east-1"));
+    assert_eq!(
+        cfg.resolved_iceberg_s3_checkpoint_location()?,
+        "s3://bucket/raw/_postberg_state/default"
+    );
+    let cred = cfg.credentials.unwrap();
+    assert_eq!(cred.secret_access_key, "test-secret");
+    assert_eq!(cred.session_token.as_deref(), Some(env!("CARGO_PKG_NAME")));
+    let cfg = Config::from_file_with(&file, None, Some("chain"))?;
+    assert_eq!(
+        cfg.iceberg_s3.unwrap().aws_profile.as_deref(),
+        Some("writer")
+    );
+    Ok(())
+}
+
+#[test]
+fn local_state_must_be_disjoint_from_catalog_data_and_scratch() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("config.toml");
+    for cp in [
+        "./lake/_catalog/x",
+        "./lake/ns/t",
+        "./lake/a/../ns",
+        "./work/checkpoint",
+    ] {
+        std::fs::write(
+            &file,
+            format!(
+                "[scratch]\ndirectory='{}'\n[destination]\ntype='iceberg'\nuri='file://{}/lake'\nnamespace='ns'\ncheckpoint_location='{cp}'",
+                dir.path().join("work").display(),
+                dir.path().display()
+            ),
+        )?;
+        assert!(Config::from_file(&file).is_err(), "{cp}");
+    }
+    assert!(!dir.path().join("lake").exists());
     Ok(())
 }

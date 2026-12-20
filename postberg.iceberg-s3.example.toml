@@ -29,21 +29,27 @@ tables = ["items"]
 user = "postberg"
 
 [destination]
-endpoint = "http://127.0.0.1:9000"    # omit for AWS S3
+endpoint = "http://127.0.0.1:9000" # omit for AWS S3
 iceberg_version = 3
-kind = "iceberg-s3"
 namespace = "public"
 region = "us-east-1"
-warehouse = "s3://warehouse/postberg"
+type = "iceberg"
+uri = "s3://warehouse/postberg"
+# Existing _postberg_checkpoints/<slot> roots stay in use until migrated.
+# To bind a workspace instead, replace endpoint, region, type and uri with:
+# workspace = "./Goosefile.toml"
+# catalog = "raw"
+# Select the overlay with --profile prod or GOOSE_PROFILE.
 # aws_profile = "postberg"
-# checkpoint_location = "s3://warehouse/checkpoints/postberg" # defaults to <warehouse>/_postberg_checkpoints/<slot>
+# checkpoint_location = "s3://warehouse/checkpoints/postberg" # defaults to <warehouse>/_postberg_state/<slot>
 
 [destination.retention]
 exclusion = "inception_exclusion"
 list_delete_granted = false
 retention_owner = "postberg"
 
-[sync]
+[scratch]
+# Rebuildable index and WAL buffers only. Keep outside the warehouse.
 directory = "./postberg-data"
 metrics_addr = "127.0.0.1:9108"
 spool_dir = "./postberg-data/spool"

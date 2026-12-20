@@ -161,7 +161,7 @@ where
     Ok(InitAction::Run(parsed))
 }
 
-/// Render a minimal 3-section (`[source]`, `[destination]`, `[sync]`) `postberg.toml` template.
+/// Render a minimal 3-section (`[source]`, `[destination]`, `[scratch]`) `postberg.toml` template.
 pub fn render_config_template(target: InitTarget) -> String {
     match target {
         InitTarget::Local => format!(
@@ -179,10 +179,17 @@ namespace = "public"
 tables = ["items"]
 
 [destination]
-kind = "local"
+type = "iceberg"
+uri = "./lake/raw"
+# Alternatively replace type and uri with:
+# workspace = "./Goosefile.toml"
+# catalog = "raw"
+# State defaults to <uri>/_postberg_state/<slot>.
+# Existing _postberg_checkpoints/<slot> roots stay in use until migrated.
 iceberg_version = 3
 
-[sync]
+[scratch]
+# Rebuildable index and WAL buffers only. Keep outside the warehouse.
 directory = "./postberg-data"
 spool_dir = "./postberg-data/spool"
 metrics_addr = "{DEFAULT_METRICS_ADDR}"
@@ -212,7 +219,8 @@ endpoint = "http://127.0.0.1:9000"
 region = "us-east-1"
 checkpoint_location = "s3://warehouse/checkpoints/postberg"
 
-[sync]
+[scratch]
+# Rebuildable index and WAL buffers only. Keep outside the warehouse.
 directory = "./postberg-data"
 spool_dir = "./postberg-data/spool"
 metrics_addr = "{DEFAULT_METRICS_ADDR}"
@@ -250,7 +258,8 @@ retention_owner = "postberg"
 exclusion = "inception_exclusion"
 list_delete_granted = false
 
-[sync]
+[scratch]
+# Rebuildable index and WAL buffers only. Keep outside the warehouse.
 directory = "./postberg-data"
 spool_dir = "./postberg-data/spool"
 metrics_addr = "{DEFAULT_METRICS_ADDR}"
@@ -272,21 +281,22 @@ namespace = "public"
 tables = ["items"]
 
 [destination]
-kind = "iceberg-s3"
+type = "iceberg"
 iceberg_version = 3
-warehouse = "s3://warehouse/postberg"
+uri = "s3://warehouse/postberg"
 namespace = "public"
 endpoint = "http://127.0.0.1:9000"  # omit for AWS S3
 region = "us-east-1"
 # aws_profile = "postberg"
-# checkpoint_location = "s3://warehouse/checkpoints/postberg"  # defaults to <warehouse>/_postberg_checkpoints/<slot>
+# checkpoint_location = "s3://warehouse/checkpoints/postberg"  # defaults to <warehouse>/_postberg_state/<slot>
 
 [destination.retention]
 retention_owner = "postberg"
 exclusion = "inception_exclusion"
 list_delete_granted = false
 
-[sync]
+[scratch]
+# Rebuildable index and WAL buffers only. Keep outside the warehouse.
 directory = "./postberg-data"
 spool_dir = "./postberg-data/spool"
 metrics_addr = "{DEFAULT_METRICS_ADDR}"
@@ -394,7 +404,7 @@ pub fn execute_init(args: &InitArgs) -> Result<InitOutput> {
 pub fn format_summary(output: &InitOutput) -> String {
     let path = output.path.display();
     format!(
-        "Wrote {path} (target: {})\n\nPostgreSQL setup SQL:\n{}\nNext steps:\n  1. Edit {path} and export PGPASSWORD\n  2. Create sync.directory and sync.spool_dir before the first check. For the default paths, run\n     mkdir -p ./postberg-data/spool\n  3. postberg doctor --config {path}\n  4. postberg run --config {path}\n",
+        "Wrote {path} (target: {})\n\nPostgreSQL setup SQL:\n{}\nNext steps:\n  1. Edit {path} and export PGPASSWORD\n  2. Create scratch.directory and scratch.spool_dir before the first check. For the default paths, run\n     mkdir -p ./postberg-data/spool\n  3. postberg doctor --config {path}\n  4. postberg run --config {path}\n",
         output.target.as_str(),
         output.setup_sql,
     )
@@ -479,14 +489,14 @@ mod tests {
     #[test]
     fn generated_templates_round_trip_through_config_parser() -> TestResult<()> {
         for (target, expected_kind, expected_version) in [
-            (InitTarget::Local, DestinationKind::Local, 3u8),
+            (InitTarget::Local, DestinationKind::IcebergS3, 3u8),
             (InitTarget::Rest, DestinationKind::Rest, 3u8),
             (InitTarget::S3Tables, DestinationKind::S3Tables, 2u8),
         ] {
             let rendered = render_config_template(target);
             assert!(rendered.contains("[source]"));
             assert!(rendered.contains("[destination]"));
-            assert!(rendered.contains("[sync]"));
+            assert!(rendered.contains("[scratch]"));
 
             let cfg = Config::parse_str(&rendered)?;
             let via_serde: Config = toml::from_str(&rendered)?;
@@ -569,7 +579,7 @@ mod tests {
         run_init_cli(["--target", "local", "--output", cli_output_str.as_str()])?;
         assert_eq!(
             Config::from_file(&cli_output)?.destination_kind(),
-            DestinationKind::Local
+            DestinationKind::IcebergS3
         );
 
         let summary = format_summary(&first);

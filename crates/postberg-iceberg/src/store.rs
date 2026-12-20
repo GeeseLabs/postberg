@@ -284,14 +284,41 @@ impl LocalStore {
                 .display()
         )))
     }
-    fn lock(&self) -> Result<File> {
-        let dir = File::open(&self.0[7..]).or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
-        dir.lock()
-            .or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
-        Ok(dir)
+    // Keep the sidecar inode stable across atomic replacement and deletion.
+    fn lock(&self, path: &str) -> Result<(File, std::sync::MutexGuard<'static, ()>)> {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        static SHARDS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+        let target = self.path(path)?;
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_raise(|| IcebergError::new("missing object name"))?;
+        let sidecar = target.with_file_name(format!(".{name}.lock"));
+        let parent = sidecar
+            .parent()
+            .ok_or_raise(|| IcebergError::new("missing parent"))?;
+        if !parent.exists() {
+            durable_directory(parent)?;
+        }
+        let mut hash = std::hash::DefaultHasher::new();
+        sidecar.hash(&mut hash);
+        let guard = SHARDS[hash.finish() as usize % SHARDS.len()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar)
+            .or_raise(|| IcebergError::new("cannot open object lock"))?;
+        file.lock()
+            .or_raise(|| IcebergError::new("cannot lock object"))?;
+        Ok((file, guard))
     }
     fn conditional(&self, path: &str, b: Vec<u8>, expected: Option<&str>) -> Result<ETag> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(path)?;
         ensure!(
             match expected {
                 None => !self
@@ -384,7 +411,7 @@ impl Store for LocalStore {
             .into())
     }
     fn put(&self, path: &str, b: Vec<u8>) -> Result<()> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(path)?;
         atomic(self.path(path)?, &b)
     }
     fn get_with_etag(&self, path: &str, limit: usize) -> Result<Option<(Bytes, ETag)>> {
@@ -433,6 +460,9 @@ impl Store for LocalStore {
         while let Some(dir) = dirs.pop() {
             for item in fs::read_dir(dir).or_raise(|| IcebergError::new("Iceberg I/O failed"))? {
                 let item = item.or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
+                if item.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
                 if item
                     .file_type()
                     .or_raise(|| IcebergError::new("Iceberg I/O failed"))?
@@ -454,7 +484,7 @@ impl Store for LocalStore {
         Ok(())
     }
     fn delete(&self, path: &str) -> Result<()> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(path)?;
         match fs::remove_file(self.path(path)?) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => Ok(result.or_raise(|| IcebergError::new("Iceberg I/O failed"))?),
@@ -594,17 +624,29 @@ impl S3Store {
         profile: Option<&str>,
         location: &str,
     ) -> Result<Self> {
-        let options = AwsOptions {
-            region: region
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(str::to_owned),
-            profile: profile
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned),
-            ..Default::default()
-        };
+        Self::from_aws_options(
+            endpoint,
+            location,
+            AwsOptions {
+                region: region
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned),
+                profile: profile
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Use a caller-scoped credential source without changing process environment.
+    pub fn from_aws_options(
+        endpoint: Option<&str>,
+        location: &str,
+        options: AwsOptions,
+    ) -> Result<Self> {
         let endpoint = endpoint
             .map(str::trim)
             .filter(|e| !e.is_empty())
@@ -1432,5 +1474,34 @@ fn strong_validators_and_single_decode() -> Result<()> {
     }
     assert_eq!(decode_key("x+%25%2F%01%2520")?, "x+%/\x01%20");
     assert!(decode_key("%ZZ").is_err());
+    Ok(())
+}
+
+#[test]
+fn local_cas_has_one_winner_and_keeps_sidecar() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let a = LocalStore::new(dir.path())?;
+    let b = LocalStore::new(dir.path())?;
+    let prefix = format!("{}/state/", a.root());
+    let key = format!("{prefix}root.json");
+    let tag = a.put_if_none_match(&key, vec![0])?;
+    let barrier = std::sync::Barrier::new(2);
+    let (x, y) = std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            barrier.wait();
+            a.put_if_match(&key, vec![1], &tag)
+        });
+        barrier.wait();
+        let y = b.put_if_match(&key, vec![2], &tag);
+        (worker.join().unwrap(), y)
+    });
+    assert_ne!(x.is_ok(), y.is_ok());
+    let conflict = x.err().or_else(|| y.err()).unwrap();
+    assert!(crate::find_error::<PreconditionConflict>(&conflict).is_some());
+    fs::write(dir.path().join("state/.tmp"), [0]).unwrap();
+    assert_eq!(a.list_prefix(&prefix)?, std::slice::from_ref(&key));
+    a.delete(&key)?;
+    assert!(dir.path().join("state/.root.json.lock").is_file());
+    assert!(a.list_prefix(&prefix)?.is_empty());
     Ok(())
 }
