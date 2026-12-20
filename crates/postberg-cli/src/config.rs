@@ -274,7 +274,12 @@ impl Config {
 
     /// Whether the configured destination publishes to a remote object-store catalog.
     pub fn is_remote_destination(&self) -> bool {
-        self.remote.is_some() || self.s3_tables.is_some() || self.iceberg_s3.is_some()
+        self.remote.is_some()
+            || self.s3_tables.is_some()
+            || self.iceberg_s3.as_ref().is_some_and(|cas| {
+                let warehouse = cas.warehouse.trim();
+                warehouse.contains("://") && !warehouse.starts_with("file://")
+            })
     }
 
     /// Resolve the effective `iceberg-s3` namespace (falling back to `source.namespace` or
@@ -1283,6 +1288,7 @@ mod tests {
         );
         assert_eq!(local.version(), 3);
         assert_eq!(local.destination_kind(), DestinationKind::IcebergS3);
+        assert!(!local.is_remote_destination());
         assert_eq!(local.metrics_addr(), Some(DEFAULT_METRICS_ADDR));
         assert_eq!(local.tx_spool_threshold_bytes, Some(8_388_608));
         assert_eq!(local.max_wire_frame_bytes, Some(67_108_864));

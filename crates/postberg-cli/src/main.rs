@@ -2275,6 +2275,60 @@ table="items"
 }
 
 #[test]
+fn local_iceberg_warehouse_auto_advances_checkpoint_epoch_on_restart() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[scratch]
+directory = "./work"
+[destination]
+type = "iceberg"
+uri = "./lake"
+"#,
+    )?;
+    let cfg = Config::from_file(&path)?;
+    assert!(!cfg.is_remote_destination());
+    let store = cfg.protected_store()?;
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 1);
+    let slot = SlotIncarnation {
+        slot_name: "default".into(),
+        source_system_id: "sys".into(),
+        database_oid: 7,
+        creation_consistent_point_lsn: 1,
+        created_at: 1,
+        plugin: "pgoutput".into(),
+        publication_name: "pub".into(),
+        publication_epoch: 1,
+        timeline_id: 1,
+        timeline_divergence_lsn: None,
+        tables: [("items".into(), 1)].into(),
+        attributes: Default::default(),
+    };
+    let _cp = Checkpoint::acquire_after_drain(store.clone(), &slot, 1)?;
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 2);
+
+    let remote_path = dir.path().join("remote.toml");
+    std::fs::write(
+        &remote_path,
+        r#"
+[scratch]
+directory = "./work"
+[destination]
+type = "iceberg"
+uri = "s3://lakehouse/raw"
+region = "us-east-1"
+[advanced]
+writer_epoch = 3
+"#,
+    )?;
+    let remote_cfg = Config::from_file(&remote_path)?;
+    assert!(remote_cfg.is_remote_destination());
+    Ok(())
+}
+
+#[test]
 fn workspace_overlay_resolves_relative_files_and_scoped_credentials() -> TestResult {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("config.toml");
