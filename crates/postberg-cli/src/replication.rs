@@ -3844,7 +3844,10 @@ mod tests {
         assert_eq!(cp.cancellation_through(), 0);
         assert_eq!(cp.table("1:1").unwrap().cancellation_manifest, Some(hash));
         let file = std::fs::read_dir(dir.path().join("root/cancellations"))?
-            .next()
+            .find(|e| {
+                e.as_ref()
+                    .is_ok_and(|f| !f.file_name().as_encoded_bytes().starts_with(b"."))
+            })
             .unwrap()?;
         let bytes = std::fs::read(file.path())?;
         assert!(bytes.len() < 1024);

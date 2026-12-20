@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Declarative 3-section Postberg configuration (`[source]`, `[destination]`, `[sync]`, plus
+//! Declarative 3-section Postberg configuration (`[source]`, `[destination]`, `[scratch]`, plus
 //! `[advanced]`) with full backwards compatibility for legacy flat TOML files.
 
+mod workspace;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -49,12 +50,13 @@ const DEFAULT_PG_NAMESPACE: &str = "public";
 pub enum DestinationKind {
     #[serde(rename = "local")]
     Local,
-    #[serde(rename = "rest")]
+    #[serde(rename = "rest", alias = "iceberg_rest", alias = "iceberg-rest")]
     Rest,
     #[serde(rename = "s3-tables", alias = "s3_tables")]
     S3Tables,
     #[serde(
         rename = "iceberg-s3",
+        alias = "iceberg",
         alias = "iceberg_s3",
         alias = "s3-cas",
         alias = "s3_cas"
@@ -129,6 +131,8 @@ impl S3Tables {
 /// Canonical normalized Postberg configuration used by the CLI and runtime.
 #[derive(Clone)]
 pub struct Config {
+    pub credentials: Option<postberg_iceberg::AwsCredentials>,
+    pub rest_profile: Option<String>,
     pub directory: PathBuf,
     pub spool_dir: Option<PathBuf>,
     pub tx_spool_threshold_bytes: Option<usize>,
@@ -167,6 +171,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            credentials: None,
+            rest_profile: None,
             directory: PathBuf::new(),
             spool_dir: None,
             tx_spool_threshold_bytes: None,
@@ -216,17 +222,28 @@ impl<'de> Deserialize<'de> for Config {
 
 impl Config {
     /// Parse a TOML string in either the 3-section declarative format or legacy flat format.
+    #[cfg(test)]
     pub fn parse_str(input: &str) -> Result<Self> {
         let raw: RawConfig = toml::from_str(input).map_err(failure)?;
         raw.normalize()
     }
 
     /// Read and parse a Postberg configuration file from disk.
+    #[cfg(test)]
     pub fn from_file(path: &Path) -> Result<Self> {
+        Self::from_file_with(path, None, None)
+    }
+    pub fn from_file_with(
+        path: &Path,
+        workspace: Option<&Path>,
+        profile: Option<&str>,
+    ) -> Result<Self> {
         let content = fs::read_to_string(path).or_raise(|| {
             CliError::new(format!("failed to read config file `{}`", path.display()))
         })?;
-        Self::parse_str(&content)
+        toml::from_str::<RawConfig>(&content)
+            .map_err(failure)?
+            .normalize_at(path.parent().unwrap_or(Path::new(".")), workspace, profile)
     }
 
     /// Effective Iceberg table format version (`2` by default for S3 Tables, `3` otherwise).
@@ -276,14 +293,14 @@ impl Config {
     /// Resolve the protected checkpoint prefix for an `iceberg-s3` destination.
     ///
     /// When `checkpoint_location` is omitted, defaults to
-    /// `<warehouse>/_postberg_checkpoints/<slot>` so single-bucket serverless deployments work
+    /// `<warehouse>/_postberg_state/<slot>` so single-bucket serverless deployments work
     /// with only PostgreSQL connection details and `destination.warehouse`.
     pub fn resolved_iceberg_s3_checkpoint_location(&self) -> Result<String> {
         let cas = self
             .iceberg_s3
             .as_ref()
             .ok_or_raise(|| CliError::new("missing iceberg-s3 destination"))?;
-        let warehouse = validate_s3_uri(&cas.warehouse, "destination.warehouse")?;
+        let warehouse = validate_uri(&cas.warehouse, "destination.warehouse")?;
         let ns = self.resolved_iceberg_s3_namespace();
         let ns_path = postberg_iceberg::encoded_namespace_path(&ns).map_err(from_exn)?;
         let catalog_prefix = format!("{warehouse}/_catalog");
@@ -294,14 +311,18 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(explicit) => validate_s3_uri(explicit, "destination.checkpoint_location")?,
+            Some(explicit) => validate_uri(explicit, "destination.checkpoint_location")?,
             None => {
                 let slot = self
                     .source
                     .as_ref()
                     .map(|s| s.slot.as_str())
                     .unwrap_or("default");
-                format!("{warehouse}/_postberg_checkpoints/{slot}")
+                ensure!(
+                    !slot.is_empty() && !slot.contains('/') && !matches!(slot, "." | ".."),
+                    CliError::new("invalid checkpoint slot")
+                );
+                format!("{warehouse}/_postberg_state/{slot}")
             }
         };
         let overlaps = |a: &str, b: &str| {
@@ -353,8 +374,21 @@ impl Config {
             );
         }
         if let Some(cas) = &self.iceberg_s3 {
-            let _ = validate_s3_uri(&cas.warehouse, "destination.warehouse")?;
-            let _ = self.resolved_iceberg_s3_checkpoint_location()?;
+            let _ = validate_uri(&cas.warehouse, "destination.warehouse")?;
+            let cp = self.resolved_iceberg_s3_checkpoint_location()?;
+            for scratch in std::iter::once(&self.directory).chain(self.spool_dir.iter()) {
+                if cas.warehouse.starts_with("file:") || cp.starts_with("file:") {
+                    let local = resolve_uri(&scratch.to_string_lossy(), Path::new("."))?;
+                    for durable in [&cas.warehouse, &cp] {
+                        ensure!(
+                            local != *durable
+                                && !local.starts_with(&format!("{durable}/"))
+                                && !durable.starts_with(&format!("{local}/")),
+                            CliError::new("scratch must be separate from durable storage")
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -478,6 +512,10 @@ impl RawSource {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDestination {
+    workspace: Option<PathBuf>,
+    catalog: Option<String>,
+    profile: Option<String>,
+    #[serde(alias = "type")]
     kind: Option<DestinationKind>,
     directory: Option<PathBuf>,
     iceberg_version: Option<u8>,
@@ -498,6 +536,7 @@ struct RawDestination {
     aws_profile: Option<String>,
     managed_compaction: Option<bool>,
     // Serverless iceberg-s3 fields
+    #[serde(alias = "uri")]
     warehouse: Option<String>,
 }
 
@@ -598,7 +637,7 @@ impl RawDestination {
                 ensure!(
                     self.directory.is_none(),
                     CliError::new(
-                        "destination.directory is only valid for local destinations; set sync.directory for local state"
+                        "destination.directory is only valid for local destinations; set scratch.directory for local state"
                     )
                 );
                 Self::forbid(self.table_bucket_arn.is_some(), "table_bucket_arn", kind)?;
@@ -634,7 +673,7 @@ impl RawDestination {
                 ensure!(
                     self.directory.is_none(),
                     CliError::new(
-                        "destination.directory is only valid for local destinations; set sync.directory for local state"
+                        "destination.directory is only valid for local destinations; set scratch.directory for local state"
                     )
                 );
                 Self::forbid(self.tables_url.is_some(), "tables_url", kind)?;
@@ -671,7 +710,7 @@ impl RawDestination {
                 ensure!(
                     self.directory.is_none(),
                     CliError::new(
-                        "destination.directory is only valid for local destinations; set sync.directory for local state"
+                        "destination.directory is only valid for local destinations; set scratch.directory for local state"
                     )
                 );
                 Self::forbid(self.tables_url.is_some(), "tables_url", kind)?;
@@ -684,7 +723,7 @@ impl RawDestination {
                     kind,
                 )?;
                 let warehouse = Self::require_non_empty(self.warehouse, "warehouse", kind)?;
-                let _ = validate_s3_uri(&warehouse, "destination.warehouse")?;
+
                 if let Some(ns) = self.namespace.as_deref() {
                     let _ = postberg_iceberg::encoded_namespace_path(ns).map_err(from_exn)?;
                 }
@@ -756,6 +795,7 @@ struct RawConfig {
     // Declarative sections
     source: Option<RawSource>,
     destination: Option<RawDestination>,
+    #[serde(rename = "scratch", alias = "sync")]
     sync: Option<RawSync>,
     advanced: Option<RawAdvanced>,
 
@@ -810,7 +850,40 @@ fn merge_field<T>(
     }
 }
 
-fn validate_s3_uri(raw: &str, field: &str) -> Result<String> {
+fn resolve_uri(raw: &str, base: &Path) -> Result<String> {
+    let raw = raw.trim();
+    ensure!(!raw.is_empty(), CliError::new("empty warehouse path"));
+    if raw.contains("://") && !raw.starts_with("file:///") {
+        return validate_uri(raw, "destination.warehouse");
+    }
+    let path = base.join(raw.strip_prefix("file://").unwrap_or(raw));
+    let absolute = std::path::absolute(path).map_err(failure)?;
+    let mut clean = PathBuf::new();
+    for part in absolute.components() {
+        if part == std::path::Component::ParentDir {
+            clean.pop();
+        } else {
+            clean.push(part);
+        }
+        if clean.try_exists().map_err(failure)? {
+            clean = clean.canonicalize().map_err(failure)?;
+        }
+    }
+    ensure!(
+        clean.parent().is_some(),
+        CliError::new("cannot use filesystem root")
+    );
+    Ok(format!(
+        "file://{}",
+        clean
+            .to_str()
+            .ok_or_raise(|| CliError::new("non-UTF8 path"))?
+    ))
+}
+fn validate_uri(raw: &str, field: &str) -> Result<String> {
+    if raw.starts_with("file:///") {
+        return Ok(raw.to_owned());
+    }
     let trimmed = raw.trim();
     let rest = trimmed
         .strip_prefix("s3://")
@@ -879,6 +952,35 @@ pub fn parse_metrics_addr(raw: Option<&str>) -> Result<Option<String>> {
 
 impl RawConfig {
     fn normalize(self) -> Result<Config> {
+        self.normalize_at(Path::new("."), None, None)
+    }
+    fn normalize_at(
+        mut self,
+        base: &Path,
+        workspace: Option<&Path>,
+        profile: Option<&str>,
+    ) -> Result<Config> {
+        let mut credentials = None;
+        let mut rest_profile = None;
+        if let Some(d) = self.destination.as_mut() {
+            credentials = workspace::bind(d, base, workspace, profile)?;
+            match d.resolve_kind()? {
+                DestinationKind::Rest => {
+                    rest_profile = d.aws_profile.take();
+                    d.tables_url =
+                        merge_field("tables_url", d.tables_url.take(), "uri", d.warehouse.take())?;
+                }
+                DestinationKind::S3Tables => {
+                    d.table_bucket_arn = merge_field(
+                        "table_bucket_arn",
+                        d.table_bucket_arn.take(),
+                        "uri",
+                        d.warehouse.take(),
+                    )?
+                }
+                _ => {}
+            }
+        }
         if self.destination.is_some() {
             ensure!(
                 self.remote.is_none(),
@@ -960,14 +1062,16 @@ impl RawConfig {
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_raise(|| {
             CliError::new(
-                "missing directory: set sync.directory, destination.directory (for local), or top-level directory",
+                "missing directory: set scratch.directory, destination.directory (for local), or top-level directory",
             )
         })?;
 
         let source = self.source.map(RawSource::into_source).transpose()?;
         let metrics_addr = parse_metrics_addr(sync.metrics_addr.as_deref())?;
 
-        let config = Config {
+        let mut config = Config {
+            credentials,
+            rest_profile,
             directory,
             spool_dir: merge_field(
                 "spool_dir",
@@ -1137,6 +1241,18 @@ impl RawConfig {
         if let Some(t) = &config.s3_tables {
             validate_iceberg_version(t.iceberg_version, "s3_tables.iceberg_version")?;
         }
+        if let Some(cas) = config.iceberg_s3.as_mut() {
+            cas.warehouse = resolve_uri(&cas.warehouse, base)?;
+            config.checkpoint_location =
+                config.checkpoint_location.filter(|v| !v.trim().is_empty());
+            if let Some(cp) = config.checkpoint_location.as_mut() {
+                *cp = resolve_uri(cp, base)?;
+            }
+            config.retention.get_or_insert(Retention::postberg(
+                postberg_iceberg::Exclusion::InceptionExclusion,
+                false,
+            ));
+        }
         config.validate_destination()?;
         Ok(config)
     }
@@ -1166,7 +1282,7 @@ mod tests {
             Some(PathBuf::from("./postberg-data/spool"))
         );
         assert_eq!(local.version(), 3);
-        assert_eq!(local.destination_kind(), DestinationKind::Local);
+        assert_eq!(local.destination_kind(), DestinationKind::IcebergS3);
         assert_eq!(local.metrics_addr(), Some(DEFAULT_METRICS_ADDR));
         assert_eq!(local.tx_spool_threshold_bytes, Some(8_388_608));
         assert_eq!(local.max_wire_frame_bytes, Some(67_108_864));

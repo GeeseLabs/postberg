@@ -49,8 +49,8 @@ fn init_iceberg_s3_template_passes_offline_doctor_config_check() {
     );
 
     let rendered = fs::read_to_string(&cfg_path).unwrap();
-    assert!(rendered.contains(r#"kind = "iceberg-s3""#));
-    assert!(rendered.contains("warehouse = "));
+    assert!(rendered.contains(r#"type = "iceberg""#));
+    assert!(rendered.contains("uri = "));
 
     let doctor_out = Command::new(postberg_bin())
         .args([
@@ -281,5 +281,69 @@ directory = "./data"
             combined.contains(expected_err),
             "{name}: expected '{expected_err}' in output: {combined}"
         );
+    }
+}
+
+#[test]
+fn local_catalog_layout_direct_and_workspace() {
+    for bound in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut cmd = Command::new(postberg_bin());
+        let dest = if bound {
+            fs::write(
+                root.join("Goosefile.toml"),
+                r#"
+[catalogs.raw]
+type="iceberg"
+uri="s3://unused/warehouse"
+[profiles.local.catalogs.raw]
+uri="./lake/raw"
+"#,
+            )
+            .unwrap();
+            cmd.env("GOOSE_PROFILE", "missing")
+                .env("GOOSE_WORKSPACE", "missing")
+                .args(["-w", "Goosefile.toml", "demo", "--profile", "local"]);
+            "workspace='missing'\ncatalog='raw'"
+        } else {
+            cmd.arg("demo");
+            "type='iceberg'\nuri='./lake/raw'"
+        };
+        fs::write(
+            root.join("config.toml"),
+            format!("[scratch]\ndirectory='work'\n[destination]\ntable='items'\n{dest}"),
+        )
+        .unwrap();
+        let out = cmd
+            .current_dir(root)
+            .args(["--config", "config.toml"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lake = root.join("lake/raw");
+        assert!(
+            lake.join("_catalog/namespaces/default/_namespace.json")
+                .is_file()
+        );
+        assert!(lake.join("_catalog/tables/default/items.json").is_file());
+        assert!(lake.join("default/items/data").is_dir());
+        let mut count = 0;
+        for entry in fs::read_dir(lake.join("default/items/metadata")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".metadata.json") {
+                let meta: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(meta["properties"]["goose.managed_by"], "postberg");
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+        assert!(root.join("work/index").is_dir());
+        assert!(!root.join("work/table").exists());
+        assert!(!root.join("work/_catalog").exists());
     }
 }
