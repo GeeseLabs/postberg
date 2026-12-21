@@ -23,6 +23,8 @@ pub mod cutover;
 mod error;
 mod files;
 mod publication;
+mod resources;
+pub use resources::*;
 mod reconcile;
 mod runs;
 mod schema;

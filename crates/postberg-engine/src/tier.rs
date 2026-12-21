@@ -33,7 +33,7 @@ impl Default for CompactionLimits {
     fn default() -> Self {
         Self {
             target: 256 << 20,
-            memory: 64 << 20,
+            memory: memory_budget().compaction,
             l0_trigger: 8,
         }
     }
@@ -42,7 +42,7 @@ impl CompactionLimits {
     pub fn validate(self) -> Result<()> {
         ensure!(
             (8..=256 << 20).contains(&self.target)
-                && (4 << 20..=64 << 20).contains(&self.memory)
+                && (4 << 20..=512 << 20).contains(&self.memory)
                 && self.l0_trigger > 0,
             EngineError::new("invalid compaction capacity")
         );

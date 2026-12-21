@@ -34,8 +34,6 @@ use postberg_engine::Credits;
 use postberg_engine::EngineError;
 use postberg_engine::Installed;
 use postberg_engine::MUTATION_HEADROOM;
-use postberg_engine::OVERLAY_LIMIT;
-use postberg_engine::PROCESS_CREDIT_CEILING;
 use postberg_engine::admission::CreditPool;
 use postberg_engine::admission::MemDiskController;
 use postberg_engine::admission::MemDiskLevel;
@@ -61,9 +59,10 @@ use crate::error::from_exn;
 use crate::error::to_engine;
 use crate::sequencer::Sequencer;
 use crate::transactions::CommittedChanges;
-#[cfg(test)]
-use crate::transactions::DEFAULT_THRESHOLD;
 use crate::transactions::Transactions;
+
+#[cfg(test)]
+const FIXTURE_THRESHOLD: usize = 8 << 20;
 
 /// Returned when `MEM_DISK == RED` persists with an empty obligation queue so the outer
 /// reconnect loop can disconnect, release transient state, and reconnect under the same
@@ -475,9 +474,13 @@ fn spill_largest<'a>(
 
 impl CommittedChanges for &mut ReplicationLoop {
     fn reserve_replay(&mut self, scratch: usize) -> Result<Credits> {
+        // Leave room for the next mutation without forcing tiny overlays to
+        // spill after every row. The ledger still checks the full allowance.
+        let overlay = postberg_engine::memory_budget().overlay;
+        let spill_at = overlay - MUTATION_HEADROOM.min(overlay / 4);
         loop {
             let wait = self.overlay_bytes == 0 && self.inflight.is_none();
-            if self.overlay_bytes + MUTATION_HEADROOM <= OVERLAY_LIMIT
+            if self.overlay_bytes <= spill_at
                 && let Some(credits) =
                     Credits::replay(scratch, REPLAY_ALLOWANCE, wait).map_err(from_exn)?
             {
@@ -725,7 +728,9 @@ impl ReplicationLoop {
             coordinator.use_spill_pool(spill_pool.clone(), threshold);
             coordinator
                 .configure_compaction(postberg_engine::CompactionLimits {
-                    memory: config.compaction_memory_bytes.unwrap_or(64 << 20),
+                    memory: config
+                        .compaction_memory_bytes
+                        .unwrap_or(postberg_engine::memory_budget().compaction),
                     l0_trigger: config.compaction_file_threshold.unwrap_or(8).clamp(1, 8),
                     ..Default::default()
                 })
@@ -748,7 +753,7 @@ impl ReplicationLoop {
         }
         let mut sequencer = Sequencer::new(acked_lsn, Some(&root));
         sequencer.restore_barrier(checkpoint.cancellation_through());
-        let mut mem_disk = MemDiskController::new(PROCESS_CREDIT_CEILING as u64);
+        let mut mem_disk = MemDiskController::new(postberg_engine::memory_budget().ceiling as u64);
         let index_budget = config.index_budget(tables.len())?;
         let index_total = index_budget
             .total_bytes()
@@ -970,7 +975,7 @@ impl ReplicationLoop {
             return;
         };
         let shutting_down = self.shutdown.load(std::sync::atomic::Ordering::Acquire);
-        let mem_limit = PROCESS_CREDIT_CEILING as u64;
+        let mem_limit = postberg_engine::memory_budget().ceiling as u64;
         let mut index_cache_bytes = 0u64;
         let mut index_sst_bytes = 0u64;
         let mut index_live_mem = 0u64;
@@ -1118,6 +1123,10 @@ impl ReplicationLoop {
     // Every new prefix, including a truncate drain during spool replay
     // and an idle extension of an existing flight, enters here.
     fn admit(&mut self, idle: bool) -> Result<()> {
+        self.admit_with_workers(idle, postberg_iceberg::effective_cpus().clamp(1, 64))
+    }
+
+    fn admit_with_workers(&mut self, idle: bool, workers: usize) -> Result<()> {
         (self.verify)()?;
         if idle
             && let Some(flight) = &mut self.inflight
@@ -1193,7 +1202,7 @@ impl ReplicationLoop {
         }
         // Limit thread stacks independently of peak-byte admission. All
         // jobs are immutable before any worker starts staging objects.
-        let count = jobs.len().min(12);
+        let count = jobs.len().min(workers);
         let jobs = Arc::new(std::sync::Mutex::new(jobs));
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
@@ -2304,7 +2313,7 @@ mod tests {
             cp.clone(),
             items_binding(),
         )?;
-        c.configure_spill(dir, DEFAULT_THRESHOLD)?;
+        c.configure_spill(dir, FIXTURE_THRESHOLD)?;
         if let Some(len) = seed {
             c.insert(vec![PgValue::I32(1), PgValue::Bytes(vec![0x41; len])])?;
         }
@@ -2355,10 +2364,9 @@ mod tests {
     fn jumbo_bytea_spill_recovery(streamed: bool) -> Result<()> {
         let _guard = LARGE_ROWS.lock().unwrap();
         const WIDTH: u32 = 56 << 20;
-        assert_eq!(postberg_engine::PROCESS_CREDIT_CEILING, 2048 << 20);
         let dir = tempfile::tempdir()?;
         let mut writer = binary_writer(dir.path(), 16, None)?;
-        let mut tx = Transactions::new(dir.path().into(), DEFAULT_THRESHOLD);
+        let mut tx = Transactions::new(dir.path().into(), FIXTURE_THRESHOLD);
         begin_xid(&mut writer, &mut tx, streamed)?;
         writer.accept(&mut tx, &binary_insert(streamed, 1, WIDTH))?;
         commit_xid(&mut writer, &mut tx, streamed)?;
@@ -3038,7 +3046,12 @@ mod tests {
     // The production ledger is process-wide. Run each memory-pressure
     // workload with an independent wire reservation.
     fn isolated_mixed() -> Result<bool> {
+        isolated_replay(2 << 30)
+    }
+
+    fn isolated_replay(ceiling: usize) -> Result<bool> {
         if std::env::var_os("POSTBERG_MIXED_CHILD").is_some() {
+            postberg_engine::set_process_credit_bytes(ceiling)?;
             return Ok(false);
         }
         let name = std::thread::current();
@@ -3048,6 +3061,25 @@ mod tests {
             .status()?;
         assert!(status.success(), "mixed-size child failed");
         Ok(true)
+    }
+
+    #[test]
+    fn small_overlay_batches_replayed_rows() -> Result<()> {
+        if isolated_replay((512 << 20) * 7 / 10)? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut w = binary_writer(dir.path(), 0, None)?;
+        let mut tx = Transactions::new(w.spool_dir.clone(), w.threshold);
+        begin_xid(&mut w, &mut tx, false)?;
+        for id in 1..=32 {
+            w.accept(&mut tx, &binary_insert(false, id, 4096))?;
+        }
+        commit_xid(&mut w, &mut tx, false)?;
+        assert!(w.peak_overlay_bytes >= 32 * 4096);
+        w.flush()?;
+        assert_eq!(w.tables[0].coordinator.live()?.len(), 32);
+        Ok(())
     }
 
     fn mixed_size(streamed: bool) -> Result<()> {
@@ -3801,7 +3833,7 @@ mod tests {
         let snapshot = c.state().id;
         cp.checkpoint_only(10, [(c.binding_id(), 1)].into())?;
         let mut writer = ReplicationLoop::new(vec![c], &config)?;
-        let mut tx = Transactions::new(dir.path().into(), DEFAULT_THRESHOLD);
+        let mut tx = Transactions::new(dir.path().into(), FIXTURE_THRESHOLD);
         begin_xid(&mut writer, &mut tx, streamed)?;
         for (op, kind) in [(b'I', b'N'), (b'D', b'K')] {
             let mut frame = vec![op];
@@ -4081,6 +4113,9 @@ mod tests {
     }
 
     fn delayed_uploads(count: u32, width: usize, pressure: bool) -> Result<()> {
+        if isolated_mixed()? {
+            return Ok(());
+        }
         use postberg_iceberg::IcebergCatalog;
         let _guard = LARGE_ROWS.lock().unwrap();
         let _wire = Credits::reserve(
@@ -4170,7 +4205,7 @@ mod tests {
             w.accept(&mut tx, &frame)?;
         }
         w.accept(&mut tx, &commit(20))?;
-        w.dispatch()?;
+        w.admit_with_workers(false, count as usize)?;
         assert_eq!(w.inflight.as_ref().unwrap().workers.len(), count as usize);
         for _ in 0..count / 2 {
             let first = uploads.recv_timeout(timeout)?;
@@ -4252,6 +4287,9 @@ mod tests {
     fn multi_table_spill_gate(streamed: bool, tables: u32) -> Result<()> {
         let _guard = LARGE_ROWS.lock().unwrap();
         let huge = std::env::var_os("POSTBERG_2G_GATE").is_some();
+        if huge {
+            postberg_engine::set_process_credit_bytes(2 << 30)?;
+        }
         let (count, rows, width) = if huge {
             (tables, 16384i32 / tables as i32, 128usize << 10)
         } else {
@@ -4261,7 +4299,6 @@ mod tests {
         let cp = checkpoint(dir.path())?;
         let _wire =
             postberg_engine::Credits::reserve(postberg_pg::DEFAULT_MAX_WIRE_FRAME_BYTES as usize)?;
-        assert_eq!(postberg_engine::PROCESS_CREDIT_CEILING, 2048 << 20);
         let mut tables = Vec::new();
         for oid in 1..=count {
             let name = format!("items{oid}");
@@ -4288,7 +4325,7 @@ mod tests {
         cp.checkpoint_only(10, tables.iter().map(|c| (c.binding_id(), 1)).collect())?;
         let config = Config {
             spool_dir: Some(dir.path().join("spool")),
-            tx_spool_threshold_bytes: Some(if huge { DEFAULT_THRESHOLD } else { 4096 }),
+            tx_spool_threshold_bytes: Some(if huge { FIXTURE_THRESHOLD } else { 4096 }),
             compaction_file_threshold: Some(0),
             ..Default::default()
         };
@@ -4321,7 +4358,7 @@ mod tests {
         writer.dispatch()?;
         assert_eq!(
             writer.inflight.as_ref().unwrap().workers.len(),
-            (count as usize).min(12)
+            (count as usize).min(postberg_iceberg::effective_cpus().clamp(1, 64))
         );
         assert_eq!(cp.root().checkpointed_lsn, 10);
         assert_eq!(writer.sequencer.candidate(20)?, 10);
@@ -4350,7 +4387,7 @@ mod tests {
         }
         if huge {
             let peak = peak_rss_kib()?;
-            assert!(writer.peak_overlay_bytes <= OVERLAY_LIMIT);
+            assert!(writer.peak_overlay_bytes <= postberg_engine::memory_budget().overlay);
             eprintln!(
                 "peak mutable overlay={} bytes, physical rows={}",
                 writer.peak_overlay_bytes,
@@ -4360,7 +4397,7 @@ mod tests {
                 "streamed={streamed}, tables={count}, rows={rows}, bytes={}, peak RSS={peak} KiB",
                 count as usize * rows as usize * width
             );
-            assert!(peak * 1024 < postberg_engine::PROCESS_CREDIT_CEILING);
+            assert!(peak * 1024 < 2 << 30);
             if count == 256 {
                 assert!(peak * 1024 < 1536 << 20);
             }
@@ -4390,6 +4427,9 @@ mod tests {
     }
     fn wire_spool_distinct_key_gate(streamed: bool) -> Result<()> {
         let huge = std::env::var_os("POSTBERG_2G_GATE").is_some();
+        if huge {
+            postberg_engine::set_process_credit_bytes(2 << 30)?;
+        }
         let rows = if huge { 16384i32 } else { 24 };
         let width = if huge { 128 << 10 } else { 1024 };
         {
@@ -5356,6 +5396,12 @@ mod tests {
         cat.commit(c.state().id, &s, "overwrite")?;
         c.recover()?;
 
+        // Keep the flush threshold at 4 MiB so the surviving rows span multiple
+        // outputs and the rewrite cannot reduce debt, regardless of host RAM.
+        c.configure_compaction(postberg_engine::CompactionLimits {
+            memory: 64 << 20,
+            ..Default::default()
+        })?;
         let base_id = c.state().id;
         let plan = c.plan_class(Some(postberg_engine::Class::B))?;
         let mut table = Table {
@@ -5401,7 +5447,7 @@ mod tests {
         let rt = Runtime::new()?;
         let mut watchdog = ProgressWatchdog::new(w.acked_lsn(), 3);
         let red_sample = Sample {
-            rss: (PROCESS_CREDIT_CEILING as u64) * 95 / 100,
+            rss: (postberg_engine::memory_budget().ceiling as u64) * 95 / 100,
             cgroup: 0,
             disk: postberg_engine::admission::Space {
                 bytes: 100 << 30,
@@ -5624,7 +5670,7 @@ mod tests {
         // Drive controller to RED and verify closure pool permits oldest obligation & blocks
         // non-closure / compaction admissions, then drains cleanly via flush().
         let red_sample = Sample {
-            rss: (PROCESS_CREDIT_CEILING as u64) * 95 / 100,
+            rss: (postberg_engine::memory_budget().ceiling as u64) * 95 / 100,
             cgroup: 0,
             disk: postberg_engine::admission::Space {
                 bytes: 100 << 30,
@@ -5833,7 +5879,10 @@ mod tests {
 
         let snap = reg.snapshot();
         assert_eq!(snap.memory_used_bytes, 72 << 20);
-        assert_eq!(snap.disk_limit_bytes, config.spool_limits().max_bytes);
+        assert_eq!(
+            snap.disk_limit_bytes,
+            w.spool_limits.max_bytes.min(sample.disk.bytes)
+        );
         assert!(
             snap.index_sst_bytes > 0,
             "index_sst_bytes must reflect real LSM SST files"
@@ -5964,7 +6013,7 @@ mod tests {
             ..Config::default()
         };
         std::fs::create_dir_all(config.spool_dir.as_ref().unwrap())?;
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = crate::runtime()?;
         let healthy = Sample {
             rss: 0,
             cgroup: 0,

@@ -49,8 +49,6 @@ mod sweep;
 pub use sweep::GcReport;
 
 use crate::Credits;
-use crate::publication::CATALOG_BYTES;
-use crate::publication::RECOVERY_SCRATCH;
 
 pub type Hash = [u8; 32];
 pub fn digest(bytes: &[u8]) -> Hash {
@@ -921,8 +919,8 @@ fn decoded_bytes(kind: &str, len: usize) -> usize {
 // live path map, and one dictionary page. Keep the full wire allowance
 // even when the protected page-length bound permits a smaller read.
 fn recovery_headroom(page: usize) -> usize {
-    CATALOG_BYTES
-        + RECOVERY_SCRATCH
+    crate::memory_budget().catalog
+        + crate::memory_budget().recovery
         + postberg_iceberg::DESCRIPTOR_LIMIT
         + wire_bytes("dict")
         + decoded_bytes("dict", page)
@@ -3244,8 +3242,8 @@ mod tests {
         source.tables = (1..=3).map(|id| (format!("t{id}"), id)).collect();
         let pinned = postberg_pg::DEFAULT_MAX_WIRE_FRAME_BYTES as usize + source.contract_bytes();
         let ceiling = pinned
-            + CATALOG_BYTES
-            + RECOVERY_SCRATCH
+            + crate::memory_budget().catalog
+            + crate::memory_budget().recovery
             + postberg_iceberg::DESCRIPTOR_LIMIT
             + wire_bytes("dict")
             + (715 << 10);
@@ -3413,7 +3411,7 @@ mod tests {
                 },
             )?);
         }
-        let pressure = Credits::reserve((2usize << 30) - (8 << 20))?;
+        let pressure = Credits::reserve(Credits::ceiling() - (8 << 20))?;
         let err = cp.restore_dictionary(&table, &mut state).unwrap_err();
         assert!(err.to_string().contains("memory budget exhausted"));
         assert_eq!(state.next_file, 0);
@@ -3578,7 +3576,7 @@ mod tests {
         }
         // 18 MiB for the largest shard's wire and decode, plus enough
         // for the initial view but too little for the retained directory.
-        let pressure = Credits::reserve((2usize << 30) - (18 << 20) - (128 << 10))?;
+        let pressure = Credits::reserve(Credits::ceiling() - (18 << 20) - (128 << 10))?;
         let error = live
             .claim(&store, 1, false, postberg_pg::DEFAULT_MAX_WIRE_FRAME_BYTES)
             .unwrap_err();

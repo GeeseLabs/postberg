@@ -533,8 +533,8 @@ impl Config {
     }
     fn spool_threshold(&self) -> usize {
         self.tx_spool_threshold_bytes
-            .unwrap_or(transactions::DEFAULT_THRESHOLD)
-            .clamp(1, transactions::DEFAULT_THRESHOLD)
+            .unwrap_or_else(transactions::default_threshold)
+            .max(1)
     }
 
     fn checkpoint_epoch(&self, store: &dyn Store) -> Result<u64> {
@@ -683,7 +683,7 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
         .ok_or_raise(|| CliError::new("missing [source]"))?;
     let names = source.table_names().map_err(from_exn)?;
     let index_budget = config.index_budget(names.len())?;
-    let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+    let rt = crate::runtime().map_err(failure)?;
     let password = env::var("PGPASSWORD").unwrap_or_default();
     // Keep both the backend frame and the SQL contract (including its
     // reusable verification buffer) admitted across publication flights.
@@ -1407,6 +1407,13 @@ struct ConfigPath {
     workspace: Option<PathBuf>,
     profile: Option<String>,
 }
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(postberg_iceberg::effective_cpus().clamp(1, 16))
+        .enable_all()
+        .build()
+}
+
 fn main() -> Result<()> {
     let mut workspace = env::var_os("GOOSE_WORKSPACE").map(PathBuf::from);
     let mut profile = env::var("GOOSE_PROFILE").ok();
@@ -1515,6 +1522,9 @@ fn main() -> Result<()> {
             ..Config::default()
         }
     };
+    if let Some(bytes) = config.process_credit_bytes {
+        postberg_engine::set_process_credit_bytes(bytes).map_err(from_exn)?;
+    }
     if let Some(raw) = metrics_addr_override.as_deref() {
         config.metrics_addr = config::parse_metrics_addr(Some(raw))?;
     }
@@ -1583,7 +1593,7 @@ fn main() -> Result<()> {
                     .as_ref()
                     .ok_or_raise(|| CliError::new("missing source"))?;
                 let password = env::var("PGPASSWORD").unwrap_or_default();
-                let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+                let rt = crate::runtime().map_err(failure)?;
                 let (_, lineage) = rt.block_on(connect_source(
                     source,
                     &password,
@@ -1715,7 +1725,9 @@ fn run_maintenance_with_checkpoint(
                 .map_err(from_exn)?;
         }
         c.configure_compaction(postberg_engine::CompactionLimits {
-            memory: config.compaction_memory_bytes.unwrap_or(64 << 20),
+            memory: config
+                .compaction_memory_bytes
+                .unwrap_or(postberg_engine::memory_budget().compaction),
             ..Default::default()
         })
         .map_err(from_exn)?;
@@ -1749,7 +1761,8 @@ fn example_configs() -> TestResult<()> {
     // Process-wide index budget stays within the 20% process pool even across 16 tables.
     let budget_16 = Config::default().index_budget(16)?;
     assert!(
-        budget_16.total_bytes() * 16 <= (postberg_engine::PROCESS_CREDIT_CEILING as u64) * 20 / 100
+        budget_16.total_bytes() * 16
+            <= (postberg_engine::memory_budget().ceiling as u64) * 20 / 100
     );
     let mut managed: Config =
         toml::from_str(include_str!("../../../postberg.rds-s3tables.example.toml"))?;
@@ -1840,7 +1853,7 @@ fn live_contract_under_publication_pressure() -> TestResult<()> {
     let config: Config = toml::from_str(&fs::read_to_string(env::var("POSTBERG_WIDE_CONFIG")?)?)?;
     let source = config.source.as_ref().unwrap();
     let password = env::var("PGPASSWORD")?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::runtime()?;
     let mut credits = Credits::default();
     let (mut pg, lineage) = rt.block_on(connect_source(
         source,
@@ -1861,7 +1874,7 @@ fn live_contract_under_publication_pressure() -> TestResult<()> {
     std::thread::scope(|scope| -> TestResult<()> {
         let (ready, held) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let available = postberg_engine::PROCESS_CREDIT_CEILING - credits.bytes();
+        let available = postberg_engine::memory_budget().ceiling - credits.bytes();
         let worker = scope.spawn(move || -> TestResult<()> {
             let catalog = Credits::catalog()?;
             let _flight = Credits::reserve(available - catalog.bytes())?;
@@ -1897,7 +1910,7 @@ fn interrupt_mixed_bootstrap() -> TestResult<()> {
     let names = source.table_names()?;
     assert_eq!(names.len(), 6);
     let password = env::var("PGPASSWORD")?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::runtime()?;
     let mut credits = Credits::default();
     let (mut pg, lineage) = rt.block_on(connect_source(
         source,

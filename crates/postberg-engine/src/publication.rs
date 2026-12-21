@@ -42,12 +42,9 @@ pub struct Credits {
     bytes: usize,
     holder: Holder,
 }
-pub(crate) const CATALOG_BYTES: usize = 96 << 20;
-pub(crate) const RECOVERY_SCRATCH: usize = 384 << 20;
-pub const PROCESS_CREDIT_CEILING: usize = 2 << 30;
 #[cfg(test)]
 pub(crate) static TEST_CEILING: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(PROCESS_CREDIT_CEILING);
+    std::sync::atomic::AtomicUsize::new(0);
 // Test availability and park under the same lock as release. These are
 // dedicated blocking workers, never futures on the replication runtime.
 struct Ledger {
@@ -84,9 +81,10 @@ static SPACE: std::sync::Condvar = std::sync::Condvar::new();
 impl Credits {
     pub(crate) fn ceiling() -> usize {
         #[cfg(test)]
-        return TEST_CEILING.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        PROCESS_CREDIT_CEILING
+        if let n @ 1.. = TEST_CEILING.load(std::sync::atomic::Ordering::Relaxed) {
+            return n;
+        }
+        memory_budget().ceiling
     }
     pub(crate) fn absorb(&mut self, mut other: Self) {
         debug_assert_eq!(other.holder, Holder::Retained);
@@ -104,7 +102,7 @@ impl Credits {
     // Metadata is bounded to 16 MiB on the wire. Cover JSON trees, the
     // serialized successor and response buffers for the entire operation.
     pub fn catalog() -> Result<Self> {
-        Self::reserve(CATALOG_BYTES)
+        Self::reserve(memory_budget().catalog)
     }
 
     pub fn reserve(bytes: usize) -> Result<Self> {
@@ -198,7 +196,7 @@ impl Credits {
     }
 
     fn admit(mut self, bytes: usize) -> Result<Self> {
-        const HEADROOM: usize = OVERLAY_LIMIT + (128 << 20);
+        let headroom = memory_budget().overlay + memory_budget().ceiling / 16;
         let mut ledger = LEDGER.lock().unwrap();
         // Sizing is runnable, a parked applicant isn't. Transition before
         // waiting so two jobs never count one another as sources of space.
@@ -209,7 +207,7 @@ impl Credits {
         }
         ledger.waiting += 1;
         while ((ledger.workers != 0 || ledger.replays != 0)
-            && ledger.available() < bytes.saturating_add(HEADROOM))
+            && ledger.available() < bytes.saturating_add(headroom))
             || (ledger.sizing != 0 && ledger.available() < bytes)
         {
             ledger = SPACE.wait(ledger).unwrap();
@@ -447,7 +445,7 @@ fn retained_keys(keys: &Vec<EncodedPk>) -> usize {
         + keys.iter().map(|k| k.0.capacity() + 32).sum::<usize>()
 }
 fn commit_bytes(state: &State, batch: &FrozenBatch) -> usize {
-    CATALOG_BYTES
+    memory_budget().catalog
         + batch.certificate_credits.bytes() * 4
         + batch.commits.len() * 128
         + Coordinator::resident_bytes(state) * 8
@@ -474,11 +472,11 @@ fn maximum_staging_includes_spill_decode() {
         MAX_CHUNKS,
         MAX_CHUNKS * CHUNK_BYTES - 1,
         MAX_ROW_BYTES,
-        CATALOG_BYTES,
+        MemoryBudget::new(2 << 30).catalog,
     );
     assert_eq!(peak, 912 << 20);
     let source_and_spill = (1 << 30) + postberg_pg::contract_buffer_bytes(1) + (32 << 20);
-    assert!(source_and_spill + peak + (71 << 20) < PROCESS_CREDIT_CEILING);
+    assert!(source_and_spill + peak + (71 << 20) < 2 << 30);
     assert_eq!(index_entry_bytes(4) * 340_000, 272_000_000);
 }
 pub(crate) fn index_entry_bytes(key_len: usize) -> usize {
@@ -642,7 +640,7 @@ impl Coordinator {
         Ok(())
     }
     pub fn use_spill_pool(&mut self, pool: crate::SpillPool, threshold: usize) {
-        self.buffer.spool = Some((pool, threshold.clamp(1, 8 << 20)));
+        self.buffer.spool = Some((pool, threshold.max(1)));
     }
     pub fn begin_commit(&mut self, seq: u64, end: u64) {
         self.buffer.begin(seq, end);
@@ -661,7 +659,7 @@ impl Coordinator {
     pub fn publication_bound(&self) -> Result<usize> {
         let w = &self.buffer;
         let index = w.index_upper_bound.min(INDEX_LIMIT);
-        let commit = CATALOG_BYTES
+        let commit = memory_budget().catalog
             + w.certificate_bytes * 8
             + w.commits.len() * 128
             + Self::resident_bytes(&self.state) * 8
@@ -1067,7 +1065,7 @@ impl Coordinator {
                 } else {
                     delete_peak(&next, INDEX_LIMIT)?
                 };
-                let mut worker = Credits::worker(CATALOG_BYTES + scratch)?;
+                let mut worker = Credits::worker(memory_budget().catalog + scratch)?;
                 ("replace", false, worker.split(scratch)?, Some(worker))
             }
             PublicationKind::Overwrite { reset, deletes } => ("overwrite", reset, deletes, None),
@@ -1379,7 +1377,7 @@ impl BootstrapState {
         self.descriptor_credits = Credits::default();
 
         coord.failed = true;
-        let _worker = Credits::worker(CATALOG_BYTES)?;
+        let _worker = Credits::worker(memory_budget().catalog)?;
         let mut meta = coord.catalog.metadata().map_err(from_exn)?;
         next.allocate(&meta).map_err(from_exn)?;
         next.catalog_retention = matches!(
@@ -1681,7 +1679,7 @@ impl Coordinator {
         let _recovery = Credits::reserve(if t.last_snapshot_id == 0 {
             0
         } else {
-            RECOVERY_SCRATCH
+            memory_budget().recovery
         })?;
         let spool_dir = self
             .buffer

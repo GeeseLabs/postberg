@@ -520,7 +520,7 @@ pub fn run_preflight(config: Config) -> Result<()> {
         .ok_or_raise(|| CliError::new("missing [source]"))?;
     let tables = source.table_names().map_err(from_exn)?;
     let password = env::var("PGPASSWORD").unwrap_or_default();
-    let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+    let rt = crate::runtime().map_err(failure)?;
     rt.block_on(async {
         let client = source.connect_sql(&password).await.map_err(from_exn)?;
         for table in &tables {
@@ -930,7 +930,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
     let spill_pool = postberg_engine::SpillPool::new(&canonical_spool).map_err(from_exn)?;
     let store = config.protected_store()?;
     let password = env::var("PGPASSWORD").unwrap_or_default();
-    let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+    let rt = crate::runtime().map_err(failure)?;
 
     // All async PostgreSQL calls run via targeted `rt.block_on(...)` calls while ALL
     // synchronous `Checkpoint`, `IcebergCatalog` (`reqwest::blocking`), and `Coordinator`
@@ -2119,7 +2119,7 @@ mod tests {
             None,
         ));
         let idx = Arc::new(LsmPkIndex::open(dir.path().join("idx")).map_err(from_exn)?);
-        let rt = tokio::runtime::Runtime::new().map_err(failure)?;
+        let rt = crate::runtime().map_err(failure)?;
 
         // Mirror `run()`: Tokio async producer sends COPY chunks over a bounded sync_channel
         // while this OS thread OUTSIDE Tokio performs ALL RestCatalog (`reqwest::blocking`) I/O.

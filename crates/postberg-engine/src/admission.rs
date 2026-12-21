@@ -66,8 +66,8 @@ pub fn parse_cgroup_memory_stat(memory_stat: &str, memory_current: u64) -> u64 {
             parts.next(),
             parts.next().and_then(|v| v.parse::<u64>().ok()),
         ) {
-            (Some("anon"), Some(v)) => anon = Some(v),
-            (Some("inactive_file"), Some(v)) => inactive_file = v,
+            (Some("anon" | "total_rss"), Some(v)) => anon = Some(v),
+            (Some("inactive_file" | "total_inactive_file"), Some(v)) => inactive_file = v,
             _ => {}
         }
     }
@@ -105,31 +105,19 @@ impl Sample {
                     .ok()
             })
             .ok_or_raise(|| EngineError::new("missing RSS"))?;
-        let groups = read_to_string("/proc/self/cgroup").map_err(failure)?;
         let mut cgroup = 0;
-        if let Some(group) = groups.lines().find_map(|l| l.strip_prefix("0::/")) {
-            let base = Path::new("/sys/fs/cgroup").join(group);
-            // Only charge cgroup memory when this cgroup enforces a finite memory limit
-            // (e.g., a Docker/Kubernetes container). On bare-metal Linux hosts and systemd
-            // user slices where `memory.max` is `"max"`, `memory.current` aggregates every
-            // unrelated process in the session and must not trigger false RED pressure.
-            let finite_limit = read_to_string(base.join("memory.max"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .is_some();
-            if finite_limit {
-                let current = match read_to_string(base.join("memory.current")) {
-                    Ok(v) => Some(v.trim().parse::<u64>().map_err(failure)?),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        if let Some((base, usage)) = crate::resources::charged_group() {
+            let current = match read_to_string(base.join(usage)) {
+                Ok(v) => Some(v.trim().parse::<u64>().map_err(failure)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(failure(e)),
+            };
+            if let Some(current) = current {
+                cgroup = match read_to_string(base.join("memory.stat")) {
+                    Ok(stat) => parse_cgroup_memory_stat(&stat, current),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => current,
                     Err(e) => return Err(failure(e)),
                 };
-                if let Some(current) = current {
-                    cgroup = match read_to_string(base.join("memory.stat")) {
-                        Ok(stat) => parse_cgroup_memory_stat(&stat, current),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => current,
-                        Err(e) => return Err(failure(e)),
-                    };
-                }
             }
         }
         Ok(Self {
