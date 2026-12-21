@@ -785,7 +785,6 @@ pub(crate) struct Window {
 // The sequencer owns all mutable windows in a spill pool. Reserve space
 // for a full TOAST expansion, both keys of a rekey and their histories
 // before decoding a mutation. Frozen windows remain separately credited.
-pub const OVERLAY_LIMIT: usize = 256 << 20;
 pub const MUTATION_HEADROOM: usize = MAX_ROW_BYTES + (1 << 20);
 
 impl crate::Coordinator {

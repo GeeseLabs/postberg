@@ -542,7 +542,8 @@ impl Coordinator {
         // directly without reloading the newly adopted dictionary.
         let dict_budget = cp.reconcile_dict_budget(&meta, &t, true)?;
         let adopt_budget = cp.adopt_table_dir_budget();
-        let recon_budget = publication::RECOVERY_SCRATCH
+        let recon_budget = crate::memory_budget()
+            .recovery
             .max(adopt_budget.saturating_add(64 << 20))
             .saturating_add(dict_budget);
         let mut local_scratch;

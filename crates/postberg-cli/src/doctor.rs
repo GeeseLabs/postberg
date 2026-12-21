@@ -15,7 +15,6 @@
 //! Read-only diagnostics. Never acquire the writer lock, create a slot,
 //! generate a WAL marker or write probe files.
 use std::fmt;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -212,44 +211,25 @@ fn check_spool(path: &Path, config: &Config, space: Space) -> Result<()> {
     Ok(())
 }
 
-fn memory_limit() -> Option<u64> {
-    let root = Path::new("/sys/fs/cgroup");
-    let mut paths = vec![
-        root.join("memory.max"),
-        root.join("memory/memory.limit_in_bytes"),
-    ];
-    if let Ok(groups) = fs::read_to_string("/proc/self/cgroup")
-        && let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::/"))
-    {
-        for ancestor in Path::new(group).ancestors() {
-            paths.push(root.join(ancestor).join("memory.max"));
-        }
-    }
-    paths
-        .iter()
-        .filter_map(|p| fs::read_to_string(p).ok()?.trim().parse::<u64>().ok())
-        .min()
-}
-
 fn memory(report: &mut DoctorReport, limit: Option<u64>) {
-    let ceiling = postberg_engine::PROCESS_CREDIT_CEILING as u64;
+    let ceiling = postberg_engine::memory_budget().ceiling as u64;
     match limit {
         Some(n) if n < ceiling => report.push(
             "memory",
             CheckStatus::Warn,
-            format!("cgroup limit {n} B below process credit ceiling {ceiling} B"),
+            format!("effective memory {n} B below process credit ceiling {ceiling} B"),
             "Increase the container memory limit and allow for process overhead.",
         ),
         Some(n) => report.push(
             "memory",
             CheckStatus::Pass,
-            format!("cgroup limit {n} B"),
+            format!("effective memory {n} B, process credit ceiling {ceiling} B"),
             "",
         ),
         None => report.push(
             "memory",
             CheckStatus::Warn,
-            "No finite cgroup limit detected",
+            "Unable to detect memory capacity",
             "Verify available host memory and container limits.",
         ),
     }
@@ -277,7 +257,7 @@ pub fn run(config: &Config, online: bool) -> Result<DoctorReport> {
         spool,
         "Provide a writable persistent spool with free bytes and inodes above reserves.",
     );
-    memory(&mut report, memory_limit());
+    memory(&mut report, postberg_engine::effective_memory_bytes());
     if online && let Some(source) = &config.source {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -498,7 +478,7 @@ mod tests {
     fn config_checks_table_selection_and_budget() {
         let mut c = config();
         assert!(validate(&c).is_ok());
-        c.index_cache_bytes = Some(1 << 32);
+        c.index_cache_bytes = Some(u64::MAX / 2);
         assert!(validate(&c).is_err());
         c.index_cache_bytes = None;
         c.source.as_mut().unwrap().tables = Some(vec!["items".into()]);
@@ -542,7 +522,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     #[test]

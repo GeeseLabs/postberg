@@ -50,4 +50,4 @@ parquet = { version = "60", default-features = false, features = [
 tiny_http = "0.12"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }

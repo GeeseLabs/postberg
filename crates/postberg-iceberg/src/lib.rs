@@ -30,6 +30,8 @@ pub use s3_tables::S3TablesCatalog;
 pub use s3_tables::S3TablesConfig;
 pub use s3_tables::bucket_region;
 pub use s3_tables::s3_tables_create_table_payload;
+mod cpu;
+pub use cpu::effective_cpus;
 mod aimd;
 pub use aimd::*;
 mod aws;

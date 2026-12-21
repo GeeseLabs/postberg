@@ -163,11 +163,18 @@ pub struct AimdConfig {
 
 impl Default for AimdConfig {
     fn default() -> Self {
+        Self::for_cpus(crate::effective_cpus())
+    }
+}
+
+impl AimdConfig {
+    fn for_cpus(cpus: usize) -> Self {
+        let control = cpus.clamp(1, 64);
         Self {
-            data_initial_limit: 16,
+            data_initial_limit: control * 2,
             data_min_limit: 2,
-            control_initial_limit: 8,
-            control_min_limit: 2,
+            control_initial_limit: control,
+            control_min_limit: control.min(2),
             recovery_interval: Duration::from_secs(30),
             request_deadline: Duration::from_secs(30),
             initial_backoff: Duration::from_millis(50),
@@ -593,4 +600,16 @@ pub(crate) fn parse_retry_after(response: &reqwest::blocking::Response) -> Optio
         .parse::<u64>()
         .ok()
         .map(Duration::from_secs)
+}
+
+#[test]
+fn permit_ranges_follow_cpu_capacity() {
+    for (cpus, data, control) in [(1, 2, 1), (8, 16, 8), (48, 96, 48), (256, 128, 64)] {
+        let config = AimdConfig::for_cpus(cpus);
+        assert_eq!(
+            (config.data_initial_limit, config.control_initial_limit),
+            (data, control)
+        );
+        assert!(config.control_min_limit <= control);
+    }
 }

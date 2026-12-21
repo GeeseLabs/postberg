@@ -135,6 +135,7 @@ pub struct Config {
     pub rest_profile: Option<String>,
     pub directory: PathBuf,
     pub spool_dir: Option<PathBuf>,
+    pub process_credit_bytes: Option<usize>,
     pub tx_spool_threshold_bytes: Option<usize>,
     pub max_wire_frame_bytes: Option<u32>,
     pub checkpoint_location: Option<String>,
@@ -175,6 +176,7 @@ impl Default for Config {
             rest_profile: None,
             directory: PathBuf::new(),
             spool_dir: None,
+            process_credit_bytes: None,
             tx_spool_threshold_bytes: None,
             max_wire_frame_bytes: None,
             checkpoint_location: None,
@@ -400,9 +402,13 @@ impl Config {
 
     /// Partition the process-wide primary-key index memory budget across `table_count` tables.
     pub fn index_budget(&self, table_count: usize) -> Result<IndexBudget> {
-        let total_cache = self.index_cache_bytes.unwrap_or(128 << 20);
-        let total_wb = self.index_write_buffer_bytes.unwrap_or(128 << 20);
-        let max_index = (postberg_engine::PROCESS_CREDIT_CEILING as u64) * 20 / 100;
+        let total_cache = self
+            .index_cache_bytes
+            .unwrap_or(postberg_engine::memory_budget().index_cache);
+        let total_wb = self
+            .index_write_buffer_bytes
+            .unwrap_or(postberg_engine::memory_budget().index_write_buffer);
+        let max_index = postberg_engine::memory_budget().ceiling as u64 / 5;
         let budget =
             IndexBudget::for_tables(total_cache, total_wb, table_count).map_err(from_exn)?;
         let aggregate = budget
@@ -419,11 +425,36 @@ impl Config {
 
     /// Effective local spool disk and descriptor quotas.
     pub fn spool_limits(&self) -> SpoolLimits {
+        let dir = self.spool_dir.as_ref().unwrap_or(&self.directory);
+        let space = dir.ancestors().find_map(|p| {
+            let path = if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            };
+            postberg_engine::admission::space(path).ok()
+        });
+        self.limits_for(space, postberg_engine::open_file_limit())
+    }
+
+    fn limits_for(
+        &self,
+        space: Option<postberg_engine::admission::Space>,
+        fds: Option<u64>,
+    ) -> SpoolLimits {
+        let reserve_bytes = self
+            .spool_reserve_bytes
+            .unwrap_or_else(|| space.map_or(256 << 20, |s| s.bytes / 50));
+        let max_bytes = self.spool_max_bytes.unwrap_or_else(|| {
+            space.map_or(10 << 30, |s| {
+                (s.free_bytes / 2).min(s.free_bytes.saturating_sub(reserve_bytes))
+            })
+        });
         SpoolLimits {
-            max_bytes: self.spool_max_bytes.unwrap_or(10 << 30),
+            max_bytes,
             max_xids: self.spool_max_xids.unwrap_or(256),
-            max_fds: self.spool_max_fds.unwrap_or(512),
-            reserve_bytes: self.spool_reserve_bytes.unwrap_or(256 << 20),
+            max_fds: self.spool_max_fds.unwrap_or(fds.unwrap_or(1024) / 2),
+            reserve_bytes,
             reserve_inodes: self.spool_reserve_inodes.unwrap_or(1024),
         }
     }
@@ -770,6 +801,7 @@ struct RawSync {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAdvanced {
+    process_credit_bytes: Option<usize>,
     tx_spool_threshold_bytes: Option<usize>,
     max_wire_frame_bytes: Option<u32>,
     writer_epoch: Option<u64>,
@@ -1084,6 +1116,7 @@ impl RawConfig {
                 "sync.spool_dir",
                 sync.spool_dir,
             )?,
+            process_credit_bytes: adv.process_credit_bytes,
             tx_spool_threshold_bytes: merge_field(
                 "tx_spool_threshold_bytes",
                 self.tx_spool_threshold_bytes,
@@ -1270,14 +1303,40 @@ mod tests {
     type TestResult<T = ()> = std::result::Result<T, exn::Exn>;
 
     #[test]
+    fn spool_limits_track_volume_descriptors_and_overrides() {
+        let disk = |gib| {
+            Some(postberg_engine::admission::Space {
+                bytes: gib << 30,
+                free_bytes: gib << 29,
+                inodes: 0,
+                free_inodes: 0,
+            })
+        };
+        let mut c = Config::default();
+        let small = c.limits_for(disk(2u64), Some(128));
+        let large = c.limits_for(disk(1024u64), Some(8192));
+        assert_eq!((small.max_bytes, small.max_fds), (512 << 20, 64));
+        assert_eq!((large.max_bytes, large.max_fds), (256 << 30, 4096));
+        assert!(large.reserve_bytes > small.reserve_bytes);
+        c.spool_reserve_bytes = Some(1 << 30);
+        assert_eq!(c.limits_for(disk(2), None).max_bytes, 0);
+        c.spool_max_bytes = Some(123);
+        c.spool_max_fds = Some(9);
+        let custom = c.limits_for(disk(1024), Some(8192));
+        assert_eq!(
+            (custom.max_bytes, custom.reserve_bytes, custom.max_fds),
+            (123, 1 << 30, 9)
+        );
+    }
+
+    #[test]
     fn parses_legacy_example_configs_identically() -> TestResult<()> {
         let default_cfg = Config::default();
         assert_eq!(default_cfg.metrics_addr(), Some(DEFAULT_METRICS_ADDR));
         assert_eq!(default_cfg.declared_tables()?, Vec::<String>::new());
         let budget_16 = default_cfg.index_budget(16)?;
         assert!(
-            budget_16.total_bytes() * 16
-                <= (postberg_engine::PROCESS_CREDIT_CEILING as u64) * 20 / 100
+            budget_16.total_bytes() * 16 <= postberg_engine::memory_budget().ceiling as u64 / 5
         );
 
         let local = Config::parse_str(include_str!("../../../postberg.example.toml"))?;
@@ -1390,6 +1449,7 @@ mod tests {
 
             [advanced]
             writer_epoch = 4
+            process_credit_bytes = 2147483648
             max_wire_frame_bytes = 33554432
             tx_spool_threshold_bytes = 4194304
             compaction_file_threshold = 16
@@ -1414,6 +1474,12 @@ mod tests {
         assert_eq!(rest.directory, PathBuf::from("./postberg-data"));
         assert_eq!(rest.metrics_addr(), Some("0.0.0.0:9109"));
         assert_eq!(rest.writer_epoch, Some(4));
+        assert_eq!(rest.process_credit_bytes, Some(2 << 30));
+        assert_eq!(rest.spool_threshold(), 4 << 20);
+        assert_eq!(rest.spool_limits().max_fds, 256);
+        assert_eq!(rest.spool_limits().max_bytes, 2 << 30);
+        assert_eq!(rest.spool_limits().reserve_bytes, 128 << 20);
+        assert_eq!(rest.index_budget(1)?.total_bytes(), 96 << 20);
         assert_eq!(rest.wire_limit(), 33_554_432);
         assert_eq!(rest.spool_limits().max_xids, 128);
         assert!(rest.allow_tmp_spool());

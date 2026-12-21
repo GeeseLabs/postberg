@@ -36,7 +36,9 @@ use crate::error::CliError;
 use crate::error::Result;
 use crate::error::failure;
 use crate::error::from_exn;
-pub const DEFAULT_THRESHOLD: usize = 8 << 20;
+pub fn default_threshold() -> usize {
+    postberg_engine::memory_budget().tx_spool_threshold
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -299,14 +301,14 @@ pub struct Transactions {
 #[cfg(test)]
 impl Default for Transactions {
     fn default() -> Self {
-        Self::new(PathBuf::from("."), DEFAULT_THRESHOLD)
+        Self::new(PathBuf::from("."), default_threshold())
     }
 }
 impl Transactions {
     pub fn new(dir: PathBuf, threshold: usize) -> Self {
         Self {
             dir,
-            threshold: threshold.min(DEFAULT_THRESHOLD),
+            threshold: threshold.max(1),
             quota: None,
             wal_headroom: None,
             streams: BTreeMap::new(),

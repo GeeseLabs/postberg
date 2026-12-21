@@ -44,7 +44,7 @@ Key capabilities:
   Iceberg metadata paired with a fixed-size CAS `CheckpointRoot` and write-ahead
   `PREPARED` intents, advancing PostgreSQL feedback strictly from committed
   checkpoints.
-- **Bounded resources & built-in observability**: Enforces a 2 GiB process
+- **Bounded resources & built-in observability**: Enforces a hardware-sized process
   admission budget, disk spool quotas, S3 AIMD concurrency limiting, read-only
   `/healthz`, `/readyz`, and Prometheus `/metrics` endpoints, and graceful
   `SIGTERM`/`SIGINT` draining.
@@ -226,12 +226,13 @@ flush_interval_ms = 1000
 flush_max_events = 10000
 
 [advanced]
-# All fields below are optional; shown with their defaults.
+# Optional overrides. Memory examples assume a 2 GiB credit ceiling.
+# process_credit_bytes = 2147483648    # automatic when omitted
 # writer_epoch = 1
 # max_wire_frame_bytes = 67108864      # 64 MiB (min 64 KiB)
-# tx_spool_threshold_bytes = 8388608   # 8 MiB (default and max)
+# tx_spool_threshold_bytes = 8388608   # 8 MiB
 # compaction_file_threshold = 8        # 0 disables background compaction; 1..=8 L0 trigger
-# compaction_memory_bytes = 67108864   # 64 MiB (allowed: 4 MiB..=64 MiB)
+# compaction_memory_bytes = 67108864   # 64 MiB (allowed: 4 MiB..=512 MiB)
 # index_cache_bytes = 134217728        # 128 MiB process-wide
 # index_write_buffer_bytes = 134217728 # 128 MiB process-wide
 # spool_max_bytes = 10737418240        # 10 GiB
@@ -373,20 +374,32 @@ Unix signal behavior during `postberg run`:
 - **Compaction**: Background compaction schedules a merge at 8 L0 files or
   64 MiB by default (configure `advanced.compaction_file_threshold = 0` to
   disable, or `1..=8` for earlier merging; `advanced.compaction_memory_bytes`
-  accepts `4 MiB..=64 MiB`, default `64 MiB`). Oversized files (`> 256 MiB`),
+  accepts `4 MiB..=512 MiB`, default 1/32 of process credits, within those bounds). Oversized files (`> 256 MiB`),
   delete pressure, and L1/L2 overlap have independent triggers. Iceberg v3 pure
   replacements preserve `_row_id` and `_last_updated_sequence_number`; CDC
   updates delete the old physical position and insert a fresh row ID.
 - **Memory & Spool Admission**: Regular transactions spill to `spool_dir` at
-  `tx_spool_threshold_bytes` (default and max `8 MiB`); streamed transactions
+  `tx_spool_threshold_bytes` (default 1/256 of process credits); streamed transactions
   spill from their first frame (up to 256 concurrent streams). Backend frames
   exceeding `max_wire_frame_bytes` (default `64 MiB`, min `64 KiB`) are rejected
-  before allocation. All tables share a 2 GiB process admission budget (bounding
-  estimated allocations, not OS RSS), a 256 MiB mutable overlay ceiling, a
+  before allocation. At startup the process credit ceiling defaults to 70% of
+  the smaller of physical RAM and the tightest finite cgroup memory limit.
+  If neither is available the fallback is 2 GiB. Set `advanced.process_credit_bytes`
+  to override the ceiling at startup. Credits track estimated allocations.
+  All tables share a mutable overlay target of 1/8 of the ceiling, a
   32 MiB shared `SpillStore` reservation, 32 MiB caps on descriptors and delete
   masks, 16 MiB catalog load limits (expiring older Postberg snapshots above
   4 MiB via `remove-snapshots`), and an aggregate index budget capped at 20% of
-  the process pool.
+  the process pool. Index cache and write buffers each default to 1/16 of
+  that pool. Catalog and recovery allowances are 3/64 and 3/16.
+- **Spool defaults**: Reserve 2% of volume capacity. Limit spooled bytes to
+  half of available space, reduced further to preserve the reserve. Allow
+  half of the soft open-file limit. If probes fail, use 10 GiB, a 256 MiB
+  reserve and 512 file descriptors. Each explicit setting takes precedence.
+- **Concurrency**: CPU affinity and cgroup hierarchy quotas bound the available
+  CPUs. The CLI uses at most 16 runtime threads and 64 upload workers. S3
+  control permits start at one per CPU (up to 64), with twice as many data
+  permits. Throttling can reduce both pools independently.
 
 ### AWS RDS PostgreSQL → S3 Tables → DuckDB or GooseDB
 

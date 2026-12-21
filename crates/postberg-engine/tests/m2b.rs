@@ -833,7 +833,7 @@ fn admission_metadata_promotion_and_allocator_exhaustion() -> Result<()> {
         target: original.size * 4,
         ..Default::default()
     };
-    for memory in [1, 65 << 20] {
+    for memory in [1, 513 << 20] {
         assert!(
             c.configure_compaction(CompactionLimits { memory, ..limits })
                 .is_err()
@@ -1818,6 +1818,7 @@ fn concurrent_external_reconciliation_admits_under_two_gib_ceiling() -> Result<(
         return Ok(());
     }
 
+    postberg_engine::set_process_credit_bytes(2 << 30)?;
     struct SyncFirstMetadata {
         inner: Arc<LocalFsCatalog>,
         barrier: Arc<Barrier>,
@@ -2004,20 +2005,11 @@ fn concurrent_external_reconciliation_admits_under_two_gib_ceiling() -> Result<(
         &mut rep,
         &[vec!["tight-a".into(), "tight-seed".into()]],
     )?;
-    // Measure current available credits (after charging the sharded checkpoint
-    // view) and reserve down to leave exactly 400 MiB available.
-    let mut lo = 0usize;
-    let mut hi = 2048 << 20;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if let Ok(g) = postberg_engine::Credits::reserve(mid) {
-            drop(g);
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let pressure = postberg_engine::Credits::reserve(lo.saturating_sub(400 << 20))?;
+    // Leave one recovery allowance plus 16 MiB above the sharded checkpoint.
+    let headroom = postberg_engine::memory_budget().recovery + (16 << 20);
+    let pressure = postberg_engine::Credits::reserve(
+        postberg_engine::Credits::available().saturating_sub(headroom),
+    )?;
     c.insert(row("tight-b"))?;
     let installed = c.dispatch(20)?.run()?;
     c.install(installed)?;
@@ -2455,6 +2447,10 @@ fn sparse_l1_multi_output_and_256_mib_cap_enforced() -> Result<()> {
 
     // Ensure the table's single file is L1 with 64 delete descriptors and <25% deleted.
     assert_eq!(c.state().files.len(), 1);
+    c.configure_compaction(CompactionLimits {
+        memory: 64 << 20,
+        ..Default::default()
+    })?;
     let ready = c.plan_class(Some(Class::B))?.execute()?;
     let err = c.finish(ready, Crash::None).unwrap_err();
     assert!(
@@ -2465,7 +2461,10 @@ fn sparse_l1_multi_output_and_256_mib_cap_enforced() -> Result<()> {
     // Part B: Planner excludes sparse L1 candidates whose surviving row count
     // provably exceeds a single memory/16 flush batch.
     let mut high_rows = State::default();
-    let limits = CompactionLimits::default();
+    let limits = CompactionLimits {
+        memory: 64 << 20,
+        ..Default::default()
+    };
     let mut f = file("l1-high-rows.parquet".into(), 40_000, 512 << 10, 1);
     f.delete = Some(DeleteFile {
         path: "d0.parquet".into(),
@@ -3396,7 +3395,9 @@ fn long_chain_dictionary_recovery_discards_retired_large_keys() -> Result<()> {
     restored.reset_generation = live_state.reset_generation;
     restored.relation = live_state.relation.clone();
     restored.slot = live_state.slot.clone();
-    let pressure = postberg_engine::Credits::reserve((2048 - 24) << 20)?;
+    let pressure = postberg_engine::Credits::reserve(
+        postberg_engine::Credits::available().saturating_sub(24 << 20),
+    )?;
     let (_, _, peak_heap) = scale::measure_heap(|| Ok(cp.restore_dictionary(&t, &mut restored)?))?;
     drop(pressure);
     assert!(
@@ -3725,35 +3726,21 @@ fn compaction_ready_retains_output_metadata_credits_until_consumed() -> Result<(
     c.insert(vec![text(&format!("b-{big_pk}")), text("v2")])?;
     c.flush(20, Crash::None)?;
 
-    let free_while_waiting = |max_bytes: usize| -> usize {
-        let mut lo = 0usize;
-        let mut hi = max_bytes;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if let Ok(guard) = postberg_engine::Credits::reserve(mid) {
-                drop(guard);
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    };
-    let before_plan = free_while_waiting(2048 << 20);
+    let before_plan = postberg_engine::Credits::available();
     let plan = c.plan()?;
-    let after_plan = free_while_waiting(2048 << 20);
+    let after_plan = postberg_engine::Credits::available();
     assert!(
         after_plan < before_plan,
         "CompactionPlan must reserve its own state credits ({before_plan} -> {after_plan})"
     );
     let ready = plan.execute()?;
-    let after_execute = free_while_waiting(2048 << 20);
+    let after_execute = postberg_engine::Credits::available();
     assert!(
         after_execute + 8192 <= after_plan,
         "CompactionReady must independently retain output metadata credits beyond the plan baseline ({after_plan} -> {after_execute})"
     );
     c.discard_compaction(ready)?;
-    let after_discard = free_while_waiting(2048 << 20);
+    let after_discard = postberg_engine::Credits::available();
     assert_eq!(
         after_discard, before_plan,
         "discard_compaction must release both plan and output metadata credits"
