@@ -5374,6 +5374,12 @@ mod tests {
         cat.commit(c.state().id, &s, "overwrite")?;
         c.recover()?;
 
+        // Keep the flush threshold at 4 MiB so the surviving rows span multiple
+        // outputs and the rewrite cannot reduce debt, regardless of host RAM.
+        c.configure_compaction(postberg_engine::CompactionLimits {
+            memory: 64 << 20,
+            ..Default::default()
+        })?;
         let base_id = c.state().id;
         let plan = c.plan_class(Some(postberg_engine::Class::B))?;
         let mut table = Table {
