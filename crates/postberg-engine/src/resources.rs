@@ -24,6 +24,10 @@ use exn::ensure;
 use crate::EngineError;
 use crate::Result;
 
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux samples cgroup usage")
+)]
 struct MemoryGroup {
     path: PathBuf,
     unified: bool,
@@ -69,7 +73,8 @@ fn memory_group(groups: &str, root: &Path) -> Option<MemoryGroup> {
                 continue;
             };
             // v1 expresses no limit as a page-aligned value near LONG_MAX.
-            if (unified || limit < 1 << 60) && tightest.as_ref().is_none_or(|g| limit <= g.limit) {
+            // On ties sample the leaf, excluding siblings charged to the parent.
+            if (unified || limit < 1 << 60) && tightest.as_ref().is_none_or(|g| limit < g.limit) {
                 tightest = Some(MemoryGroup {
                     path: dir.to_owned(),
                     unified,
@@ -164,7 +169,7 @@ impl MemoryBudget {
         let ceiling = bytes.map_or(2 << 30, |n| {
             (u128::from(n) * 7 / 10).min(usize::MAX as u128) as usize
         });
-        Self::new(ceiling)
+        Self::new(ceiling.max(1))
     }
 }
 
@@ -221,6 +226,8 @@ mod tests {
         fs::write(root.join("a/memory.max"), "2048").unwrap();
         let g = memory_group(groups, root).unwrap();
         assert_eq!((g.limit, g.path, g.unified), (2048, root.join("a"), true));
+        fs::write(root.join("a/b/memory.max"), "2048").unwrap();
+        assert_eq!(memory_group(groups, root).unwrap().path, root.join("a/b"));
         fs::write(root.join("memory/parent/memory.limit_in_bytes"), "1024").unwrap();
         let g = memory_group(groups, root).unwrap();
         assert_eq!(
@@ -231,6 +238,7 @@ mod tests {
 
     #[test]
     fn small_and_large_hosts_scale_every_pool() {
+        assert_eq!(MemoryBudget::automatic(Some(0)).ceiling, 1);
         for gib in [1u64, 32] {
             let b = MemoryBudget::automatic(Some(gib << 30));
             let limit = ((gib << 30) * 7 / 10) as usize;

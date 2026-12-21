@@ -474,14 +474,13 @@ fn spill_largest<'a>(
 
 impl CommittedChanges for &mut ReplicationLoop {
     fn reserve_replay(&mut self, scratch: usize) -> Result<Credits> {
+        // Leave room for the next mutation without forcing tiny overlays to
+        // spill after every row. The ledger still checks the full allowance.
+        let overlay = postberg_engine::memory_budget().overlay;
+        let spill_at = overlay - MUTATION_HEADROOM.min(overlay / 4);
         loop {
             let wait = self.overlay_bytes == 0 && self.inflight.is_none();
-            // An empty overlay cannot be evicted. On a small host let the
-            // ledger admit or reject the first mutation even if the worst
-            // case expansion exceeds the overlay target.
-            if (self.overlay_bytes == 0
-                || self.overlay_bytes + MUTATION_HEADROOM
-                    <= postberg_engine::memory_budget().overlay)
+            if self.overlay_bytes <= spill_at
                 && let Some(credits) =
                     Credits::replay(scratch, REPLAY_ALLOWANCE, wait).map_err(from_exn)?
             {
@@ -3047,8 +3046,12 @@ mod tests {
     // The production ledger is process-wide. Run each memory-pressure
     // workload with an independent wire reservation.
     fn isolated_mixed() -> Result<bool> {
+        isolated_replay(2 << 30)
+    }
+
+    fn isolated_replay(ceiling: usize) -> Result<bool> {
         if std::env::var_os("POSTBERG_MIXED_CHILD").is_some() {
-            postberg_engine::set_process_credit_bytes(2 << 30)?;
+            postberg_engine::set_process_credit_bytes(ceiling)?;
             return Ok(false);
         }
         let name = std::thread::current();
@@ -3058,6 +3061,25 @@ mod tests {
             .status()?;
         assert!(status.success(), "mixed-size child failed");
         Ok(true)
+    }
+
+    #[test]
+    fn small_overlay_batches_replayed_rows() -> Result<()> {
+        if isolated_replay((512 << 20) * 7 / 10)? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut w = binary_writer(dir.path(), 0, None)?;
+        let mut tx = Transactions::new(w.spool_dir.clone(), w.threshold);
+        begin_xid(&mut w, &mut tx, false)?;
+        for id in 1..=32 {
+            w.accept(&mut tx, &binary_insert(false, id, 4096))?;
+        }
+        commit_xid(&mut w, &mut tx, false)?;
+        assert!(w.peak_overlay_bytes >= 32 * 4096);
+        w.flush()?;
+        assert_eq!(w.tables[0].coordinator.live()?.len(), 32);
+        Ok(())
     }
 
     fn mixed_size(streamed: bool) -> Result<()> {
