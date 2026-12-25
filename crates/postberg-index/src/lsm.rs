@@ -40,6 +40,7 @@ use crate::PkIndex;
 use crate::Rebuild;
 use crate::Result;
 use crate::RowLocation;
+use crate::StreamOps;
 use crate::cache::IndexCache;
 use crate::manifest::ManifestData;
 use crate::manifest::TableManifest;
@@ -591,21 +592,52 @@ impl LsmPkIndex {
         Ok(out)
     }
 
-    fn flush_sorted_chunk(
+    fn merge_runs(
         &self,
         writer: &mut WriterState,
-        chunk: &BTreeMap<Vec<u8>, RowLocation>,
+        runs: Vec<Arc<SstFile>>,
+        drop_tombstones: bool,
+        allow_disjoint_fast_path: bool,
         staged: &mut StagedFiles,
     ) -> Result<Vec<Arc<SstFile>>> {
-        if chunk.is_empty() {
+        if runs.is_empty() {
             return Ok(Vec::new());
         }
+        let disjoint = runs
+            .windows(2)
+            .all(|w| w[0].max_key.as_ref() < w[1].min_key.as_ref());
+        if disjoint && allow_disjoint_fast_path {
+            return Ok(runs);
+        }
+        let sources = runs
+            .iter()
+            .rev()
+            .map(|sst| Ok(RunSource::Single(sst.iter(false)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let merged = self.write_merged_level(
+            writer,
+            MergeIter::new(sources, drop_tombstones)?,
+            level_target_file_bytes(1),
+            staged,
+        )?;
+        for sst in runs {
+            sst.mark_unlink_on_drop();
+        }
+        Ok(merged)
+    }
+
+    fn flush_sorted_iter<'a>(
+        &self,
+        writer: &mut WriterState,
+        entries: impl Iterator<Item = (&'a [u8], Option<RowLocation>)>,
+        staged: &mut StagedFiles,
+    ) -> Result<Vec<Arc<SstFile>>> {
         let max_entries = self.max_sst_entries();
         let target_bytes = level_target_file_bytes(1);
         let mut out = Vec::new();
         let mut builder: Option<SstBuilder> = None;
-        for (k, loc) in chunk {
-            let encoded = loc.encode();
+        for (k, loc) in entries {
+            let encoded = loc.map(RowLocation::encode);
             let b = match &mut builder {
                 Some(b) => b,
                 None => {
@@ -618,7 +650,7 @@ impl LsmPkIndex {
                     )?)
                 }
             };
-            b.add(k, Some(&encoded))?;
+            b.add(k, encoded.as_ref().map(|b| &b[..]))?;
             if b.estimated_file_bytes() >= target_bytes || b.entry_count() >= max_entries {
                 let finished = builder.take().unwrap().finish(self.cache.clone())?;
                 staged.push(finished.clone());
@@ -631,6 +663,19 @@ impl LsmPkIndex {
             out.push(finished);
         }
         Ok(out)
+    }
+
+    fn flush_sorted_chunk(
+        &self,
+        writer: &mut WriterState,
+        chunk: &BTreeMap<Vec<u8>, RowLocation>,
+        staged: &mut StagedFiles,
+    ) -> Result<Vec<Arc<SstFile>>> {
+        self.flush_sorted_iter(
+            writer,
+            chunk.iter().map(|(k, v)| (k.as_slice(), Some(*v))),
+            staged,
+        )
     }
 
     /// A portable, consistent logical checkpoint (`PBI2`). No live WAL files exist or are copied.
@@ -798,32 +843,7 @@ impl LsmPkIndex {
         runs: Vec<Arc<SstFile>>,
         staged: &mut StagedFiles,
     ) -> Result<Vec<Vec<Arc<SstFile>>>> {
-        if runs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let already_sorted_disjoint = runs
-            .windows(2)
-            .all(|w| w[0].max_key.as_ref() < w[1].min_key.as_ref());
-        let l1 = if already_sorted_disjoint {
-            runs
-        } else {
-            // Merge overlapping chunks (newest chunk wins) into clean non-overlapping L1 SSTs.
-            let mut sources = Vec::with_capacity(runs.len());
-            for sst in runs.iter().rev() {
-                sources.push(RunSource::Single(sst.iter(false)?));
-            }
-            let merged = self.write_merged_level(
-                writer,
-                MergeIter::new(sources, true)?,
-                level_target_file_bytes(1),
-                staged,
-            )?;
-            // Mark the temporary overlapping chunks for immediate unlink on drop.
-            for sst in runs {
-                sst.mark_unlink_on_drop();
-            }
-            merged
-        };
+        let l1 = self.merge_runs(writer, runs, true, true, staged)?;
         if l1.is_empty() {
             Ok(Vec::new())
         } else {
@@ -888,6 +908,146 @@ impl PkIndex for LsmPkIndex {
             .tables
             .get(&table)
             .map_or_else(Cursor::default, |tv| tv.cursor))
+    }
+
+    fn supports_streaming_apply(&self) -> bool {
+        true
+    }
+
+    fn apply_stream(
+        &self,
+        table: u32,
+        c: Cursor,
+        reset: bool,
+        ops: &mut StreamOps<'_>,
+    ) -> Result<()> {
+        let mut writer = self.writer.lock().unwrap();
+        let current = self.snapshot();
+        let old_tv = current.tables.get(&table);
+        let old_cursor = old_tv.map_or_else(Cursor::default, |tv| tv.cursor);
+        ensure!(
+            reset || old_cursor.lsn <= c.lsn,
+            IndexError::new("LSN regression")
+        );
+
+        let chunk_limit = self.rebuild_chunk_bytes();
+        let mut staged = StagedFiles::new();
+        let mut runs: Vec<Arc<SstFile>> = Vec::new();
+        let mut chunk: BTreeMap<Vec<u8>, Option<RowLocation>> = BTreeMap::new();
+        let mut chunk_bytes = 0usize;
+        let mut had_delete = false;
+        let mut tracker = WriteBufferTracker::new(&self.active_write_bytes);
+
+        ops(&mut |op| {
+            let (k, v) = match op {
+                IndexOp::Put(pk, loc) => (pk.0, Some(loc)),
+                IndexOp::Delete(pk) => {
+                    had_delete = true;
+                    (pk.0, None)
+                }
+                IndexOp::CasUpdateByLsn {
+                    key,
+                    expected,
+                    max_lsn,
+                    new_loc,
+                } => {
+                    let old = if let Some(val) = chunk.get(&key.0) {
+                        *val
+                    } else {
+                        let h = hash_key(&key.0);
+                        let mut found = None;
+                        for sst in runs.iter().rev() {
+                            if let Some(sv) = sst.get(&key.0, h)? {
+                                found = Some(decode_row_value(sv)?);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(val) => val,
+                            None if !reset => match old_tv {
+                                Some(tv) => tv.get(&key.0, h)?,
+                                None => None,
+                            },
+                            None => None,
+                        }
+                    };
+                    ensure!(
+                        old == Some(expected) && expected.commit_lsn <= max_lsn,
+                        IndexError::new("unexplained compaction index mismatch")
+                    );
+                    (key.0, Some(new_loc))
+                }
+            };
+            ensure!(
+                k.len() <= MAX_PK_LEN,
+                IndexError::new("key exceeds index limit")
+            );
+            let entry_bytes = k.len() + 64;
+            if !chunk.is_empty() && chunk_bytes.saturating_add(entry_bytes) > chunk_limit {
+                runs.extend(self.flush_sorted_iter(
+                    &mut writer,
+                    chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
+                    &mut staged,
+                )?);
+                chunk.clear();
+                chunk_bytes = 0;
+                tracker.set(0);
+            }
+            if chunk.insert(k, v).is_none() {
+                chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+                tracker.set(chunk_bytes);
+            }
+            Ok(())
+        })?;
+
+        if !chunk.is_empty() {
+            runs.extend(self.flush_sorted_iter(
+                &mut writer,
+                chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
+                &mut staged,
+            )?);
+            chunk.clear();
+            tracker.set(0);
+        }
+        drop(tracker);
+
+        let mut new_version = (*current).clone();
+        if reset {
+            let l1 = self.merge_runs(&mut writer, runs, true, !had_delete, &mut staged)?;
+            let mut obsolete = Vec::new();
+            let next_gen = if let Some(prev) = new_version.tables.get(&table) {
+                for lvl in &prev.levels {
+                    obsolete.extend(lvl.iter().cloned());
+                }
+                prev.generation.saturating_add(1)
+            } else {
+                1
+            };
+            let mut tv = TableVersion {
+                cursor: c,
+                generation: next_gen,
+                levels: if l1.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Vec::new(), l1]
+                },
+            };
+            tv.trim_empty_levels();
+            new_version.tables.insert(table, tv);
+            return self.publish_version(&mut writer, new_version, &mut staged, obsolete);
+        }
+
+        let new_ssts = self.merge_runs(&mut writer, runs, false, true, &mut staged)?;
+        let tv = new_version.tables.entry(table).or_default();
+        tv.cursor = c;
+        if !new_ssts.is_empty() {
+            if tv.levels.is_empty() {
+                tv.levels.push(Vec::new());
+            }
+            tv.levels[0].extend(new_ssts);
+        }
+        self.publish_version(&mut writer, new_version, &mut staged, Vec::new())?;
+        self.maybe_compact(&mut writer, table)
     }
 
     fn apply_batch(&self, table: u32, ops: &[IndexOp], c: Cursor, reset: bool) -> Result<()> {

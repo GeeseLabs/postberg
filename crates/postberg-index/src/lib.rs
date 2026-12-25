@@ -170,6 +170,8 @@ impl Cursor {
 pub type Rebuild<'a> =
     dyn FnMut(&mut dyn FnMut(EncodedPk, RowLocation) -> Result<()>) -> Result<()> + 'a;
 
+pub type StreamOps<'a> = dyn FnMut(&mut dyn FnMut(IndexOp) -> Result<()>) -> Result<()> + 'a;
+
 pub trait PkIndex: Send + Sync {
     /// Visit one stable generation in codec order.
     fn visit(
@@ -205,6 +207,26 @@ pub trait PkIndex: Send + Sync {
     }
     /// Reset replaces the entire table range, for truncate and cold recovery.
     fn apply_batch(&self, table: u32, ops: &[IndexOp], cursor: Cursor, reset: bool) -> Result<()>;
+    /// Whether this backend can stream unbounded `IndexOp` batches out-of-core
+    /// within bounded write-buffer memory via [`Self::apply_stream`].
+    fn supports_streaming_apply(&self) -> bool {
+        false
+    }
+    /// Apply a streaming sequence of [`IndexOp`] mutations atomically under `cursor`.
+    fn apply_stream(
+        &self,
+        table: u32,
+        cursor: Cursor,
+        reset: bool,
+        ops: &mut StreamOps<'_>,
+    ) -> Result<()> {
+        let mut buf = Vec::new();
+        ops(&mut |op| {
+            buf.push(op);
+            Ok(())
+        })?;
+        self.apply_batch(table, &buf, cursor, reset)
+    }
     /// Live index memory and SST footprint metrics, when supported by the backend.
     fn metrics(&self) -> Option<IndexMetrics> {
         None
@@ -1177,6 +1199,132 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(count, 31);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_apply_exceeds_write_buffer_budget_with_puts_deletes_and_resets() -> Result<()> {
+        let dir = tempfile::tempdir().or_raise(|| IndexError::new("create test directory"))?;
+        let budget = IndexBudget {
+            cache_bytes: 1 << 20,
+            write_buffer_bytes: 1 << 20,
+            max_memtables: 8,
+            l0_stall: 8,
+            l0_halt: 16,
+        };
+        let total = 20_000i32;
+        {
+            let idx = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+            assert!(idx.supports_streaming_apply());
+            // Stream 20k puts (~1.5 MiB > 512 KiB write buffer) in unsorted chunks.
+            idx.apply_stream(
+                1,
+                Cursor {
+                    lsn: 10,
+                    snapshot: 1,
+                    dictionary: [1; 32],
+                },
+                false,
+                &mut |emit| {
+                    for i in (0..total).rev() {
+                        emit(IndexOp::Put(
+                            EncodedPk::default().i32(i),
+                            RowLocation {
+                                file_id: 1,
+                                row_pos: i as u32,
+                                commit_lsn: 10,
+                            },
+                        ))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(idx.write_buffer_size(), 0);
+            // Stream deletes for even keys + updates for odd keys (overlapping chunks).
+            idx.apply_stream(
+                1,
+                Cursor {
+                    lsn: 20,
+                    snapshot: 2,
+                    dictionary: [2; 32],
+                },
+                false,
+                &mut |emit| {
+                    for i in (0..total).step_by(2) {
+                        emit(IndexOp::Delete(EncodedPk::default().i32(i)))?;
+                    }
+                    for i in (1..total).step_by(2) {
+                        emit(IndexOp::Put(
+                            EncodedPk::default().i32(i),
+                            RowLocation {
+                                file_id: 2,
+                                row_pos: i as u32,
+                                commit_lsn: 20,
+                            },
+                        ))?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let reopened = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+        let probe_even = EncodedPk::default().i32(100);
+        let probe_odd = EncodedPk::default().i32(101);
+        assert_eq!(
+            reopened.get_batch(1, &[probe_even, probe_odd])?,
+            [
+                None,
+                Some(RowLocation {
+                    file_id: 2,
+                    row_pos: 101,
+                    commit_lsn: 20,
+                })
+            ]
+        );
+        let mut live = 0usize;
+        reopened.visit(1, &mut |_, loc| {
+            assert_eq!(loc.file_id, 2);
+            live += 1;
+            Ok(())
+        })?;
+        assert_eq!(live, (total / 2) as usize);
+
+        // Reset stream with an overwritten delete must leave only surviving keys.
+        reopened.apply_stream(
+            1,
+            Cursor {
+                lsn: 30,
+                snapshot: 3,
+                dictionary: [3; 32],
+            },
+            true,
+            &mut |emit| {
+                emit(IndexOp::Put(
+                    EncodedPk::default().i32(7),
+                    RowLocation {
+                        file_id: 3,
+                        row_pos: 0,
+                        commit_lsn: 30,
+                    },
+                ))?;
+                emit(IndexOp::Delete(EncodedPk::default().i32(7)))?;
+                emit(IndexOp::Put(
+                    EncodedPk::default().i32(9),
+                    RowLocation {
+                        file_id: 3,
+                        row_pos: 1,
+                        commit_lsn: 30,
+                    },
+                ))?;
+                Ok(())
+            },
+        )?;
+        let mut after_reset = Vec::new();
+        reopened.visit(1, &mut |pk, loc| {
+            after_reset.push((pk, loc.file_id));
+            Ok(())
+        })?;
+        assert_eq!(after_reset, vec![(EncodedPk::default().i32(9), 3)]);
         Ok(())
     }
 }
