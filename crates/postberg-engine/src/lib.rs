@@ -503,15 +503,67 @@ impl Coordinator {
             .push(key(&self.relation, row)?, Mutation::Delete)?;
         Ok(())
     }
-    fn indexed_location(&self, pk: &EncodedPk) -> Result<RowLocation> {
+    /// Resolve the current full row for `key_row` from the in-memory overlay,
+    /// in-flight publication, or committed Iceberg snapshot + PK index.
+    ///
+    /// Returns `Ok(None)` when the key is absent (deleted, truncated, or not yet written).
+    pub fn resolve_committed_row(&mut self, key_row: &PgTuple) -> Result<Option<PgTuple>> {
+        use buffer::RowLookup;
+        let pk = key(&self.relation, key_row)?;
+        match self.buffer.lookup_row(&pk)? {
+            RowLookup::Present(row, _credits) => return Ok(Some(row)),
+            RowLookup::Deleted => return Ok(None),
+            RowLookup::Miss => {}
+        }
+        if self.truncate {
+            return Ok(None);
+        }
+        let template = vec![postberg_pg::PgValue::Unchanged; self.relation.columns.len()];
+        let store = self.catalog.store();
+        {
+            let mut spill = || self.buffer.reclaim();
+            match self.publication.lookup_row(
+                &*store,
+                &self.state,
+                &self.relation,
+                &*self.index,
+                &pk,
+                &template,
+                &mut spill,
+            )? {
+                RowLookup::Present(row, _credits) => return Ok(Some(row)),
+                RowLookup::Deleted => return Ok(None),
+                RowLookup::Miss => {}
+            }
+        }
+        let Some(loc) = self.try_indexed_location(&pk)? else {
+            return Ok(None);
+        };
+        let mut spill = || self.buffer.reclaim();
+        let (row, _credits) = point_row(
+            &*store,
+            &self.state,
+            &self.relation,
+            loc,
+            &pk,
+            &template,
+            &mut spill,
+        )?;
+        Ok(Some(row))
+    }
+    pub(crate) fn try_indexed_location(&self, pk: &EncodedPk) -> Result<Option<RowLocation>> {
         ensure!(
             !self.publication.frozen.is_empty()
                 || self.index.cursor(self.relation.id).map_err(from_exn)? == cursor(&self.state),
             EngineError::new("stale TOAST index")
         );
-        self.index
+        Ok(self
+            .index
             .get_batch(self.relation.id, std::slice::from_ref(pk))
-            .map_err(from_exn)?[0]
+            .map_err(from_exn)?[0])
+    }
+    fn indexed_location(&self, pk: &EncodedPk) -> Result<RowLocation> {
+        self.try_indexed_location(pk)?
             .ok_or_raise(|| EngineError::new("missing indexed TOAST row"))
     }
     pub fn update(

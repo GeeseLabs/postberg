@@ -286,6 +286,111 @@ pub struct PublicationCoordinator {
 impl PublicationCoordinator {
     #[expect(
         clippy::too_many_arguments,
+        reason = "publication lookup passes explicit lease, catalog, and recovery inputs"
+    )]
+    pub(crate) fn lookup_row(
+        &self,
+        store: &dyn Store,
+        base_state: &State,
+        base_relation: &Relation,
+        index: &dyn PkIndex,
+        key: &EncodedPk,
+        row: &PgTuple,
+        spill: &mut dyn FnMut() -> Result<bool>,
+    ) -> Result<crate::buffer::RowLookup> {
+        use crate::buffer::RowLookup;
+        let Some(front) = self.frozen.front() else {
+            return Ok(RowLookup::Miss);
+        };
+        for batch in self.frozen.iter().rev() {
+            let rows = batch.rows.read().unwrap();
+            match &*rows {
+                FrozenRows::Published(worker) => {
+                    let Some(loc) = worker.try_indexed_location(key)? else {
+                        return Ok(RowLookup::Deleted);
+                    };
+                    let (found, credits) =
+                        point_row(store, &worker.state, &worker.relation, loc, key, row, spill)?;
+                    return Ok(RowLookup::Present(found, credits));
+                }
+                FrozenRows::Pending(active) => match active.lookup_row(key)? {
+                    RowLookup::Miss => {}
+                    found => return Ok(found),
+                },
+                FrozenRows::Staged(staged) => {
+                    if staged.deletes.binary_search(key).is_ok() {
+                        return Ok(RowLookup::Deleted);
+                    }
+                    let i = staged
+                        .chunks
+                        .partition_point(|c| c.keys.last().unwrap() < key);
+                    if let Some(chunk) = staged.chunks.get(i)
+                        && let Ok(pos) = chunk.keys.binary_search(key)
+                    {
+                        // The worker needs the write lock to install its successor
+                        // and release its lease. Keep only the immutable file locator.
+                        let path = chunk.file.path.clone();
+                        let size = chunk.file.size;
+                        drop(rows);
+                        let credits = Credits::point_read(128 << 20, spill)?;
+                        let data = store
+                            .point(
+                                &path,
+                                size,
+                                pos.try_into().map_err(failure)?,
+                                &batch.field_id_map,
+                            )
+                            .map_err(from_exn)?;
+                        let found = batch.relation.row(&data, 0).map_err(from_exn)?;
+                        ensure!(
+                            crate::key(&batch.relation, &found)? == *key,
+                            EngineError::new("staged TOAST key mismatch")
+                        );
+                        return Ok(RowLookup::Present(found, credits));
+                    }
+                }
+            }
+            if batch.truncate {
+                return Ok(RowLookup::Deleted);
+            }
+            if Arc::ptr_eq(batch, front) {
+                // Read (cursor, location) while holding the front batch read lock
+                // so the worker cannot switch the index to a generation whose
+                // dictionary view is not yet visible, then drop the lock before
+                // point_row (which may block on Credits::point_read).
+                let (idx_cursor, loc) = index
+                    .get_with_cursor(base_relation.id, key)
+                    .map_err(from_exn)?;
+                let matched = match &*rows {
+                    FrozenRows::Staged(staged) => staged
+                        .views
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| cursor(s) == idx_cursor)
+                        .map(|(s, _)| Arc::clone(s)),
+                    _ => None,
+                };
+                drop(rows);
+                let Some(loc) = loc else {
+                    return Ok(RowLookup::Deleted);
+                };
+                let (found, credits) = if let Some(view) = matched {
+                    point_row(store, &view, base_relation, loc, key, row, spill)?
+                } else {
+                    ensure!(
+                        cursor(base_state) == idx_cursor,
+                        EngineError::new("stale TOAST index")
+                    );
+                    point_row(store, base_state, base_relation, loc, key, row, spill)?
+                };
+                return Ok(RowLookup::Present(found, credits));
+            }
+        }
+        Ok(RowLookup::Miss)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         reason = "publication resolution passes explicit lease, catalog, and recovery inputs"
     )]
     pub(crate) fn resolve(

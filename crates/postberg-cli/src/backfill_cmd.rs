@@ -585,55 +585,51 @@ pub fn run_preflight(config: Config) -> Result<()> {
     })
 }
 
-fn pg_row_to_text_values(
-    row: &tokio_postgres::Row,
-    cols: &[TableColumnMeta],
-) -> Result<Vec<PgValue>> {
-    let mut out = Vec::with_capacity(cols.len());
-    for (idx, col) in cols.iter().enumerate() {
-        let val = match col.type_oid {
-            16 => row
-                .try_get::<_, Option<bool>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::Bool),
-            21 => row
-                .try_get::<_, Option<i16>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::I16),
-            23 => row
-                .try_get::<_, Option<i32>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::I32),
-            20 => row
-                .try_get::<_, Option<i64>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::I64),
-            700 => row
-                .try_get::<_, Option<f32>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::F32),
-            701 => row
-                .try_get::<_, Option<f64>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::F64),
-            17 => row
-                .try_get::<_, Option<Vec<u8>>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::Bytes),
-            25 | 1043 => row
-                .try_get::<_, Option<String>>(idx)
-                .map_err(failure)?
-                .map_or(PgValue::Null, PgValue::Text),
-            _ => {
-                // Fallback via text representation for additional types.
-                row.try_get::<_, Option<String>>(idx)
-                    .map_err(failure)?
-                    .map_or(PgValue::Null, PgValue::Text)
-            }
-        };
-        out.push(val);
+/// Convert proleptic Gregorian days since `1970-01-01` to `(year, month, day)` using
+/// exact integer arithmetic (Howard Hinnant's civil-from-days algorithm).
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
     }
-    Ok(out)
+    (y, m as u32, d as u32)
+}
+
+fn format_pg_date_literal(days: i32) -> String {
+    let (y, m, d) = civil_from_unix_days(i64::from(days));
+    if y <= 0 {
+        let bc = 1 - y;
+        format!("DATE '{bc:04}-{m:02}-{d:02} BC'")
+    } else {
+        format!("DATE '{y:04}-{m:02}-{d:02}'")
+    }
+}
+
+fn format_pg_timestamp_literal(us: i64, tz: bool) -> String {
+    let total_secs = us.div_euclid(1_000_000);
+    let sub_us = us.rem_euclid(1_000_000);
+    let days = total_secs.div_euclid(86_400);
+    let sod = total_secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let (y, m, d) = civil_from_unix_days(days);
+    let kind = if tz { "TIMESTAMPTZ" } else { "TIMESTAMP" };
+    let offset = if tz { "+00" } else { "" };
+    if y <= 0 {
+        let bc = 1 - y;
+        format!("{kind} '{bc:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{sub_us:06}{offset} BC'")
+    } else {
+        format!("{kind} '{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{sub_us:06}{offset}'")
+    }
 }
 
 fn build_cursor_literal_sql(
@@ -649,13 +645,25 @@ fn build_cursor_literal_sql(
     );
     let literals: Vec<String> = vals
         .iter()
-        .map(|val| match val {
-            PgValue::I16(v) => Ok(v.to_string()),
-            PgValue::I32(v) => Ok(v.to_string()),
-            PgValue::I64(v) => Ok(v.to_string()),
-            PgValue::Text(s) => Ok(format!("'{}'", s.replace('\'', "''"))),
-            PgValue::Bytes(b) => Ok(format!("'\\x{}'", hex::encode(b))),
-            PgValue::Uuid(u) => Ok(format!("'{}'", Uuid::from_bytes(*u))),
+        .zip(&spec.pk_columns)
+        .map(|(val, col)| match (col.ty, val) {
+            // Parenthesize signed integers so minimum values like `(-9223372036854775808)::bigint`
+            // do not collide with PostgreSQL's `::` precedence over unary `-`.
+            (_, PgValue::I16(v)) => Ok(format!("({v})")),
+            (_, PgValue::I32(v)) => Ok(format!("({v})")),
+            (_, PgValue::I64(v)) => Ok(format!("({v})")),
+            (_, PgValue::Text(s)) => Ok(format!("'{}'", s.replace('\'', "''"))),
+            (_, PgValue::Bytes(b)) => Ok(format!("'\\x{}'::bytea", hex::encode(b))),
+            (_, PgValue::Uuid(u)) => Ok(format!("'{}'::uuid", Uuid::from_bytes(*u))),
+            (postberg_pg::PkColumnType::Date, PgValue::Date(days)) => {
+                Ok(format_pg_date_literal(*days))
+            }
+            (postberg_pg::PkColumnType::Timestamp, PgValue::Timestamp(us)) => {
+                Ok(format_pg_timestamp_literal(*us, false))
+            }
+            (postberg_pg::PkColumnType::Timestamptz, PgValue::Timestamp(us)) => {
+                Ok(format_pg_timestamp_literal(*us, true))
+            }
             other => exn::bail!(CliError::new(format!(
                 "unsupported backfill cursor PK value {other:?}"
             ))),
@@ -778,6 +786,227 @@ pub fn publish_backfill_delta(
     Ok(cov)
 }
 
+struct BackfillTableCodec {
+    rel: Relation,
+    pk_specs: Vec<PkColumnSpec>,
+    pk_positions: Vec<usize>,
+}
+
+impl BackfillTableCodec {
+    fn encode_pk(&self, vals: &[PgValue]) -> Result<EncodedPkKey> {
+        let pk_vals: Vec<PgValue> = self.pk_positions.iter().map(|&p| vals[p].clone()).collect();
+        Ok(EncodedPkKey(
+            encode_pk_v1(&self.pk_specs, &pk_vals).map_err(from_exn)?,
+        ))
+    }
+}
+
+fn backfill_relation_compatible(expected: &Relation, wire: &Relation) -> bool {
+    expected.columns.len() == wire.columns.len()
+        && expected.columns.iter().zip(&wire.columns).all(|(e, w)| {
+            e.name == w.name && e.oid == w.oid && e.typmod == w.typmod && e.key == w.key
+        })
+}
+
+#[derive(Default)]
+struct StreamedBackfillTx {
+    /// `(subxid, rel_id, change)` tuples received for this streamed top-level transaction.
+    changes: Vec<(u32, u32, BackfillChange)>,
+    aborted_subs: BTreeSet<u32>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure WAL frame state machine threads explicit table codecs, stream buffers, and attempt state"
+)]
+fn apply_backfill_wal_frame(
+    frame: postberg_pg::Frame,
+    target_rel_id: u32,
+    tables: &BTreeMap<u32, BackfillTableCodec>,
+    attempt_start_lsn: u64,
+    attempt: &mut Attempt,
+    streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
+    current_changes: &mut Vec<BackfillChange>,
+    active_stream_xid: &mut Option<u32>,
+) -> Result<()> {
+    let push_change = |oid: u32,
+                       change: BackfillChange,
+                       subxid: Option<u32>,
+                       active_stream_xid: Option<u32>,
+                       streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
+                       current_changes: &mut Vec<BackfillChange>| {
+        if let Some(top_xid) = active_stream_xid {
+            let sub = subxid.unwrap_or(top_xid);
+            let tx = streamed_xids.entry(top_xid).or_default();
+            if !tx.aborted_subs.contains(&sub) {
+                tx.changes.push((sub, oid, change));
+            }
+        } else if oid == target_rel_id {
+            current_changes.push(change);
+        }
+    };
+
+    match frame.event {
+        Event::Relation(wire_rel) => {
+            let oid = wire_rel.id;
+            let interested = active_stream_xid.is_some() || oid == target_rel_id;
+            if interested
+                && let Some(codec) = tables.get(&oid)
+                && !backfill_relation_compatible(&codec.rel, &wire_rel)
+            {
+                push_change(
+                    oid,
+                    BackfillChange::SchemaBarrier { compatible: false },
+                    frame.xid,
+                    *active_stream_xid,
+                    streamed_xids,
+                    current_changes,
+                );
+            }
+        }
+        Event::Begin { .. } => {
+            current_changes.clear();
+        }
+        Event::StreamStart { xid, .. } => {
+            *active_stream_xid = Some(xid);
+        }
+        Event::StreamStop => {
+            *active_stream_xid = None;
+        }
+        Event::StreamAbort { xid, subxid } => {
+            if subxid == 0 || subxid == xid {
+                streamed_xids.remove(&xid);
+                if *active_stream_xid == Some(xid) {
+                    *active_stream_xid = None;
+                }
+            } else {
+                let tx = streamed_xids.entry(xid).or_default();
+                tx.aborted_subs.insert(subxid);
+                tx.changes.retain(|(s, _, _)| *s != subxid);
+            }
+        }
+        Event::Insert { rel: oid, new } => {
+            let interested = active_stream_xid.is_some() || oid == target_rel_id;
+            if interested && let Some(codec) = tables.get(&oid) {
+                let vals = codec.rel.values(&new).map_err(from_exn)?;
+                push_change(
+                    oid,
+                    BackfillChange::Insert(vals),
+                    frame.xid,
+                    *active_stream_xid,
+                    streamed_xids,
+                    current_changes,
+                );
+            }
+        }
+        Event::Update {
+            rel: oid,
+            old,
+            key_only,
+            new,
+        } => {
+            let interested = active_stream_xid.is_some() || oid == target_rel_id;
+            if interested && let Some(codec) = tables.get(&oid) {
+                let mut after = codec.rel.values(&new).map_err(from_exn)?;
+                let old_vals = old
+                    .as_ref()
+                    .map(|t| codec.rel.values(t).map_err(from_exn))
+                    .transpose()?;
+                if let Some(old_row) = &old_vals {
+                    for &p in &codec.pk_positions {
+                        if after[p] == PgValue::Unchanged
+                            && old_row[p] != PgValue::Null
+                            && old_row[p] != PgValue::Unchanged
+                        {
+                            after[p] = old_row[p].clone();
+                        }
+                    }
+                }
+                let old_pk = match &old_vals {
+                    Some(b) => codec.encode_pk(b)?,
+                    None => codec.encode_pk(&after)?,
+                };
+                // Never treat a `key_only` (`'K'`) old tuple as a full pre-image; its non-PK
+                // slots are SQL `NULL` placeholders, not real column values.
+                let before = old_vals.filter(|_| !key_only);
+                push_change(
+                    oid,
+                    BackfillChange::Update {
+                        old_pk,
+                        before,
+                        after,
+                    },
+                    frame.xid,
+                    *active_stream_xid,
+                    streamed_xids,
+                    current_changes,
+                );
+            }
+        }
+        Event::Delete { rel: oid, old, .. } => {
+            let interested = active_stream_xid.is_some() || oid == target_rel_id;
+            if interested && let Some(codec) = tables.get(&oid) {
+                let old_vals = codec.rel.values(&old).map_err(from_exn)?;
+                let old_pk = codec.encode_pk(&old_vals)?;
+                push_change(
+                    oid,
+                    BackfillChange::Delete(old_pk),
+                    frame.xid,
+                    *active_stream_xid,
+                    streamed_xids,
+                    current_changes,
+                );
+            }
+        }
+        Event::Truncate { relations, .. } => {
+            for oid in relations {
+                let interested = active_stream_xid.is_some() || oid == target_rel_id;
+                if interested && tables.contains_key(&oid) {
+                    push_change(
+                        oid,
+                        BackfillChange::Truncate,
+                        frame.xid,
+                        *active_stream_xid,
+                        streamed_xids,
+                        current_changes,
+                    );
+                }
+            }
+        }
+        Event::Commit { end, .. } => {
+            let changes = std::mem::take(current_changes);
+            if !changes.is_empty() && end > attempt_start_lsn {
+                attempt
+                    .hold(&BackfillTransaction {
+                        end_lsn: Lsn(end),
+                        changes,
+                    })
+                    .map_err(from_exn)?;
+            }
+        }
+        Event::StreamCommit { xid, end, .. } => {
+            if let Some(tx) = streamed_xids.remove(&xid) {
+                let changes: Vec<BackfillChange> = tx
+                    .changes
+                    .into_iter()
+                    .filter(|(sub, oid, _)| *oid == target_rel_id && !tx.aborted_subs.contains(sub))
+                    .map(|(_, _, c)| c)
+                    .collect();
+                if !changes.is_empty() && end > attempt_start_lsn {
+                    attempt
+                        .hold(&BackfillTransaction {
+                            end_lsn: Lsn(end),
+                            changes,
+                        })
+                        .map_err(from_exn)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Decode PostgreSQL logical replication WAL frames up to and including the
 /// matching `HIGH` watermark marker for `attempt`, holding every committed
 /// transaction past `attempt_start_lsn` in `attempt` so [`Backfill::install_delta`]
@@ -785,28 +1014,20 @@ pub fn publish_backfill_delta(
 /// (`low_lsn < end_lsn <= high_lsn`, prefix + window) mutations atomically.
 #[expect(
     clippy::too_many_arguments,
-    reason = "WAL drain helper threads explicit relation, PK spec, watermark, and stream state handles"
+    reason = "WAL drain helper threads explicit relation map, watermark, and stream state handles"
 )]
 async fn drain_wal_through_high(
     pg: &mut postberg_pg::Replication,
-    rel: &Relation,
-    pk_specs: &[PkColumnSpec],
-    pk_positions: &[usize],
+    target_rel_id: u32,
+    tables: &BTreeMap<u32, BackfillTableCodec>,
     attempt_start_lsn: u64,
     high_marker: &WatermarkMarker,
     durable_ack: u64,
     attempt: &mut Attempt,
-    streamed_xids: &mut BTreeMap<u32, Vec<BackfillChange>>,
+    streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
 ) -> Result<()> {
     let mut current_changes: Vec<BackfillChange> = Vec::new();
     let mut active_stream_xid: Option<u32> = None;
-
-    let encode_tuple_pk = |vals: &[PgValue]| -> Result<EncodedPkKey> {
-        let pk_vals: Vec<PgValue> = pk_positions.iter().map(|&p| vals[p].clone()).collect();
-        Ok(EncodedPkKey(
-            encode_pk_v1(pk_specs, &pk_vals).map_err(from_exn)?,
-        ))
-    };
 
     loop {
         let frame = pg.next_frame(durable_ack).await.map_err(from_exn)?;
@@ -819,80 +1040,16 @@ async fn drain_wal_through_high(
         {
             break;
         }
-        let target_buf = match active_stream_xid {
-            Some(xid) => streamed_xids.entry(xid).or_default(),
-            None => &mut current_changes,
-        };
-        match frame.event {
-            Event::Begin { .. } => {
-                current_changes.clear();
-            }
-            Event::StreamStart { xid, .. } => {
-                active_stream_xid = Some(xid);
-            }
-            Event::StreamStop => {
-                active_stream_xid = None;
-            }
-            Event::StreamAbort { xid, subxid } if subxid == 0 || subxid == xid => {
-                streamed_xids.remove(&xid);
-                if active_stream_xid == Some(xid) {
-                    active_stream_xid = None;
-                }
-            }
-            Event::Insert { rel: oid, new } if oid == rel.id => {
-                let vals = rel.values(&new).map_err(from_exn)?;
-                target_buf.push(BackfillChange::Insert(vals));
-            }
-            Event::Update {
-                rel: oid, old, new, ..
-            } if oid == rel.id => {
-                let after = rel.values(&new).map_err(from_exn)?;
-                let before = old
-                    .as_ref()
-                    .map(|t| rel.values(t).map_err(from_exn))
-                    .transpose()?;
-                let old_pk = match &before {
-                    Some(b) => encode_tuple_pk(b)?,
-                    None => encode_tuple_pk(&after)?,
-                };
-                target_buf.push(BackfillChange::Update {
-                    old_pk,
-                    before,
-                    after,
-                });
-            }
-            Event::Delete { rel: oid, old, .. } if oid == rel.id => {
-                let old_vals = rel.values(&old).map_err(from_exn)?;
-                let old_pk = encode_tuple_pk(&old_vals)?;
-                target_buf.push(BackfillChange::Delete(old_pk));
-            }
-            Event::Truncate { relations, .. } if relations.contains(&rel.id) => {
-                target_buf.push(BackfillChange::Truncate);
-            }
-            Event::Commit { end, .. } => {
-                let changes = std::mem::take(&mut current_changes);
-                if !changes.is_empty() && end > attempt_start_lsn {
-                    attempt
-                        .hold(&BackfillTransaction {
-                            end_lsn: Lsn(end),
-                            changes,
-                        })
-                        .map_err(from_exn)?;
-                }
-            }
-            Event::StreamCommit { xid, end, .. } => {
-                let changes = streamed_xids.remove(&xid).unwrap_or_default();
-                if !changes.is_empty() && end > attempt_start_lsn {
-                    attempt
-                        .hold(&BackfillTransaction {
-                            end_lsn: Lsn(end),
-                            changes,
-                        })
-                        .map_err(from_exn)?;
-                }
-            }
-            _ => {}
-        }
+        apply_backfill_wal_frame(
+            frame,
+            target_rel_id,
+            tables,
+            attempt_start_lsn,
+            attempt,
+            streamed_xids,
+            &mut current_changes,
+            &mut active_stream_xid,
+        )?;
     }
     Ok(())
 }
@@ -1121,9 +1278,8 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             .checkpointed_lsn
             .max(slot.creation_consistent_point_lsn)
     };
-    let mut streamed_xids: BTreeMap<u32, Vec<BackfillChange>> = BTreeMap::new();
-
-    for (table, info, rel, mut coordinator, initial_table_cp) in prepared {
+    let mut tables_by_rel: BTreeMap<u32, BackfillTableCodec> = BTreeMap::new();
+    for (_table, info, rel, _coordinator, _initial_table_cp) in &prepared {
         let pk_positions: Vec<usize> = info
             .pk_specs
             .iter()
@@ -1134,6 +1290,23 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                     .ok_or_raise(|| CliError::new(format!("PK column {} missing", pk.name)))
             })
             .collect::<Result<_>>()?;
+        tables_by_rel.insert(
+            rel.id,
+            BackfillTableCodec {
+                rel: rel.clone(),
+                pk_specs: info.pk_specs.clone(),
+                pk_positions,
+            },
+        );
+    }
+    let mut streamed_xids: BTreeMap<u32, StreamedBackfillTx> = BTreeMap::new();
+
+    for (table, info, rel, mut coordinator, initial_table_cp) in prepared {
+        let pk_positions = tables_by_rel
+            .get(&rel.id)
+            .ok_or_raise(|| CliError::new(format!("missing backfill codec for table {table}")))?
+            .pk_positions
+            .clone();
         let binding_id = coordinator.binding_id();
         let initial_descriptor = initial_table_cp
             .partial_coverage
@@ -1217,6 +1390,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             let query_meta = build_chunk_select_sql(&chunk_spec).map_err(from_exn)?;
             let select_sql = build_cursor_literal_sql(&chunk_spec, cursor_values.as_deref())?;
 
+            let copy_limit = chunk_max_bytes.saturating_add(64 << 20);
             let pg_rows = rt.block_on(async {
                 client
                     .batch_execute("BEGIN READ ONLY")
@@ -1227,8 +1401,9 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                         .batch_execute(&query_meta.setup_sql)
                         .await
                         .map_err(failure)?;
-                    let rows = client.query(&select_sql, &[]).await.map_err(failure)?;
-                    Ok::<_, exn::Exn<CliError>>(rows)
+                    postberg_pg::copy_query_binary(&client, &rel, &select_sql, copy_limit)
+                        .await
+                        .map_err(from_exn)
                 }
                 .await;
                 match sql_result {
@@ -1245,8 +1420,7 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
 
             let mut collector =
                 ChunkRowCollector::new(chunk_max_rows, chunk_max_bytes).map_err(from_exn)?;
-            for row in &pg_rows {
-                let vals = pg_row_to_text_values(row, &info.all_columns)?;
+            for vals in pg_rows {
                 let pk_vals: Vec<PgValue> = pk_positions.iter().map(|&p| vals[p].clone()).collect();
                 let encoded_pk = encode_pk_v1(&info.pk_specs, &pk_vals).map_err(from_exn)?;
                 let row_bytes = encoded_pk.len() + vals.len() * 32;
@@ -1291,16 +1465,29 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             // working cursor ahead of `install_delta`.
             rt.block_on(drain_wal_through_high(
                 &mut pg,
-                &rel,
-                &info.pk_specs,
-                &pk_positions,
+                rel.id,
+                &tables_by_rel,
                 attempt_start_lsn,
                 &high_marker,
                 safe_wal_ack(),
                 &mut attempt,
                 &mut streamed_xids,
             ))?;
-            let delta = bf.install_delta(attempt, &encode).map_err(from_exn)?;
+            let total_columns = rel.columns.len();
+            let mut resolve_committed =
+                |encoded_pk: &EncodedPkKey| -> postberg_engine::Result<Option<Vec<PgValue>>> {
+                    let key_row = key_tuple_from_encoded(
+                        total_columns,
+                        &info.pk_specs,
+                        &pk_positions,
+                        encoded_pk,
+                    )
+                    .map_err(to_engine)?;
+                    coordinator.resolve_committed_row(&key_row)
+                };
+            let delta = bf
+                .install_delta_with_resolver(attempt, &encode, &mut resolve_committed)
+                .map_err(from_exn)?;
 
             let mut persisted: Option<PartialCoverage> = None;
             bf.publish(|cut, _rows| {
@@ -2316,6 +2503,566 @@ mod tests {
                 "case {idx_case} ({crash:?}): deleted id=1 must not be resurrected"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_wal_decoder_honors_savepoint_aborts_multitable_isolation_and_key_only_toast()
+    -> Result<()> {
+        use postberg_pg::Datum;
+        use postberg_pg::Frame;
+
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).map_err(failure)?;
+        let store = Arc::new(MemoryStore::default());
+        let slot = test_slot(&[("t_a", 10), ("t_b", 20)]);
+        let cp = Checkpoint::acquire_after_drain(store, &slot, 1).map_err(from_exn)?;
+
+        let make_rel = |id: u32, name: &str| Relation {
+            id,
+            namespace: "public".into(),
+            name: name.into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    id: 2,
+                    name: "payload".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: Default::default(),
+            relfilenode: None,
+        };
+        let rel_a = make_rel(10, "t_a");
+        let rel_b = make_rel(20, "t_b");
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let pk_positions = vec![0usize];
+        let tables = BTreeMap::from([
+            (
+                10,
+                BackfillTableCodec {
+                    rel: rel_a.clone(),
+                    pk_specs: pk_specs.clone(),
+                    pk_positions: pk_positions.clone(),
+                },
+            ),
+            (
+                20,
+                BackfillTableCodec {
+                    rel: rel_b.clone(),
+                    pk_specs: pk_specs.clone(),
+                    pk_positions: pk_positions.clone(),
+                },
+            ),
+        ]);
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(
+                encode_pk_v1(&pk_specs, &row[..1]).map_err(to_engine)?,
+            ))
+        };
+
+        // 1. Seed table A with published chunk 1 (`id=1, "payload-1"`) and clear `bf_a.rows` to
+        //    verify cross-chunk TOAST resolution through `Coordinator::resolve_committed_row`.
+        let cat_a = Arc::new(LocalFsCatalog::new(dir.path().join("t_a")).map_err(from_exn)?);
+        let idx_a = Arc::new(LsmPkIndex::open(dir.path().join("idx_a")).map_err(from_exn)?);
+        let binding_a = Binding {
+            source_relation_incarnation: SourceRelationIncarnation {
+                source_system_id: slot.source_system_id.clone(),
+                database_oid: slot.database_oid,
+                table_oid: 10,
+                topology_generation: 1,
+            },
+            membership_epoch: 1,
+            destination_catalog_id: "t_a".into(),
+            table_uuid: String::new(),
+            target_ref: "main".into(),
+            destination_generation: 1,
+            activation_id: "initial".into(),
+        };
+        let (mut coord_a, tcp_a) = Coordinator::open_initial_backfill_with_spool(
+            cat_a,
+            idx_a,
+            Some(rel_a.clone()),
+            "slot",
+            3,
+            cp.clone(),
+            binding_a,
+            10,
+            None,
+        )
+        .map_err(from_exn)?;
+        let mut bf_a = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor::from(
+                tcp_a.partial_coverage.unwrap(),
+            )),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+
+        let mut att1 = Attempt::register(
+            coord_a.binding_id(),
+            1,
+            0,
+            bf_a.working.clone(),
+            &spool,
+            1 << 20,
+        )
+        .map_err(from_exn)?;
+        let id1 = att1.id.clone();
+        assert!(att1.signal(&id1, Signal::Low(Lsn(20))));
+        assert!(att1.signal(
+            &id1,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(1), PgValue::Text("payload-1".into())]],
+                eof: false,
+            }
+        ));
+        assert!(att1.signal(&id1, Signal::High(Lsn(30))));
+        let d1 = bf_a.install_delta(att1, &encode).map_err(from_exn)?;
+        bf_a.publish(|cut, _rows| {
+            publish_backfill_delta(&mut coord_a, &pk_specs, &pk_positions, cut, &d1)
+                .map_err(to_engine)?;
+            Ok(())
+        })
+        .map_err(from_exn)?;
+        bf_a.rows.clear();
+
+        // 2. Chunk 2 of table A drains a streamed multi-table transaction (top xid=500):
+        //    - subxid=501 updates `t_a` key 1 -> 2 with `key_only=true` (`K(1, NULL)`) and
+        //      unchanged TOAST payload (must resolve `"payload-1"`, NEVER SQL NULL!).
+        //    - subxid=502 deletes `t_a` key 2, then rolls back via `StreamAbort(500, 502)`.
+        //    - Meanwhile streamed top xid=600 emits rows for BOTH `t_a` AND `t_b` without
+        //      committing yet; it commits later during `t_b`'s drain!
+        let mut att2 = Attempt::register(
+            coord_a.binding_id(),
+            1,
+            1,
+            bf_a.working.clone(),
+            &spool,
+            1 << 20,
+        )
+        .map_err(from_exn)?;
+        let id2 = att2.id.clone();
+        assert!(att2.signal(&id2, Signal::Low(Lsn(40))));
+        assert!(att2.signal(
+            &id2,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(10), PgValue::Text("p10".into())]],
+                eof: true,
+            }
+        ));
+        assert!(att2.signal(&id2, Signal::High(Lsn(80))));
+
+        let mut streamed_xids = BTreeMap::new();
+        let mut current = Vec::new();
+        let mut active = None;
+        let frames_a = vec![
+            Frame {
+                xid: None,
+                event: Event::StreamStart {
+                    xid: 500,
+                    first: true,
+                },
+            },
+            Frame {
+                xid: Some(501),
+                event: Event::Update {
+                    rel: 10,
+                    old: Some(vec![Datum::Text("1".into()), Datum::Null]),
+                    key_only: true,
+                    new: vec![Datum::Text("2".into()), Datum::Unchanged],
+                },
+            },
+            Frame {
+                xid: Some(502),
+                event: Event::Delete {
+                    rel: 10,
+                    old: vec![Datum::Text("2".into()), Datum::Null],
+                    key_only: true,
+                },
+            },
+            Frame {
+                xid: None,
+                event: Event::StreamStop,
+            },
+            Frame {
+                xid: None,
+                event: Event::StreamAbort {
+                    xid: 500,
+                    subxid: 502,
+                },
+            },
+            Frame {
+                xid: None,
+                event: Event::StreamCommit {
+                    xid: 500,
+                    lsn: 60,
+                    end: 60,
+                    time: 0,
+                },
+            },
+            // Multi-table streamed tx 600 starts during `t_a` drain, commits later on `t_b`.
+            Frame {
+                xid: None,
+                event: Event::StreamStart {
+                    xid: 600,
+                    first: true,
+                },
+            },
+            Frame {
+                xid: Some(600),
+                event: Event::Insert {
+                    rel: 10,
+                    new: vec![Datum::Text("999".into()), Datum::Text("from-a".into())],
+                },
+            },
+            Frame {
+                xid: Some(600),
+                event: Event::Insert {
+                    rel: 20,
+                    new: vec![Datum::Text("7".into()), Datum::Text("from-b".into())],
+                },
+            },
+            Frame {
+                xid: None,
+                event: Event::StreamStop,
+            },
+        ];
+        for frame in frames_a {
+            apply_backfill_wal_frame(
+                frame,
+                10,
+                &tables,
+                30,
+                &mut att2,
+                &mut streamed_xids,
+                &mut current,
+                &mut active,
+            )?;
+        }
+
+        let mut resolve_a =
+            |encoded_pk: &EncodedPkKey| -> postberg_engine::Result<Option<Vec<PgValue>>> {
+                let key_row = key_tuple_from_encoded(2, &pk_specs, &pk_positions, encoded_pk)
+                    .map_err(to_engine)?;
+                coord_a.resolve_committed_row(&key_row)
+            };
+        let d2 = bf_a
+            .install_delta_with_resolver(att2, &encode, &mut resolve_a)
+            .map_err(from_exn)?;
+        bf_a.publish(|cut, _rows| {
+            publish_backfill_delta(&mut coord_a, &pk_specs, &pk_positions, cut, &d2)
+                .map_err(to_engine)?;
+            Ok(())
+        })
+        .map_err(from_exn)?;
+
+        let live_a = coord_a.live().map_err(from_exn)?;
+        let rows_a: BTreeMap<i32, PgValue> = live_a
+            .values()
+            .map(|r| match r[0] {
+                PgValue::I32(id) => (id, r[1].clone()),
+                ref other => panic!("unexpected pk {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rows_a,
+            BTreeMap::from([
+                (2, PgValue::Text("payload-1".into())),
+                (10, PgValue::Text("p10".into())),
+            ]),
+            "key_only TOAST update must preserve 'payload-1' and rolled-back subxid 502 delete must not apply"
+        );
+
+        // 3. Now table B drains and receives `StreamCommit(600)`: it must get ONLY `(7, "from-b")`
+        //    and NEVER table A's `(999, "from-a")`!
+        let mut bf_b = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+        let mut att_b =
+            Attempt::register("20:1".into(), 1, 0, bf_b.working.clone(), &spool, 1 << 20)
+                .map_err(from_exn)?;
+        let id_b = att_b.id.clone();
+        assert!(att_b.signal(&id_b, Signal::Low(Lsn(50))));
+        assert!(att_b.signal(
+            &id_b,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(1), PgValue::Text("seed-b".into())]],
+                eof: true,
+            }
+        ));
+        assert!(att_b.signal(&id_b, Signal::High(Lsn(100))));
+        apply_backfill_wal_frame(
+            Frame {
+                xid: None,
+                event: Event::StreamCommit {
+                    xid: 600,
+                    lsn: 90,
+                    end: 90,
+                    time: 0,
+                },
+            },
+            20,
+            &tables,
+            10,
+            &mut att_b,
+            &mut streamed_xids,
+            &mut current,
+            &mut active,
+        )?;
+        let delta_b = bf_b.install_delta(att_b, &encode).map_err(from_exn)?;
+        let rows_b: BTreeMap<i32, PgValue> = delta_b
+            .upserts
+            .values()
+            .map(|r| match r.values[0] {
+                PgValue::I32(id) => (id, r.values[1].clone()),
+                ref other => panic!("unexpected pk {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rows_b,
+            BTreeMap::from([
+                (1, PgValue::Text("seed-b".into())),
+                (7, PgValue::Text("from-b".into())),
+            ]),
+            "multi-table streamed tx must route only rel 20 changes to table B without dropping them"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_literal_sql_supports_exact_temporal_min_ints_uuid_and_bytea() -> Result<()> {
+        let spec = ChunkSelectSpec {
+            schema: "public".into(),
+            table: "events".into(),
+            is_partitioned_root: false,
+            all_columns: vec![
+                "s".into(),
+                "i".into(),
+                "l".into(),
+                "d".into(),
+                "ts".into(),
+                "tstz".into(),
+                "u".into(),
+                "b".into(),
+            ],
+            pk_columns: vec![
+                PkColumnSpec {
+                    name: "s".into(),
+                    ty: PkColumnType::Int2,
+                },
+                PkColumnSpec {
+                    name: "i".into(),
+                    ty: PkColumnType::Int4,
+                },
+                PkColumnSpec {
+                    name: "l".into(),
+                    ty: PkColumnType::Int8,
+                },
+                PkColumnSpec {
+                    name: "d".into(),
+                    ty: PkColumnType::Date,
+                },
+                PkColumnSpec {
+                    name: "ts".into(),
+                    ty: PkColumnType::Timestamp,
+                },
+                PkColumnSpec {
+                    name: "tstz".into(),
+                    ty: PkColumnType::Timestamptz,
+                },
+                PkColumnSpec {
+                    name: "u".into(),
+                    ty: PkColumnType::Uuid,
+                },
+                PkColumnSpec {
+                    name: "b".into(),
+                    ty: PkColumnType::Bytea,
+                },
+            ],
+            has_cursor: true,
+            chunk_max_rows: 100,
+            lock_timeout_ms: 1000,
+            statement_timeout_ms: 5000,
+        };
+        // `10_000_000_000_000_003` exceeds 2^53 (float8 mantissa) and would round to `.000004`
+        // under `bigint * INTERVAL '1 microsecond'`.
+        let sql = build_cursor_literal_sql(
+            &spec,
+            Some(&[
+                PgValue::I16(i16::MIN),
+                PgValue::I32(i32::MIN),
+                PgValue::I64(i64::MIN),
+                PgValue::Date(-719_528), // 0001-01-01 BC
+                PgValue::Timestamp(10_000_000_000_000_003),
+                PgValue::Timestamp(-1),
+                PgValue::Uuid([0x11; 16]),
+                PgValue::Bytes(vec![0xde, 0xad]),
+            ]),
+        )?;
+        assert!(sql.contains("(-32768)::smallint"), "{sql}");
+        assert!(sql.contains("(-2147483648)::integer"), "{sql}");
+        assert!(sql.contains("(-9223372036854775808)::bigint"), "{sql}");
+        assert!(sql.contains("DATE '0001-01-01 BC'"), "{sql}");
+        assert!(
+            sql.contains("TIMESTAMP '2286-11-20 17:46:40.000003'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("TIMESTAMPTZ '1969-12-31 23:59:59.999999+00'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("'11111111-1111-1111-1111-111111111111'::uuid"),
+            "{sql}"
+        );
+        assert!(sql.contains("'\\xdead'::bytea"), "{sql}");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_backfill_wal_frame_injects_schema_barrier_on_same_width_ddl() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Relation {
+            id: 10,
+            namespace: "public".into(),
+            name: "t".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    id: 1,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    name: "val".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: false,
+                    id: 2,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: BTreeMap::new(),
+            relfilenode: None,
+        };
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let tables = BTreeMap::from([(
+            10,
+            BackfillTableCodec {
+                rel: rel.clone(),
+                pk_specs: pk_specs.clone(),
+                pk_positions: vec![0],
+            },
+        )]);
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(encode_pk_v1(&pk_specs, &row[..1]).unwrap()))
+        };
+
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+        let mut att =
+            Attempt::register("t:10".into(), 1, 0, bf.working.clone(), dir.path(), 1 << 20)
+                .map_err(from_exn)?;
+        let id = att.id.clone();
+        assert!(att.signal(&id, Signal::Low(Lsn(20))));
+        assert!(att.signal(
+            &id,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(1), PgValue::I32(42)]],
+                eof: true,
+            }
+        ));
+        assert!(att.signal(&id, Signal::High(Lsn(50))));
+
+        // Same-width type change on column 2 (`int4` -> `float4`).
+        let mut mutated_rel = rel.clone();
+        mutated_rel.columns[1].oid = 700; // float4
+
+        let mut streamed_xids = BTreeMap::new();
+        let mut current = Vec::new();
+        let mut active = None;
+        for frame in [
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Begin {
+                    final_lsn: 30,
+                    time: 0,
+                    xid: 700,
+                },
+            },
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Relation(mutated_rel),
+            },
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Commit {
+                    lsn: 30,
+                    end: 30,
+                    time: 0,
+                },
+            },
+        ] {
+            apply_backfill_wal_frame(
+                frame,
+                10,
+                &tables,
+                10,
+                &mut att,
+                &mut streamed_xids,
+                &mut current,
+                &mut active,
+            )?;
+        }
+        let err = bf
+            .install_delta(att, &encode)
+            .expect_err("incompatible Event::Relation must fail backfill via SchemaBarrier");
+        assert!(err.to_string().contains("incompatible DDL"), "{err}");
         Ok(())
     }
 }
