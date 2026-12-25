@@ -13,19 +13,31 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use bytes::Bytes;
 use goose_iceberg_catalog::Catalog as _;
 use goose_iceberg_catalog::CatalogError;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
+use goose_iceberg_catalog::ObjectIO as _;
 use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::IcebergType;
 use postberg_iceberg::CatalogRejection;
+use postberg_iceberg::DataFile;
+use postberg_iceberg::ETag;
 use postberg_iceberg::IcebergCatalog;
 use postberg_iceberg::LocalFsCatalog;
 use postberg_iceberg::LocalStore;
+use postberg_iceberg::MemoryStore;
+use postberg_iceberg::PreconditionConflict;
 use postberg_iceberg::RestCatalog;
 use postberg_iceberg::S3CasCatalog;
 use postberg_iceberg::State;
@@ -986,5 +998,425 @@ fn local_fs_upgrade_commit_applies_postberg_stamp_update() -> TestResult<()> {
         MANAGED_BY_POSTBERG
     );
     assert_eq!(after["snapshots"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+struct CountingStore {
+    inner: Arc<dyn Store>,
+    get_with_etag_paths: Mutex<Vec<String>>,
+    get_uncached_paths: Mutex<Vec<String>>,
+    delete_paths: Mutex<Vec<String>>,
+    fail_next_if_match: AtomicBool,
+    rendezvous: Option<(usize, Mutex<usize>, Condvar)>,
+    active_gets: AtomicUsize,
+    peak_active_gets: AtomicUsize,
+}
+
+impl CountingStore {
+    fn new(inner: Arc<dyn Store>) -> Self {
+        Self {
+            inner,
+            get_with_etag_paths: Mutex::new(Vec::new()),
+            get_uncached_paths: Mutex::new(Vec::new()),
+            delete_paths: Mutex::new(Vec::new()),
+            fail_next_if_match: AtomicBool::new(false),
+            rendezvous: None,
+            active_gets: AtomicUsize::new(0),
+            peak_active_gets: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_rendezvous(mut self, target: usize) -> Self {
+        self.rendezvous = Some((target, Mutex::new(0), Condvar::new()));
+        self
+    }
+
+    fn clear_logs(&self) {
+        self.get_with_etag_paths.lock().unwrap().clear();
+        self.get_uncached_paths.lock().unwrap().clear();
+        self.delete_paths.lock().unwrap().clear();
+    }
+}
+
+impl Store for CountingStore {
+    fn root(&self) -> &str {
+        self.inner.root()
+    }
+    fn get(&self, path: &str) -> postberg_iceberg::Result<Bytes> {
+        self.inner.get(path)
+    }
+    fn get_uncached(&self, path: &str, limit: usize) -> postberg_iceberg::Result<Bytes> {
+        let cur = self.active_gets.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active_gets.fetch_max(cur, Ordering::AcqRel);
+        if let Some((target, count_mu, cv)) = &self.rendezvous {
+            let mut arrived = count_mu.lock().unwrap();
+            *arrived += 1;
+            if *arrived >= *target {
+                cv.notify_all();
+            } else {
+                let _ = cv
+                    .wait_timeout_while(arrived, std::time::Duration::from_secs(2), |n| {
+                        *n < *target
+                    })
+                    .unwrap();
+            }
+        }
+        self.get_uncached_paths
+            .lock()
+            .unwrap()
+            .push(path.to_owned());
+        let res = self.inner.get_uncached(path, limit);
+        self.active_gets.fetch_sub(1, Ordering::AcqRel);
+        res
+    }
+    fn put(&self, path: &str, bytes: Vec<u8>) -> postberg_iceberg::Result<()> {
+        self.inner.put(path, bytes)
+    }
+    fn get_with_etag(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> postberg_iceberg::Result<Option<(Bytes, ETag)>> {
+        self.get_with_etag_paths
+            .lock()
+            .unwrap()
+            .push(path.to_owned());
+        self.inner.get_with_etag(path, limit)
+    }
+    fn put_if_match(&self, path: &str, b: Vec<u8>, etag: &str) -> postberg_iceberg::Result<ETag> {
+        if self.fail_next_if_match.swap(false, Ordering::AcqRel) {
+            return Err(exn::Exn::new(PreconditionConflict)
+                .raise(postberg_iceberg::IcebergError::new("injected race")));
+        }
+        self.inner.put_if_match(path, b, etag)
+    }
+    fn put_if_none_match(&self, path: &str, b: Vec<u8>) -> postberg_iceberg::Result<ETag> {
+        self.inner.put_if_none_match(path, b)
+    }
+    fn list_prefix(&self, prefix: &str) -> postberg_iceberg::Result<Vec<String>> {
+        self.inner.list_prefix(prefix)
+    }
+    fn delete(&self, path: &str) -> postberg_iceberg::Result<()> {
+        self.delete_paths.lock().unwrap().push(path.to_owned());
+        self.inner.delete(path)
+    }
+}
+
+#[test]
+fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let raw_wh = Arc::new(LocalStore::new(dir.path())?);
+    let warehouse = raw_wh.root().to_owned();
+    let counting = Arc::new(CountingStore::new(raw_wh));
+    let catalog = S3CasCatalog::from_stores(
+        &warehouse,
+        "public",
+        "orders",
+        counting.clone(),
+        |table_location| {
+            let path = table_location
+                .strip_prefix("file://")
+                .expect("file:// table location");
+            Ok(Arc::new(LocalStore::new(std::path::Path::new(path))?))
+        },
+    )?;
+
+    let mut state = initial_state(3);
+    catalog.prepare(&state)?;
+
+    // 1. Multi-snapshot data commits with accumulated live DataFiles do not trigger O(S) historical
+    //    manifest re-reads on commit.
+    let mut prev = 0u64;
+    let mut snap_ids = Vec::new();
+    for seq in 1..=4u64 {
+        let meta = catalog.metadata()?;
+        state = state.successor();
+        state.lsn = seq * 100;
+        let file_id = state.next_file;
+        state.next_file += 1;
+        state.files.insert(
+            file_id,
+            DataFile {
+                path: format!("{}/data/part-{seq}.parquet", catalog.table_location()),
+                count: 10,
+                size: 64,
+                first_row: None,
+                snapshot: state.id,
+                sequence: state.sequence,
+                file_sequence_number: Some(state.sequence),
+                lsn: state.lsn,
+                delete: None,
+            },
+        );
+        state.allocate(&meta)?;
+        let req = commit_request(catalog.store().as_ref(), &meta, prev, &state, "append")?;
+
+        counting.clear_logs();
+        catalog.submit(&req)?;
+        let uncached = counting.get_uncached_paths.lock().unwrap().clone();
+        assert!(
+            uncached.iter().all(|p| p.ends_with(".metadata.json")),
+            "data flush submit() must not re-read historical manifests, got: {uncached:?}"
+        );
+        prev = state.id;
+        snap_ids.push(state.id);
+    }
+
+    // 2. ADD COLUMN b (schema 1) -> DROP COLUMN b; ADD COLUMN c (schema 2) -> DROP COLUMN c (reuses
+    //    schema 0 in stage()) commits cleanly without permanent schema-ID rejection.
+    let schemas = [
+        (
+            1u32,
+            3i32,
+            json!({
+                "type": "struct",
+                "schema-id": 1,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "name", "required": false, "type": "string"},
+                    {"id": 3, "name": "b", "required": false, "type": "string"}
+                ],
+                "identifier-field-ids": [1]
+            }),
+        ),
+        (
+            2u32,
+            4i32,
+            json!({
+                "type": "struct",
+                "schema-id": 2,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "name", "required": false, "type": "string"},
+                    {"id": 4, "name": "c", "required": false, "type": "string"}
+                ],
+                "identifier-field-ids": [1]
+            }),
+        ),
+        (
+            3u32,
+            4i32,
+            json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "name", "required": false, "type": "string"}
+                ],
+                "identifier-field-ids": [1]
+            }),
+        ),
+    ];
+    for (idx, (epoch, last_col, schema)) in schemas.into_iter().enumerate() {
+        let meta = catalog.metadata()?;
+        state = state.successor();
+        state.lsn = 500 + (idx as u64 + 1) * 100;
+        state.epoch = epoch;
+        state.last_column = last_col;
+        state.schema = schema;
+        let file_id = state.next_file;
+        state.next_file += 1;
+        state.files.insert(
+            file_id,
+            DataFile {
+                path: format!("{}/data/ddl-{epoch}.parquet", catalog.table_location()),
+                count: 5,
+                size: 32,
+                first_row: None,
+                snapshot: state.id,
+                sequence: state.sequence,
+                file_sequence_number: Some(state.sequence),
+                lsn: state.lsn,
+                delete: None,
+            },
+        );
+        state.allocate(&meta)?;
+        catalog.commit(prev, &state, "append")?;
+        prev = state.id;
+        snap_ids.push(state.id);
+    }
+    assert_eq!(catalog.metadata()?["current-schema-id"], 0);
+
+    // 3. Expire older snapshots via commit_table_from_loaded: single pointer GET, zero manifest
+    //    reads, and CAS precondition race maps to CatalogRejection with orphan cleanup.
+    let meta = catalog.metadata()?;
+    let expire_req = expire_snapshots_request(&meta, &snap_ids[..2])?;
+    counting.clear_logs();
+    catalog.submit(&expire_req)?;
+    assert_eq!(
+        counting.get_with_etag_paths.lock().unwrap().len(),
+        1,
+        "expire submit() must load the table pointer once via commit_table_from_loaded"
+    );
+    let uncached = counting.get_uncached_paths.lock().unwrap().clone();
+    assert!(
+        uncached.iter().all(|p| p.ends_with(".metadata.json")),
+        "expire submit() must not read manifests, got: {uncached:?}"
+    );
+
+    let meta_before_race = catalog.metadata()?;
+    let race_expire_req = expire_snapshots_request(&meta_before_race, &snap_ids[2..3])?;
+    counting.clear_logs();
+    counting.fail_next_if_match.store(true, Ordering::Release);
+    let err = catalog.submit(&race_expire_req).unwrap_err();
+    assert!(
+        find_error::<CatalogRejection>(&err).is_some(),
+        "expected CatalogRejection on commit_table_from_loaded CAS race, got: {err}"
+    );
+    let deleted = counting.delete_paths.lock().unwrap().clone();
+    assert!(
+        deleted.iter().any(|p| p.ends_with(".metadata.json")),
+        "failed CAS race must clean up staged metadata, deletes: {deleted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_cas_store_adapter_get_many_bounded_concurrency_and_delete_many() -> TestResult<()> {
+    let mem = Arc::new(MemoryStore::new("memory://wh"));
+    let counting = Arc::new(CountingStore::new(mem.clone()).with_rendezvous(2));
+
+    let catalog = S3CasCatalog::from_stores(
+        "memory://wh",
+        "public",
+        "batch_tbl",
+        counting.clone(),
+        |table_location| Ok(Arc::new(MemoryStore::new(table_location))),
+    )?;
+    let state = initial_state(3);
+    catalog.prepare(&state)?;
+
+    let loc = catalog.table_location().to_owned();
+    let mut paths = Vec::new();
+    for i in 0..8usize {
+        let p = format!("{loc}/data/obj-{i}.bin");
+        mem.put(&p, vec![i as u8; 4])?;
+        paths.push(p);
+    }
+
+    let ident = TableIdent::new(Namespace::single("public").unwrap(), "batch_tbl").unwrap();
+    let handle = catalog.inner().table_handle(ident.clone(), &loc).unwrap();
+
+    // Empty batch performs zero reads.
+    counting.clear_logs();
+    assert!(handle.get_many(&[]).unwrap().is_empty());
+    assert!(counting.get_uncached_paths.lock().unwrap().is_empty());
+
+    // Batch with duplicates and reversed order preserves order, deduplicates, and runs
+    // concurrently within bounded worker concurrency (verified deterministically via Condvar).
+    let mut req: Vec<&str> = paths.iter().rev().map(String::as_str).collect();
+    req.extend(paths.iter().map(String::as_str));
+    let got = handle.get_many(&req).unwrap();
+    let expected: Vec<Vec<u8>> = (0..8usize)
+        .rev()
+        .chain(0..8usize)
+        .map(|i| vec![i as u8; 4])
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(
+        counting.get_uncached_paths.lock().unwrap().len(),
+        paths.len(),
+        "get_many must deduplicate repeated paths"
+    );
+    let peak = counting.peak_active_gets.load(Ordering::Acquire);
+    assert!(
+        (2..=32).contains(&peak),
+        "expected bounded concurrent fetches (2..=32), observed peak={peak}"
+    );
+
+    // Missing key fails closed.
+    assert!(
+        handle
+            .get_many(&[paths[0].as_str(), &format!("{loc}/data/missing.bin")])
+            .is_err()
+    );
+
+    // Purge drop exercises CasObjectStore::delete_many across all table objects.
+    counting.clear_logs();
+    catalog
+        .inner()
+        .drop_table_with_origin(&ident, true, &WriteOrigin::managed(MANAGED_BY_POSTBERG))
+        .unwrap();
+    assert!(
+        mem.list_prefix(&format!("{loc}/"))?.is_empty(),
+        "purge drop must remove all table objects"
+    );
+    assert!(counting.delete_paths.lock().unwrap().len() >= paths.len());
+    Ok(())
+}
+
+#[test]
+fn s3_cas_supports_nested_iceberg_types_struct_list_map() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = open_local_s3_cas(dir.path(), "public", "nested_events")?;
+
+    let mut state = State {
+        version: 3,
+        slot: "postberg_slot".into(),
+        schema: json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {
+                    "id": 2,
+                    "name": "payload",
+                    "required": false,
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {
+                                "id": 3,
+                                "name": "tags",
+                                "required": false,
+                                "type": {
+                                    "type": "list",
+                                    "element-id": 4,
+                                    "element": "string",
+                                    "element-required": false
+                                }
+                            },
+                            {
+                                "id": 5,
+                                "name": "attrs",
+                                "required": false,
+                                "type": {
+                                    "type": "map",
+                                    "key-id": 6,
+                                    "key": "string",
+                                    "value-id": 7,
+                                    "value": "long",
+                                    "value-required": false
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "identifier-field-ids": [1]
+        }),
+        last_column: 7,
+        ..Default::default()
+    };
+
+    catalog.prepare(&state)?;
+    state = state.successor();
+    state.lsn = 42;
+    state.allocate(&catalog.metadata()?)?;
+    catalog.commit(0, &state, "append")?;
+
+    let reloaded = catalog.load()?.expect("reloaded nested state");
+    assert_eq!(reloaded.lsn, 42);
+    assert_eq!(reloaded.last_column, 7);
+
+    let ident = TableIdent::new(Namespace::single("public").unwrap(), "nested_events").unwrap();
+    let loaded = catalog.inner().load_table(&ident).unwrap();
+    assert_eq!(loaded.metadata.fields().len(), 2);
+    assert!(matches!(
+        loaded.metadata.fields()[1].ty,
+        IcebergType::Struct { ref fields }
+            if matches!(fields[0].ty, IcebergType::List { element_id: 4, .. })
+                && matches!(fields[1].ty, IcebergType::Map { key_id: 6, value_id: 7, .. })
+    ));
     Ok(())
 }
