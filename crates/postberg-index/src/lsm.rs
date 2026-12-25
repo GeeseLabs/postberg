@@ -58,6 +58,7 @@ use crate::sst::sst_path;
 
 const L1_MAX_BYTES: u64 = 16 << 20;
 const MAX_COMPACTION_STEPS_PER_WRITE: usize = 4;
+const STREAM_MERGE_FAN_IN: usize = 8;
 
 #[derive(Clone, Default)]
 struct TableVersion {
@@ -170,6 +171,17 @@ impl StagedFiles {
 
     fn push(&mut self, sst: Arc<SstFile>) {
         self.files.push(sst);
+    }
+
+    fn retire(&mut self, retired: Vec<Arc<SstFile>>) {
+        if retired.is_empty() {
+            return;
+        }
+        for sst in &retired {
+            sst.mark_unlink_on_drop();
+        }
+        self.files.retain(|f| !retired.iter().any(|r| r.id == f.id));
+        drop(retired);
     }
 
     fn commit(&mut self) {
@@ -447,6 +459,7 @@ impl LsmPkIndex {
             writer,
             MergeIter::new(sources, is_bottom)?,
             level_target_file_bytes(1),
+            true,
             &mut staged,
         )?;
 
@@ -528,6 +541,7 @@ impl LsmPkIndex {
             writer,
             MergeIter::new(sources, is_bottom)?,
             level_target_file_bytes(next_idx),
+            true,
             &mut staged,
         )?;
 
@@ -553,6 +567,7 @@ impl LsmPkIndex {
         writer: &mut WriterState,
         iter: MergeIter,
         target_file_bytes: u64,
+        sync: bool,
         staged: &mut StagedFiles,
     ) -> Result<Vec<Arc<SstFile>>> {
         let max_entries = self.max_sst_entries();
@@ -572,7 +587,7 @@ impl LsmPkIndex {
                     builder.insert(SstBuilder::create(
                         id,
                         &self.dir,
-                        true,
+                        sync,
                         DEFAULT_BLOCK_BYTES,
                     )?)
                 }
@@ -618,18 +633,76 @@ impl LsmPkIndex {
             writer,
             MergeIter::new(sources, drop_tombstones)?,
             level_target_file_bytes(1),
+            true,
             staged,
         )?;
-        for sst in runs {
-            sst.mark_unlink_on_drop();
-        }
+        staged.retire(runs);
         Ok(merged)
+    }
+
+    fn merge_run_groups(
+        &self,
+        writer: &mut WriterState,
+        groups: Vec<Vec<Arc<SstFile>>>,
+        drop_tombstones: bool,
+        sync: bool,
+        staged: &mut StagedFiles,
+    ) -> Result<Vec<Arc<SstFile>>> {
+        let mut sources = Vec::with_capacity(groups.len());
+        for group in groups.iter().rev() {
+            if !group.is_empty() {
+                sources.push(RunSource::Level(LevelIter::new(group.clone(), false)));
+            }
+        }
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let merged = self.write_merged_level(
+            writer,
+            MergeIter::new(sources, drop_tombstones)?,
+            level_target_file_bytes(1),
+            sync,
+            staged,
+        )?;
+        staged.retire(groups.into_iter().flatten().collect());
+        Ok(merged)
+    }
+
+    fn push_stream_run(
+        &self,
+        writer: &mut WriterState,
+        runs: &mut Vec<(u8, Vec<Arc<SstFile>>)>,
+        group: Vec<Arc<SstFile>>,
+        staged: &mut StagedFiles,
+    ) -> Result<()> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        runs.push((0, group));
+        while let Some(&(top_tier, _)) = runs.last() {
+            let same_tier = runs
+                .iter()
+                .rev()
+                .take_while(|(t, _)| *t == top_tier)
+                .count();
+            if same_tier < STREAM_MERGE_FAN_IN {
+                break;
+            }
+            let split_at = runs.len() - STREAM_MERGE_FAN_IN;
+            let to_merge: Vec<Vec<Arc<SstFile>>> = runs.drain(split_at..).map(|(_, g)| g).collect();
+            let merged = self.merge_run_groups(writer, to_merge, false, false, staged)?;
+            if !merged.is_empty() {
+                runs.push((top_tier.saturating_add(1), merged));
+            }
+        }
+        Ok(())
     }
 
     fn flush_sorted_iter<'a>(
         &self,
         writer: &mut WriterState,
         entries: impl Iterator<Item = (&'a [u8], Option<RowLocation>)>,
+        sync: bool,
         staged: &mut StagedFiles,
     ) -> Result<Vec<Arc<SstFile>>> {
         let max_entries = self.max_sst_entries();
@@ -645,7 +718,7 @@ impl LsmPkIndex {
                     builder.insert(SstBuilder::create(
                         id,
                         &self.dir,
-                        true,
+                        sync,
                         DEFAULT_BLOCK_BYTES,
                     )?)
                 }
@@ -674,6 +747,7 @@ impl LsmPkIndex {
         self.flush_sorted_iter(
             writer,
             chunk.iter().map(|(k, v)| (k.as_slice(), Some(*v))),
+            true,
             staged,
         )
     }
@@ -932,7 +1006,7 @@ impl PkIndex for LsmPkIndex {
 
         let chunk_limit = self.rebuild_chunk_bytes();
         let mut staged = StagedFiles::new();
-        let mut runs: Vec<Arc<SstFile>> = Vec::new();
+        let mut runs: Vec<(u8, Vec<Arc<SstFile>>)> = Vec::new();
         let mut chunk: BTreeMap<Vec<u8>, Option<RowLocation>> = BTreeMap::new();
         let mut chunk_bytes = 0usize;
         let mut had_delete = false;
@@ -956,8 +1030,12 @@ impl PkIndex for LsmPkIndex {
                     } else {
                         let h = hash_key(&key.0);
                         let mut found = None;
-                        for sst in runs.iter().rev() {
-                            if let Some(sv) = sst.get(&key.0, h)? {
+                        for (_, group) in runs.iter().rev() {
+                            let pos = group
+                                .partition_point(|sst| sst.min_key.as_ref() <= key.0.as_slice());
+                            if pos > 0
+                                && let Some(sv) = group[pos - 1].get(&key.0, h)?
+                            {
                                 found = Some(decode_row_value(sv)?);
                                 break;
                             }
@@ -984,11 +1062,13 @@ impl PkIndex for LsmPkIndex {
             );
             let entry_bytes = k.len() + 64;
             if !chunk.is_empty() && chunk_bytes.saturating_add(entry_bytes) > chunk_limit {
-                runs.extend(self.flush_sorted_iter(
+                let flushed = self.flush_sorted_iter(
                     &mut writer,
                     chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
+                    false,
                     &mut staged,
-                )?);
+                )?;
+                self.push_stream_run(&mut writer, &mut runs, flushed, &mut staged)?;
                 chunk.clear();
                 chunk_bytes = 0;
                 tracker.set(0);
@@ -1000,20 +1080,45 @@ impl PkIndex for LsmPkIndex {
             Ok(())
         })?;
 
-        if !chunk.is_empty() {
-            runs.extend(self.flush_sorted_iter(
-                &mut writer,
-                chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
-                &mut staged,
-            )?);
-            chunk.clear();
-            tracker.set(0);
-        }
+        let final_ssts = if runs.is_empty() {
+            if chunk.is_empty() {
+                Vec::new()
+            } else if reset && had_delete {
+                self.flush_sorted_iter(
+                    &mut writer,
+                    chunk
+                        .iter()
+                        .filter_map(|(k, v)| v.map(|loc| (k.as_slice(), Some(loc)))),
+                    true,
+                    &mut staged,
+                )?
+            } else {
+                self.flush_sorted_iter(
+                    &mut writer,
+                    chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
+                    true,
+                    &mut staged,
+                )?
+            }
+        } else {
+            if !chunk.is_empty() {
+                let flushed = self.flush_sorted_iter(
+                    &mut writer,
+                    chunk.iter().map(|(k, v)| (k.as_slice(), *v)),
+                    false,
+                    &mut staged,
+                )?;
+                self.push_stream_run(&mut writer, &mut runs, flushed, &mut staged)?;
+            }
+            let groups: Vec<Vec<Arc<SstFile>>> = runs.into_iter().map(|(_, g)| g).collect();
+            self.merge_run_groups(&mut writer, groups, reset, true, &mut staged)?
+        };
+        chunk.clear();
+        tracker.set(0);
         drop(tracker);
 
         let mut new_version = (*current).clone();
         if reset {
-            let l1 = self.merge_runs(&mut writer, runs, true, !had_delete, &mut staged)?;
             let mut obsolete = Vec::new();
             let next_gen = if let Some(prev) = new_version.tables.get(&table) {
                 for lvl in &prev.levels {
@@ -1026,10 +1131,10 @@ impl PkIndex for LsmPkIndex {
             let mut tv = TableVersion {
                 cursor: c,
                 generation: next_gen,
-                levels: if l1.is_empty() {
+                levels: if final_ssts.is_empty() {
                     Vec::new()
                 } else {
-                    vec![Vec::new(), l1]
+                    vec![Vec::new(), final_ssts]
                 },
             };
             tv.trim_empty_levels();
@@ -1037,16 +1142,16 @@ impl PkIndex for LsmPkIndex {
             return self.publish_version(&mut writer, new_version, &mut staged, obsolete);
         }
 
-        let new_ssts = self.merge_runs(&mut writer, runs, false, true, &mut staged)?;
         let tv = new_version.tables.entry(table).or_default();
         tv.cursor = c;
-        if !new_ssts.is_empty() {
+        if !final_ssts.is_empty() {
             if tv.levels.is_empty() {
                 tv.levels.push(Vec::new());
             }
-            tv.levels[0].extend(new_ssts);
+            tv.levels[0].extend(final_ssts);
         }
         self.publish_version(&mut writer, new_version, &mut staged, Vec::new())?;
+        drop(staged);
         self.maybe_compact(&mut writer, table)
     }
 
