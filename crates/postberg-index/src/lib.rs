@@ -170,6 +170,8 @@ impl Cursor {
 pub type Rebuild<'a> =
     dyn FnMut(&mut dyn FnMut(EncodedPk, RowLocation) -> Result<()>) -> Result<()> + 'a;
 
+pub type StreamOps<'a> = dyn FnMut(&mut dyn FnMut(IndexOp) -> Result<()>) -> Result<()> + 'a;
+
 pub trait PkIndex: Send + Sync {
     /// Visit one stable generation in codec order.
     fn visit(
@@ -205,6 +207,26 @@ pub trait PkIndex: Send + Sync {
     }
     /// Reset replaces the entire table range, for truncate and cold recovery.
     fn apply_batch(&self, table: u32, ops: &[IndexOp], cursor: Cursor, reset: bool) -> Result<()>;
+    /// Whether this backend can stream unbounded `IndexOp` batches out-of-core
+    /// within bounded write-buffer memory via [`Self::apply_stream`].
+    fn supports_streaming_apply(&self) -> bool {
+        false
+    }
+    /// Apply a streaming sequence of [`IndexOp`] mutations atomically under `cursor`.
+    fn apply_stream(
+        &self,
+        table: u32,
+        cursor: Cursor,
+        reset: bool,
+        ops: &mut StreamOps<'_>,
+    ) -> Result<()> {
+        let mut buf = Vec::new();
+        ops(&mut |op| {
+            buf.push(op);
+            Ok(())
+        })?;
+        self.apply_batch(table, &buf, cursor, reset)
+    }
     /// Live index memory and SST footprint metrics, when supported by the backend.
     fn metrics(&self) -> Option<IndexMetrics> {
         None
@@ -1177,6 +1199,351 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(count, 31);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_apply_exceeds_write_buffer_budget_with_puts_deletes_and_resets() -> Result<()> {
+        let dir = tempfile::tempdir().or_raise(|| IndexError::new("create test directory"))?;
+        let budget = IndexBudget {
+            cache_bytes: 1 << 20,
+            write_buffer_bytes: 1 << 20,
+            max_memtables: 8,
+            l0_stall: 8,
+            l0_halt: 16,
+        };
+        let total = 20_000i32;
+        {
+            let idx = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+            assert!(idx.supports_streaming_apply());
+            // Stream 20k puts (~1.5 MiB > 512 KiB write buffer) in unsorted chunks.
+            idx.apply_stream(
+                1,
+                Cursor {
+                    lsn: 10,
+                    snapshot: 1,
+                    dictionary: [1; 32],
+                },
+                false,
+                &mut |emit| {
+                    for i in (0..total).rev() {
+                        emit(IndexOp::Put(
+                            EncodedPk::default().i32(i),
+                            RowLocation {
+                                file_id: 1,
+                                row_pos: i as u32,
+                                commit_lsn: 10,
+                            },
+                        ))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(idx.write_buffer_size(), 0);
+            // Stream deletes for even keys + updates for odd keys (overlapping chunks).
+            idx.apply_stream(
+                1,
+                Cursor {
+                    lsn: 20,
+                    snapshot: 2,
+                    dictionary: [2; 32],
+                },
+                false,
+                &mut |emit| {
+                    for i in (0..total).step_by(2) {
+                        emit(IndexOp::Delete(EncodedPk::default().i32(i)))?;
+                    }
+                    for i in (1..total).step_by(2) {
+                        emit(IndexOp::Put(
+                            EncodedPk::default().i32(i),
+                            RowLocation {
+                                file_id: 2,
+                                row_pos: i as u32,
+                                commit_lsn: 20,
+                            },
+                        ))?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let reopened = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+        let probe_even = EncodedPk::default().i32(100);
+        let probe_odd = EncodedPk::default().i32(101);
+        assert_eq!(
+            reopened.get_batch(1, &[probe_even, probe_odd])?,
+            [
+                None,
+                Some(RowLocation {
+                    file_id: 2,
+                    row_pos: 101,
+                    commit_lsn: 20,
+                })
+            ]
+        );
+        let mut live = 0usize;
+        reopened.visit(1, &mut |_, loc| {
+            assert_eq!(loc.file_id, 2);
+            live += 1;
+            Ok(())
+        })?;
+        assert_eq!(live, (total / 2) as usize);
+
+        // Reset stream with an overwritten delete must leave only surviving keys.
+        reopened.apply_stream(
+            1,
+            Cursor {
+                lsn: 30,
+                snapshot: 3,
+                dictionary: [3; 32],
+            },
+            true,
+            &mut |emit| {
+                emit(IndexOp::Put(
+                    EncodedPk::default().i32(7),
+                    RowLocation {
+                        file_id: 3,
+                        row_pos: 0,
+                        commit_lsn: 30,
+                    },
+                ))?;
+                emit(IndexOp::Delete(EncodedPk::default().i32(7)))?;
+                emit(IndexOp::Put(
+                    EncodedPk::default().i32(9),
+                    RowLocation {
+                        file_id: 3,
+                        row_pos: 1,
+                        commit_lsn: 30,
+                    },
+                ))?;
+                Ok(())
+            },
+        )?;
+        let mut after_reset = Vec::new();
+        reopened.visit(1, &mut |pk, loc| {
+            after_reset.push((pk, loc.file_id));
+            Ok(())
+        })?;
+        assert_eq!(after_reset, vec![(EncodedPk::default().i32(9), 3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_apply_folds_intermediate_runs_and_bounds_sst_files_and_l0() -> Result<()> {
+        let dir = tempfile::tempdir().or_raise(|| IndexError::new("create test directory"))?;
+        // 512 KiB write buffer -> 256 KiB chunk_limit. Emitting 40+ chunks of ascending keys
+        // would leave 40+ open SSTs and L0 fragments without bounded-fan-in tiered folding.
+        let budget = IndexBudget {
+            cache_bytes: 1 << 20,
+            write_buffer_bytes: 512 << 10,
+            max_memtables: 8,
+            l0_stall: 8,
+            l0_halt: 16,
+        };
+        let idx = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+        let count_sst_files = || -> usize {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.ends_with(".sst") || name.ends_with(".sst.tmp")
+                })
+                .count()
+        };
+
+        let mut max_live_ssts = 0usize;
+        let pad = "a".repeat(512);
+        // 20,000 keys * (516 + 64) = ~11.6 MiB => ~45 chunk flushes (>= 5x fan-in of 8).
+        let total = 20_000i32;
+        idx.apply_stream(
+            1,
+            Cursor {
+                lsn: 10,
+                snapshot: 1,
+                dictionary: [1; 32],
+            },
+            false,
+            &mut |emit| {
+                for i in 0..total {
+                    if i % 1000 == 0 {
+                        max_live_ssts = max_live_ssts.max(count_sst_files());
+                    }
+                    emit(IndexOp::Put(
+                        EncodedPk::default().i32(i).utf8(&pad),
+                        RowLocation {
+                            file_id: 1,
+                            row_pos: i as u32,
+                            commit_lsn: 10,
+                        },
+                    ))?;
+                }
+                Ok(())
+            },
+        )?;
+        // Tiered folding must retire intermediate runs mid-stream so open SST count stays
+        // well below the ~45 flushed chunks, and final L0 stays compacted/bounded.
+        assert!(
+            max_live_ssts <= 20,
+            "expected bounded intermediate SSTs during stream, saw peak {max_live_ssts}"
+        );
+        assert!(
+            idx.metrics().l0_count < budget.l0_stall,
+            "expected bounded L0 count, saw {}",
+            idx.metrics().l0_count
+        );
+        let mut live = 0i32;
+        idx.visit(1, &mut |_, _| {
+            live += 1;
+            Ok(())
+        })?;
+        assert_eq!(live, total);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_apply_cas_cross_chunk_tombstone_masking_error_rollback_and_empty() -> Result<()> {
+        let dir = tempfile::tempdir().or_raise(|| IndexError::new("create test directory"))?;
+        let budget = IndexBudget {
+            cache_bytes: 1 << 20,
+            write_buffer_bytes: 512 << 10,
+            max_memtables: 8,
+            l0_stall: 8,
+            l0_halt: 16,
+        };
+        let idx = LsmPkIndex::open_with_budget(dir.path(), budget)?;
+        let k_old = EncodedPk::default().i32(1);
+        let k_masked = EncodedPk::default().i32(2);
+        let k_new = EncodedPk::default().i32(3);
+        let loc1 = RowLocation {
+            file_id: 1,
+            row_pos: 1,
+            commit_lsn: 10,
+        };
+        let loc2 = RowLocation {
+            file_id: 2,
+            row_pos: 2,
+            commit_lsn: 20,
+        };
+        let loc3 = RowLocation {
+            file_id: 3,
+            row_pos: 3,
+            commit_lsn: 30,
+        };
+        let c1 = Cursor {
+            lsn: 10,
+            snapshot: 1,
+            dictionary: [1; 32],
+        };
+        idx.apply_batch(
+            1,
+            &[
+                IndexOp::Put(k_old.clone(), loc1),
+                IndexOp::Put(k_masked.clone(), loc1),
+            ],
+            c1,
+            false,
+        )?;
+        let baseline_ssts = idx.metrics().sst_count;
+
+        // 1. Delete k_masked in chunk 0, flush past multiple chunks, then CAS on k_masked must
+        // fail because the flushed tombstone shadows old_tv; error must leave zero orphan files.
+        let pad = "p".repeat(1024);
+        let err = idx.apply_stream(
+            1,
+            Cursor {
+                lsn: 20,
+                snapshot: 2,
+                dictionary: [2; 32],
+            },
+            false,
+            &mut |emit| {
+                emit(IndexOp::Delete(k_masked.clone()))?;
+                for i in 100..600 {
+                    emit(IndexOp::Put(EncodedPk::default().i32(i).utf8(&pad), loc2))?;
+                }
+                emit(IndexOp::CasUpdateByLsn {
+                    key: k_masked.clone(),
+                    expected: loc1,
+                    max_lsn: 10,
+                    new_loc: loc2,
+                })
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(idx.cursor(1)?, c1);
+        assert_eq!(
+            idx.get_batch(1, &[k_old.clone(), k_masked.clone()])?,
+            [Some(loc1), Some(loc1)]
+        );
+        let disk_ssts = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.ends_with(".sst") || n.ends_with(".sst.tmp")
+            })
+            .count();
+        assert_eq!(disk_ssts, baseline_ssts);
+
+        // 2. Successful cross-chunk CAS: Put k_new in chunk 0, flush multiple chunks (including
+        // tier fold), then CasUpdateByLsn on k_new (from flushed tier) and k_old (from old_tv).
+        idx.apply_stream(
+            1,
+            Cursor {
+                lsn: 30,
+                snapshot: 3,
+                dictionary: [3; 32],
+            },
+            false,
+            &mut |emit| {
+                emit(IndexOp::Put(k_new.clone(), loc2))?;
+                for i in 1000..4000 {
+                    emit(IndexOp::Put(EncodedPk::default().i32(i).utf8(&pad), loc2))?;
+                }
+                emit(IndexOp::CasUpdateByLsn {
+                    key: k_new.clone(),
+                    expected: loc2,
+                    max_lsn: 20,
+                    new_loc: loc3,
+                })?;
+                emit(IndexOp::CasUpdateByLsn {
+                    key: k_old.clone(),
+                    expected: loc1,
+                    max_lsn: 10,
+                    new_loc: loc3,
+                })
+            },
+        )?;
+        assert_eq!(
+            idx.get_batch(1, &[k_old.clone(), k_new.clone()])?,
+            [Some(loc3), Some(loc3)]
+        );
+
+        // 3. Empty non-reset stream advances cursor without losing rows; empty reset clears table.
+        let c4 = Cursor {
+            lsn: 40,
+            snapshot: 4,
+            dictionary: [4; 32],
+        };
+        idx.apply_stream(1, c4, false, &mut |_| Ok(()))?;
+        assert_eq!(idx.cursor(1)?, c4);
+        assert_eq!(
+            idx.get_batch(1, std::slice::from_ref(&k_old))?,
+            [Some(loc3)]
+        );
+
+        let c5 = Cursor {
+            lsn: 50,
+            snapshot: 5,
+            dictionary: [5; 32],
+        };
+        idx.apply_stream(1, c5, true, &mut |_| Ok(()))?;
+        assert_eq!(idx.cursor(1)?, c5);
+        assert_eq!(idx.metrics().sst_count, 0);
+        assert_eq!(idx.get_batch(1, &[k_old, k_new])?, [None, None]);
         Ok(())
     }
 }
