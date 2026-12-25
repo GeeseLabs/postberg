@@ -295,6 +295,48 @@ pub struct CatalogColumnInfo {
     pub xmin: u32,
 }
 
+/// Reconciles leaf-partition `(attname, atthasmissing, missing_val_text)` observations onto a
+/// partitioned root's [`CatalogColumnInfo`] list.
+///
+/// PostgreSQL records `atthasmissing` / `attmissingval` on leaf partitions rather than the
+/// partitioned parent (`relkind = 'p'`). When all leaves agree on a missing value, it is lifted
+/// onto the parent column so `ADD COLUMN ... DEFAULT` followed by `DROP DEFAULT` still preserves
+/// the exact historical default. When leaves disagree (e.g. mixed attached partitions), the column
+/// is marked `has_default = true, has_missing = false` so newly added columns fail closed and
+/// require a resnapshot instead of silently backfilling `NULL`.
+pub fn apply_partition_leaf_missing_values(
+    columns: &mut [CatalogColumnInfo],
+    leaf_entries: &[(String, bool, Option<String>)],
+) {
+    let mut by_col: std::collections::BTreeMap<&str, Vec<(bool, Option<&str>)>> =
+        std::collections::BTreeMap::new();
+    for (name, has_missing, missing_val) in leaf_entries {
+        by_col
+            .entry(name.as_str())
+            .or_default()
+            .push((*has_missing, missing_val.as_deref()));
+    }
+    for col in columns {
+        let Some(states) = by_col.get(col.name.as_str()) else {
+            continue;
+        };
+        let Some(&first) = states.first() else {
+            continue;
+        };
+        let all_agree = states.iter().all(|s| *s == first);
+        if all_agree {
+            if first.0 {
+                col.has_missing = true;
+                col.missing_val_text = first.1.map(str::to_owned);
+            }
+        } else {
+            col.has_default = true;
+            col.has_missing = false;
+            col.missing_val_text = None;
+        }
+    }
+}
+
 /// Live PostgreSQL catalog metadata for one replicated relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRelationInfo {
@@ -346,10 +388,15 @@ impl Certification {
                         a.atthasmissing,
                         CASE
                             WHEN a.atthasmissing AND a.attmissingval IS NOT NULL
-                            THEN to_jsonb(a.attmissingval)->>0
+                            THEN CASE
+                                WHEN a.atttypid IN (114, 3802)
+                                    THEN (to_jsonb(a.attmissingval)->0)::text
+                                ELSE to_jsonb(a.attmissingval)->>0
+                            END
                             ELSE NULL
                         END,
-                        a.xmin::text::bigint
+                        a.xmin::text::bigint,
+                        c.relkind::text
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -377,6 +424,7 @@ impl Certification {
         let relid: u32 = first.get(0);
         let relfilenode: u32 = first.get(1);
         let ident_str: String = first.get(2);
+        let relkind: String = first.get(13);
         let identity = ident_str
             .as_bytes()
             .first()
@@ -399,6 +447,53 @@ impl Certification {
                 missing_val_text: row.get(11),
                 xmin,
             });
+        }
+        if relkind == "p" {
+            let leaf_rows = self
+                .client
+                .query(
+                    "WITH RECURSIVE tree AS (
+                         SELECT c.oid, c.relkind
+                         FROM pg_inherits ih
+                         JOIN pg_class c ON c.oid = ih.inhrelid
+                         WHERE ih.inhparent = $1
+                         UNION ALL
+                         SELECT c.oid, c.relkind
+                         FROM pg_inherits ih
+                         JOIN tree t ON t.oid = ih.inhparent
+                         JOIN pg_class c ON c.oid = ih.inhrelid
+                     )
+                     SELECT a.attname,
+                            a.atthasmissing,
+                            CASE
+                                WHEN a.atthasmissing AND a.attmissingval IS NOT NULL
+                                THEN CASE
+                                    WHEN a.atttypid IN (114, 3802)
+                                        THEN (to_jsonb(a.attmissingval)->0)::text
+                                    ELSE to_jsonb(a.attmissingval)->>0
+                                END
+                                ELSE NULL
+                            END
+                     FROM tree l
+                     JOIN pg_attribute a ON a.attrelid = l.oid
+                     WHERE l.relkind <> 'p'
+                       AND a.attnum > 0
+                       AND NOT a.attisdropped
+                       AND a.attgenerated = ''",
+                    &[&relid],
+                )
+                .await
+                .or_raise(|| {
+                    PgError::new(format!(
+                        "failed to query leaf partition defaults for \"{}\".\"{table_name}\"",
+                        self.source.namespace
+                    ))
+                })?;
+            let entries: Vec<(String, bool, Option<String>)> = leaf_rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect();
+            apply_partition_leaf_missing_values(&mut columns, &entries);
         }
         Ok(CatalogRelationInfo {
             relid,
@@ -704,11 +799,11 @@ pub fn resolve_wire_relation(
                 None => None,
             }
         } else {
-            if cat_col.has_default
-                && (cat_col.not_null || relfilenode_changed || catalog.relfilenode == 0)
+            if relfilenode_changed
+                || (cat_col.has_default && (cat_col.not_null || catalog.relfilenode == 0))
             {
                 bail!(PgError::new(format!(
-                    "column '{}' was added with a default that cannot be proven non-volatile via pg_attribute.atthasmissing (e.g. volatile or table-rewriting default, or partitioned table); manual resnapshot required",
+                    "column '{}' was added with a volatile or table-rewriting default (or inconsistent partition leaves) that cannot be proven via pg_attribute.atthasmissing; manual resnapshot required",
                     wire_col.name
                 )));
             }
@@ -806,12 +901,12 @@ pub fn validate_live_catalog_against_relation(
                         cat_col.attnum, cat_col.name
                     ))
                 );
-                if cat_col.has_default
-                    && !cat_col.has_missing
-                    && (cat_col.not_null || relfilenode_changed || catalog.relfilenode == 0)
+                if !cat_col.has_missing
+                    && (relfilenode_changed
+                        || (cat_col.has_default && (cat_col.not_null || catalog.relfilenode == 0)))
                 {
                     bail!(PgError::new(format!(
-                        "column '{}' was added with a default that cannot be proven non-volatile via pg_attribute.atthasmissing (e.g. volatile or table-rewriting default, or partitioned table); manual resnapshot required",
+                        "column '{}' was added with a volatile or table-rewriting default (or inconsistent partition leaves) that cannot be proven via pg_attribute.atthasmissing; manual resnapshot required",
                         cat_col.name
                     )));
                 }

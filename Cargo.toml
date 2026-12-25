@@ -53,7 +53,8 @@ datasketches = { version = "0.7.1", default-features = false, features = [
   "bloom",
 ] }
 exn = "0.4.0-rc.1"
-goose-iceberg-catalog = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "27d1da7348f35a8bae694a3795b699ad1208000f", default-features = false }
+goose-iceberg-catalog = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9", default-features = false }
+goose-iceberg-spec = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9" }
 jiff = { version = "1", default-features = false, features = ["std"] }
 postberg-engine = { version = "0.1.0", path = "crates/postberg-engine" }
 postberg-iceberg = { version = "0.1.0", path = "crates/postberg-iceberg" }

@@ -242,3 +242,235 @@ fn smallint_writes_iceberg_compliant_int32_parquet_and_round_trips() {
         vec![PgValue::I64(3), PgValue::Null]
     );
 }
+
+#[test]
+fn binary_and_text_infinite_temporals_fail_closed() {
+    use postberg_pg::Datum;
+
+    let col = |oid: u32, name: &str| Column {
+        name: name.into(),
+        oid,
+        typmod: -1,
+        key: false,
+        id: 1,
+        attnum: 1,
+        initial_default: None,
+    };
+    let date_col = col(1082, "d");
+    for sentinel in [i32::MIN, i32::MAX] {
+        let err = date_col
+            .value(&Datum::Binary(sentinel.to_be_bytes().to_vec()))
+            .unwrap_err();
+        assert!(err.to_string().contains("infinite"), "{err}");
+    }
+    assert!(date_col.value(&Datum::Text("-infinity".into())).is_err());
+    assert!(date_col.value(&Datum::Text("infinity".into())).is_err());
+    // Finite dates including pre-2000 values still decode cleanly.
+    assert_eq!(
+        date_col
+            .value(&Datum::Binary((-10957_i32).to_be_bytes().to_vec()))
+            .unwrap(),
+        postberg_pg::PgValue::Date(0)
+    );
+
+    for oid in [1114_u32, 1184_u32] {
+        let ts_col = col(oid, "ts");
+        for sentinel in [i64::MIN, i64::MAX] {
+            let err = ts_col
+                .value(&Datum::Binary(sentinel.to_be_bytes().to_vec()))
+                .unwrap_err();
+            assert!(err.to_string().contains("infinite"), "{err}");
+        }
+        assert!(ts_col.value(&Datum::Text("-infinity".into())).is_err());
+        assert!(ts_col.value(&Datum::Text("infinity".into())).is_err());
+    }
+}
+
+#[test]
+fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely() {
+    use postberg_pg::ColumnDefault;
+    use postberg_pg::PgValue;
+    use postberg_pg::apply_partition_leaf_missing_values;
+
+    // 1. JSONB `'null'::jsonb` and quoted string `'"hello"'::jsonb` survive as non-NULL JSON text.
+    let current = Relation {
+        id: 500,
+        namespace: "public".into(),
+        name: "docs".into(),
+        identity: b'd',
+        columns: vec![Column {
+            name: "id".into(),
+            oid: 23,
+            typmod: -1,
+            key: true,
+            id: 1,
+            attnum: 1,
+            initial_default: None,
+        }],
+        attnum_field_ids: [(1, 1)].into_iter().collect(),
+        relfilenode: Some(500),
+    };
+    let wire = Relation {
+        id: 500,
+        namespace: "public".into(),
+        name: "docs".into(),
+        identity: b'd',
+        columns: vec![
+            current.columns[0].clone(),
+            Column {
+                name: "j_null".into(),
+                oid: 3802,
+                typmod: -1,
+                key: false,
+                id: 0,
+                attnum: 0,
+                initial_default: None,
+            },
+            Column {
+                name: "j_str".into(),
+                oid: 3802,
+                typmod: -1,
+                key: false,
+                id: 0,
+                attnum: 0,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: Default::default(),
+        relfilenode: None,
+    };
+    let json_cat = CatalogRelationInfo {
+        relid: 500,
+        relfilenode: 500,
+        identity: b'd',
+        columns: vec![
+            CatalogColumnInfo {
+                attnum: 1,
+                name: "id".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                not_null: true,
+                has_default: false,
+                has_missing: false,
+                missing_val_text: None,
+                xmin: 10,
+            },
+            CatalogColumnInfo {
+                attnum: 2,
+                name: "j_null".into(),
+                oid: 3802,
+                typmod: -1,
+                key: false,
+                not_null: false,
+                has_default: true,
+                has_missing: true,
+                // `(to_jsonb(a.attmissingval)->0)::text` returns `"null"` (not SQL NULL).
+                missing_val_text: Some("null".into()),
+                xmin: 11,
+            },
+            CatalogColumnInfo {
+                attnum: 3,
+                name: "j_str".into(),
+                oid: 3802,
+                typmod: -1,
+                key: false,
+                not_null: false,
+                has_default: true,
+                has_missing: true,
+                // `(to_jsonb(a.attmissingval)->0)::text` preserves JSON quotes.
+                missing_val_text: Some("\"hello\"".into()),
+                xmin: 11,
+            },
+        ],
+    };
+    let resolved = resolve_wire_relation(&wire, &current, &json_cat, Some(12)).unwrap();
+    assert_eq!(
+        resolved.columns[1].initial_default,
+        Some(ColumnDefault(PgValue::Text("null".into())))
+    );
+    assert_eq!(
+        resolved.columns[2].initial_default,
+        Some(ColumnDefault(PgValue::Text("\"hello\"".into())))
+    );
+
+    // 2. Ordinary table rewrite (`relfilenode_changed`) + `DROP DEFAULT` (`has_default = false`)
+    // MUST still fail closed on newly added columns lacking `atthasmissing`.
+    let rewrite_cat = CatalogRelationInfo {
+        relid: 500,
+        relfilenode: 501,
+        identity: b'd',
+        columns: vec![
+            json_cat.columns[0].clone(),
+            CatalogColumnInfo {
+                attnum: 2,
+                name: "j_null".into(),
+                oid: 3802,
+                typmod: -1,
+                key: false,
+                not_null: false,
+                has_default: false,
+                has_missing: false,
+                missing_val_text: None,
+                xmin: 11,
+            },
+        ],
+    };
+    let mut wire_one = wire.clone();
+    wire_one.columns.truncate(2);
+    assert!(resolve_wire_relation(&wire_one, &current, &rewrite_cat, Some(12)).is_err());
+    assert!(validate_live_catalog_against_relation(&current, &rewrite_cat).is_err());
+
+    // 3. Partitioned table `ADD COLUMN DEFAULT 'active'` + `DROP DEFAULT`: agreeing leaf
+    // `attmissingval` lifts the exact historical default; disagreeing leaves fail closed.
+    let mut part_current = current.clone();
+    part_current.relfilenode = Some(0);
+    let mut part_wire = wire_one.clone();
+    part_wire.columns[1].name = "status".into();
+    part_wire.columns[1].oid = 25;
+    let base_part_cat = CatalogRelationInfo {
+        relid: 500,
+        relfilenode: 0,
+        identity: b'd',
+        columns: vec![
+            json_cat.columns[0].clone(),
+            CatalogColumnInfo {
+                attnum: 2,
+                name: "status".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                not_null: false,
+                has_default: false, // DROP DEFAULT cleared parent's atthasdef
+                has_missing: false, // Parent never sets atthasmissing in PostgreSQL
+                missing_val_text: None,
+                xmin: 11,
+            },
+        ],
+    };
+    let mut agreeing = base_part_cat.clone();
+    apply_partition_leaf_missing_values(
+        &mut agreeing.columns,
+        &[
+            ("status".into(), true, Some("active".into())),
+            ("status".into(), true, Some("active".into())),
+        ],
+    );
+    let resolved_part =
+        resolve_wire_relation(&part_wire, &part_current, &agreeing, Some(12)).unwrap();
+    assert_eq!(
+        resolved_part.columns[1].initial_default,
+        Some(ColumnDefault(PgValue::Text("active".into())))
+    );
+
+    let mut disagreeing = base_part_cat;
+    apply_partition_leaf_missing_values(
+        &mut disagreeing.columns,
+        &[
+            ("status".into(), true, Some("active".into())),
+            ("status".into(), false, None),
+        ],
+    );
+    assert!(resolve_wire_relation(&part_wire, &part_current, &disagreeing, Some(12)).is_err());
+    assert!(validate_live_catalog_against_relation(&part_current, &disagreeing).is_err());
+}

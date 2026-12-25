@@ -36,6 +36,7 @@ bytes.workspace = true
 crc32fast = "1"
 exn.workspace = true
 goose-iceberg-catalog.workspace = true
+goose-iceberg-spec.workspace = true
 hex = "0.4"
 hmac = "0.13"
 jiff.workspace = true

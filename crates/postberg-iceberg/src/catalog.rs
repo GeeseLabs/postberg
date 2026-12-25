@@ -640,6 +640,9 @@ fn snapshot(store: &dyn Store, parent: u64, s: &State, op: &str, cache: bool) ->
     let mut snap = json!({"snapshot-id":s.id,"sequence-number":s.sequence,"timestamp-ms":timestamp,"schema-id":s.schema["schema-id"],"manifest-list":list,
         "summary":{"operation":op,"postberg.format-version":s.version.to_string(),"postberg.lsn":lsn(s.lsn),"postberg.schema_epoch":s.epoch.to_string(),"postberg.slot":s.slot,"postberg.relation":s.relation.to_string(),"postberg.reset_generation":s.reset_generation.to_string()}});
     snap["summary"]["postberg.manifest-list-sha256"] = json!(list_digest);
+    if let Some(summary) = snap["summary"].as_object_mut() {
+        crate::health::compute_physical_health(s).write_to_summary(summary);
+    }
     if !cache {
         snap["summary"]["postberg.staged-manifests"] = json!(
             serde_json::to_string(&paths)

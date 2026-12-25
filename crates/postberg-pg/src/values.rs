@@ -460,22 +460,39 @@ impl Column {
                     )),
                     1700 => V::Decimal(numeric(b, decimal_spec(self.typmod)?.1)?),
                     17 => V::Bytes(bytes.clone()),
-                    1082 => V::Date(
-                        i32::from_be_bytes(
+                    1082 => {
+                        let days = i32::from_be_bytes(
                             <[u8; 4]>::try_from(b)
                                 .or_raise(|| PgError::new("invalid binary date length"))?,
+                        );
+                        ensure!(
+                            days != i32::MIN && days != i32::MAX,
+                            PgError::new(
+                                "infinite PostgreSQL date is not representable in Iceberg"
+                            )
+                        );
+                        V::Date(
+                            days.checked_add(10957)
+                                .ok_or_raise(|| PgError::new("date overflow"))?,
                         )
-                        .checked_add(10957)
-                        .ok_or_raise(|| PgError::new("date overflow"))?,
-                    ),
-                    1114 | 1184 => V::Timestamp(
-                        i64::from_be_bytes(
+                    }
+                    1114 | 1184 => {
+                        let micros = i64::from_be_bytes(
                             <[u8; 8]>::try_from(b)
                                 .or_raise(|| PgError::new("invalid binary timestamp length"))?,
+                        );
+                        ensure!(
+                            micros != i64::MIN && micros != i64::MAX,
+                            PgError::new(
+                                "infinite PostgreSQL timestamp is not representable in Iceberg"
+                            )
+                        );
+                        V::Timestamp(
+                            micros
+                                .checked_add(UNIX_TO_PG)
+                                .ok_or_raise(|| PgError::new("timestamp overflow"))?,
                         )
-                        .checked_add(UNIX_TO_PG)
-                        .ok_or_raise(|| PgError::new("timestamp overflow"))?,
-                    ),
+                    }
                     2950 => V::Uuid(
                         <[u8; 16]>::try_from(b)
                             .or_raise(|| PgError::new("invalid binary uuid length"))?,

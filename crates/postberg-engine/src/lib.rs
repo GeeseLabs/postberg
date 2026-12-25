@@ -242,8 +242,14 @@ impl Coordinator {
             .into();
         drop(meta);
         drop(metadata);
-        let table_cp = cp.begin_initial_backfill(binding.clone(), start_wal_lsn)?;
-        c.bind(cp, binding)?;
+        let key = binding.key();
+        let _ = cp.begin_initial_backfill(binding.clone(), start_wal_lsn)?;
+        c.bind(cp.clone(), binding)?;
+        // Reload after `bind()` so crash recovery returns the reconciled partial-coverage cursor
+        // rather than the stale pre-reconciliation snapshot.
+        let table_cp = cp
+            .table(&key)
+            .ok_or_raise(|| EngineError::new("missing table checkpoint after bind"))?;
         Ok((c, table_cp))
     }
     fn initialize(
