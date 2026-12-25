@@ -623,7 +623,15 @@ pub(crate) fn historical(store: &dyn Store, meta: &Value, id: u64) -> Result<Opt
 fn lsn(n: u64) -> String {
     format!("{:X}/{:X}", n >> 32, n as u32)
 }
-fn snapshot(store: &dyn Store, parent: u64, s: &State, op: &str, cache: bool) -> Result<Value> {
+fn snapshot(
+    store: &dyn Store,
+    meta: &Value,
+    parent_snap: Option<&Value>,
+    parent: u64,
+    s: &State,
+    op: &str,
+    cache: bool,
+) -> Result<Value> {
     let path = format!("{}/metadata/{}.state.json", store.root(), Uuid::new_v4());
     if cache {
         store.put(
@@ -632,7 +640,8 @@ fn snapshot(store: &dyn Store, parent: u64, s: &State, op: &str, cache: bool) ->
                 .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?,
         )?;
     }
-    let (list, paths, list_digest) = manifest::write(store, s, parent)?;
+    let (list, paths, list_digest) =
+        manifest::write_with_parent(store, Some(meta), parent_snap, s, parent)?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .or_raise(|| IcebergError::new("invalid system time"))?
@@ -1604,7 +1613,22 @@ fn stage(
         );
         updates.push(json!({"action":"set-current-schema","schema-id":-1}));
     }
-    let snap = snapshot(store, expected, &resolved, operation, cache)?;
+    let parent_snap = (expected != 0)
+        .then(|| {
+            meta["snapshots"]
+                .as_array()
+                .and_then(|snaps| snaps.iter().find(|sn| sn["snapshot-id"] == expected))
+        })
+        .flatten();
+    let snap = snapshot(
+        store,
+        meta,
+        parent_snap,
+        expected,
+        &resolved,
+        operation,
+        cache,
+    )?;
     updates.push(json!({"action":"add-snapshot","snapshot":snap}));
     updates.push(
         json!({"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":s.id}),
