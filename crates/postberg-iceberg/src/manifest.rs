@@ -41,16 +41,22 @@ use crate::Store;
 
 const SHARD_FILE_LIMIT: u64 = 1024;
 const SHARD_BYTE_LIMIT: usize = 1 << 20;
+const TAIL_MANIFEST_LIMIT: usize = 8;
 const MAX_CACHED_LISTS: usize = 64;
 const MAX_CACHED_SHARDS: usize = 512;
 const MAX_CACHED_SHARD_BYTES: usize = 16 << 20;
 
-fn is_mature_header(h: &ManifestFile) -> bool {
+fn is_clean_live_header(h: &ManifestFile) -> bool {
     h.deleted_files_count == 0
         && h.deleted_rows_count == 0
         && h.partition_spec_id == 0
         && h.manifest_length > 0
         && h.manifest_length <= 16 << 20
+        && (h.existing_files_count > 0 || h.added_files_count > 0)
+}
+
+fn is_mature_header(h: &ManifestFile) -> bool {
+    is_clean_live_header(h)
         && (u64::from(h.existing_files_count).saturating_add(u64::from(h.added_files_count))
             >= SHARD_FILE_LIMIT
             || h.manifest_length >= SHARD_BYTE_LIMIT as u64)
@@ -355,10 +361,10 @@ impl<'a> RetentionCtx<'a> {
             }
         }
         let mut claimed: BTreeSet<(String, usize)> = BTreeSet::new();
-        let mut retained = Vec::new();
+        let mut intact = Vec::new();
         for h in parent_headers {
             if h.content != kind
-                || !is_mature_header(h)
+                || !is_clean_live_header(h)
                 || !crate::owned_path(self.store.root(), &h.manifest_path)
                 || h.sequence_number >= s.sequence
                 || h.min_sequence_number > h.sequence_number
@@ -409,10 +415,51 @@ impl<'a> RetentionCtx<'a> {
             });
             if all_match {
                 claimed.extend(local);
-                retained.push((h, shard));
+                intact.push((h, shard, is_mature_header(h)));
             }
         }
-        retained
+        let has_actual_removed = if deletes {
+            s.removed
+                .iter()
+                .filter_map(|f| f.delete.as_ref())
+                .any(|d| !live_deletes.contains_key(&(d.path.as_str(), d.offset)))
+        } else {
+            s.removed
+                .iter()
+                .any(|f| !live_data.contains_key(f.path.as_str()))
+        };
+        let mut unclaimed_added = 0usize;
+        let mut has_unclaimed_non_added = false;
+        if deletes {
+            for (&(path, offset), &(_, d)) in &live_deletes {
+                if !claimed.contains(&(path.to_owned(), offset)) {
+                    if d.snapshot == s.id {
+                        unclaimed_added += 1;
+                    } else {
+                        has_unclaimed_non_added = true;
+                    }
+                }
+            }
+        } else {
+            for (&path, &(_id, f)) in &live_data {
+                if !claimed.contains(&(path.to_owned(), 0)) {
+                    if f.snapshot == s.id {
+                        unclaimed_added += 1;
+                    } else {
+                        has_unclaimed_non_added = true;
+                    }
+                }
+            }
+        }
+        let small_tail = intact.iter().filter(|(_, _, mature)| !*mature).count();
+        let retain_small_tail = !has_actual_removed
+            && !has_unclaimed_non_added
+            && (unclaimed_added == 0 || small_tail < TAIL_MANIFEST_LIMIT);
+        intact
+            .into_iter()
+            .filter(|(_, _, mature)| retain_small_tail || *mature)
+            .map(|(h, shard, _)| (h, shard))
+            .collect()
     }
 }
 
@@ -752,7 +799,7 @@ pub fn write_with_parent(
                 data.len() <= 16 << 20,
                 IcebergError::new("oversized manifest shard")
             );
-            if !ctx.table_uuid.is_empty() && is_mature_header(&header) {
+            if !ctx.table_uuid.is_empty() && is_clean_live_header(&header) {
                 pending_shards.push((
                     shard_key(ctx.table_uuid, &header),
                     Arc::new(CachedShard {

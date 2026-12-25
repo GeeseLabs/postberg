@@ -953,10 +953,21 @@ pub(crate) fn apply_catalog_updates(
                     next_last >= prev_last,
                     IcebergError::new("last-column-id regression")
                 );
-                meta["schemas"]
+                let schemas = meta["schemas"]
                     .as_array_mut()
-                    .ok_or_raise(|| IcebergError::new("missing schemas"))?
-                    .push(u["schema"].clone());
+                    .ok_or_raise(|| IcebergError::new("missing schemas"))?;
+                let next_schema_id = u["schema"]["schema-id"]
+                    .as_u64()
+                    .ok_or_raise(|| IcebergError::new("missing schema-id"))?;
+                let prev_max_schema_id = schemas
+                    .iter()
+                    .filter_map(|schema| schema["schema-id"].as_u64())
+                    .max();
+                ensure!(
+                    prev_max_schema_id.is_none_or(|max| next_schema_id > max),
+                    IcebergError::new("non-monotonic schema-id")
+                );
+                schemas.push(u["schema"].clone());
                 meta["last-column-id"] = json!(next_last);
             }
             Some("set-properties") => {
@@ -1521,6 +1532,27 @@ pub fn commit_request(
 ) -> Result<Value> {
     stage(store, meta, expected, s, operation, false)
 }
+fn max_schema_field_id(node: &Value) -> u64 {
+    match node {
+        Value::Object(map) => {
+            let mut max_id = 0u64;
+            for key in ["id", "element-id", "key-id", "value-id"] {
+                if let Some(id) = map.get(key).and_then(Value::as_u64) {
+                    max_id = max_id.max(id);
+                }
+            }
+            for child in ["fields", "type", "element", "key", "value"] {
+                if let Some(v) = map.get(child) {
+                    max_id = max_id.max(max_schema_field_id(v));
+                }
+            }
+            max_id
+        }
+        Value::Array(items) => items.iter().map(max_schema_field_id).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn stage(
     store: &dyn Store,
     meta: &Value,
@@ -1553,12 +1585,17 @@ fn stage(
             && meta["last-sequence-number"].as_u64() == s.sequence.checked_sub(1),
         IcebergError::new("catalog lineage or partition mismatch")
     );
-    // REST catalogs can reuse an earlier schema after DROP COLUMN. The
-    // local epoch keeps increasing independently of the catalog schema ID.
+    // Never reuse an earlier schema ID after DROP COLUMN: Iceberg v2/v3 writer
+    // validation requires every new schema ID to remain strictly monotonic and
+    // >= every dropped field's introduction schema ID. Keep the current schema
+    // ID only when the active schema itself is unchanged.
     let schemas = meta["schemas"]
         .as_array()
         .ok_or_raise(|| IcebergError::new("missing schemas"))?;
-    let existing = schemas.iter().find(|schema| {
+    let current_schema = schemas
+        .iter()
+        .find(|schema| schema["schema-id"] == meta["current-schema-id"]);
+    let unchanged = current_schema.is_some_and(|schema| {
         schema["fields"] == s.schema["fields"]
             && schema["identifier-field-ids"] == s.schema["identifier-field-ids"]
     });
@@ -1595,21 +1632,29 @@ fn stage(
         );
     }
     let mut updates = vec![];
-    if let Some(schema) = existing {
-        resolved.schema["schema-id"] = schema["schema-id"].clone();
-        if meta["current-schema-id"] != schema["schema-id"] {
-            updates.push(json!({"action":"set-current-schema","schema-id":schema["schema-id"]}));
-        }
+    if unchanged {
+        resolved.schema["schema-id"] = meta["current-schema-id"].clone();
     } else {
         let next = schemas
             .iter()
             .filter_map(|schema| schema["schema-id"].as_u64())
             .max()
             .ok_or_raise(|| IcebergError::new("missing schema ID"))?
-            + 1;
+            .checked_add(1)
+            .ok_or_raise(|| IcebergError::new("schema ID overflow"))?;
+        let prev_last = meta["last-column-id"]
+            .as_u64()
+            .ok_or_raise(|| IcebergError::new("missing last-column-id"))?;
+        let state_last = u64::try_from(s.last_column)
+            .or_raise(|| IcebergError::new("invalid last-column-id"))?;
+        let next_last = prev_last
+            .max(state_last)
+            .max(max_schema_field_id(&resolved.schema));
+        resolved.last_column =
+            i32::try_from(next_last).or_raise(|| IcebergError::new("last-column-id overflow"))?;
         resolved.schema["schema-id"] = json!(next);
         updates.push(
-            json!({"action":"add-schema","schema":resolved.schema,"last-column-id":s.last_column}),
+            json!({"action":"add-schema","schema":resolved.schema,"last-column-id":next_last}),
         );
         updates.push(json!({"action":"set-current-schema","schema-id":-1}));
     }
