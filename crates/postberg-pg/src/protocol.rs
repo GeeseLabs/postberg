@@ -70,6 +70,50 @@ pub struct Relation {
     pub attnum_field_ids: BTreeMap<i16, i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relfilenode: Option<u32>,
+    /// Authoritative PostgreSQL primary-key column order (`pg_index.indkey[0:indnkeyatts-1]`).
+    /// Empty only on raw wire descriptors or legacy checkpoints before PK ordering was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pk_attnums: Vec<i16>,
+}
+
+impl Relation {
+    /// Return primary-key indices into [`Self::columns`] in authoritative PostgreSQL
+    /// primary-key index order (`pk_attnums` when populated, else `key == true` column order).
+    /// Fails closed if `pk_attnums` is malformed or disagrees with `Column::key`.
+    pub fn pk_column_indices(&self) -> Result<Vec<usize>> {
+        if self.pk_attnums.is_empty() {
+            let indices: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.key.then_some(i))
+                .collect();
+            ensure!(!indices.is_empty(), PgError::new("primary key required"));
+            return Ok(indices);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut indices = Vec::with_capacity(self.pk_attnums.len());
+        for &att in &self.pk_attnums {
+            ensure!(
+                att > 0 && seen.insert(att),
+                PgError::new(format!("invalid or duplicate PK attnum {att}"))
+            );
+            let idx = self
+                .columns
+                .iter()
+                .position(|c| c.attnum == att && c.key)
+                .ok_or_raise(|| {
+                    PgError::new(format!("PK attnum {att} missing or not marked key"))
+                })?;
+            indices.push(idx);
+        }
+        let key_count = self.columns.iter().filter(|c| c.key).count();
+        ensure!(
+            indices.len() == key_count,
+            PgError::new("pk_attnums disagrees with key columns")
+        );
+        Ok(indices)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Datum {
@@ -226,6 +270,7 @@ pub fn decode(bytes: &[u8], streaming: bool) -> Result<Frame> {
                 columns: vec![],
                 attnum_field_ids: BTreeMap::new(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             };
             for i in 0..r.short()? {
                 rel.columns.push(Column {

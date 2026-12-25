@@ -106,6 +106,7 @@ fn partitioned_add_column_with_default_fails_closed_without_atthasmissing() {
         attnum_field_ids: [(1, 1)].into_iter().collect(),
         // Partitioned roots report relfilenode = 0 (COALESCE(pg_relation_filenode, 0)).
         relfilenode: Some(0),
+        pk_attnums: Vec::new(),
     };
     let wire = Relation {
         id: 2000,
@@ -134,6 +135,7 @@ fn partitioned_add_column_with_default_fails_closed_without_atthasmissing() {
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     // Partitioned parent never sets atthasmissing on ADD COLUMN ... DEFAULT 'active'.
     let catalog_with_default = CatalogRelationInfo {
@@ -166,6 +168,7 @@ fn partitioned_add_column_with_default_fails_closed_without_atthasmissing() {
                 xmin: 101,
             },
         ],
+        pk_attnums: Vec::new(),
     };
     assert!(
         resolve_wire_relation(&wire, &current, &catalog_with_default, Some(102)).is_err(),
@@ -217,6 +220,7 @@ fn smallint_writes_iceberg_compliant_int32_parquet_and_round_trips() {
         ],
         attnum_field_ids: [(1, 1), (2, 2)].into_iter().collect(),
         relfilenode: Some(3000),
+        pk_attnums: Vec::new(),
     };
     assert_eq!(rel.columns[1].iceberg_type().unwrap(), "int");
     assert_eq!(rel.columns[1].data_type().unwrap(), DataType::Int32);
@@ -309,6 +313,7 @@ fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely()
         }],
         attnum_field_ids: [(1, 1)].into_iter().collect(),
         relfilenode: Some(500),
+        pk_attnums: Vec::new(),
     };
     let wire = Relation {
         id: 500,
@@ -338,6 +343,7 @@ fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely()
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let json_cat = CatalogRelationInfo {
         relid: 500,
@@ -383,6 +389,7 @@ fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely()
                 xmin: 11,
             },
         ],
+        pk_attnums: Vec::new(),
     };
     let resolved = resolve_wire_relation(&wire, &current, &json_cat, Some(12)).unwrap();
     assert_eq!(
@@ -415,6 +422,7 @@ fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely()
                 xmin: 11,
             },
         ],
+        pk_attnums: Vec::new(),
     };
     let mut wire_one = wire.clone();
     wire_one.columns.truncate(2);
@@ -447,6 +455,7 @@ fn json_defaults_partition_leaves_and_table_rewrite_drop_default_behave_safely()
                 xmin: 11,
             },
         ],
+        pk_attnums: Vec::new(),
     };
     let mut agreeing = base_part_cat.clone();
     apply_partition_leaf_missing_values(

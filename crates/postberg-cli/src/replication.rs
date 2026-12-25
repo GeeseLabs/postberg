@@ -1783,6 +1783,7 @@ mod tests {
                 }],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             }),
             "slot",
             3,
@@ -2294,6 +2295,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         }
     }
     // These fixtures share the production credit pool. Run the jumbo rows
@@ -2647,6 +2649,7 @@ mod tests {
             }],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let cat = Arc::new(LocalFsCatalog::new(dir.path().join("items"))?);
         let cp = checkpoint(dir.path())?;
@@ -5323,6 +5326,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let mut c = Coordinator::open(
             cat.clone(),
@@ -5817,6 +5821,7 @@ mod tests {
                 }],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             }),
             "slot",
             3,
@@ -6195,6 +6200,7 @@ mod tests {
             ],
             attnum_field_ids: BTreeMap::new(),
             relfilenode: Some(500),
+            pk_attnums: Vec::new(),
         };
         let binding = postberg_engine::checkpoint::Binding {
             source_relation_incarnation: postberg_engine::checkpoint::SourceRelationIncarnation {

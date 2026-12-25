@@ -873,6 +873,7 @@ fn streaming_initial_bootstrap_scales_past_old_256_mib_index_and_128_mib_copy_ca
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut c = Coordinator::open(catalog.clone(), index.clone(), Some(rel), "slot", 3)?;
     c.configure_spill(&spool, 4 << 20)?;
@@ -953,6 +954,7 @@ fn bootstrap_rejects_oversized_pk_cross_chunk_duplicates_and_enforces_spool_quot
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut c1 = Coordinator::open(cat1.clone(), idx1, Some(text_rel.clone()), "slot", 3)?;
     {
@@ -1023,6 +1025,7 @@ fn bootstrap_rejects_oversized_pk_cross_chunk_duplicates_and_enforces_spool_quot
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut c3 = Coordinator::open(cat3.clone(), idx3, Some(int_rel), "slot", 3)?;
     c3.configure_spill(&spool3, 4 << 20)?;

@@ -70,6 +70,7 @@ fn initial_relation() -> Relation {
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: Some(9001),
+        pk_attnums: Vec::new(),
     }
 }
 
@@ -223,6 +224,7 @@ fn full_online_ddl_lifecycle_compaction_toast_and_cold_recovery() -> TestResult<
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: Some(9002),
+        pk_attnums: Vec::new(),
     };
     c.apply(Event::Relation(rel2))?;
     assert_eq!(c.state().epoch, 2);
@@ -380,6 +382,7 @@ fn intra_transaction_dml_then_ddl_then_dml_projects_atomically() -> TestResult<(
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: Some(100),
+        pk_attnums: Vec::new(),
     };
     let mut c = Coordinator::open(cat, idx, Some(init), "slot", 3)?;
 
@@ -399,6 +402,7 @@ fn intra_transaction_dml_then_ddl_then_dml_projects_atomically() -> TestResult<(
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: Some(101),
+        pk_attnums: Vec::new(),
     };
     c.evolve(evolved)?;
 
@@ -437,6 +441,7 @@ fn fail_closed_on_pk_changes_narrowing_resurrected_attnum_and_v2_defaults() -> T
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: Some(10),
+        pk_attnums: Vec::new(),
     };
     let mut c = Coordinator::open(cat, idx, Some(init), "slot", 3)?;
     c.insert(vec![
@@ -518,6 +523,7 @@ fn fail_closed_on_pk_changes_narrowing_resurrected_attnum_and_v2_defaults() -> T
             columns: vec![col(1, "id", 20, -1, true, None)],
             attnum_field_ids: BTreeMap::new(),
             relfilenode: Some(20),
+            pk_attnums: Vec::new(),
         }),
         "slot",
         2,

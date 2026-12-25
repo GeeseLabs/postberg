@@ -225,6 +225,7 @@ fn source_equivalence_excludes_include_columns_and_ignores_ri_full_wire_bitmap()
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     // Canonical PK preserves exact index key order (id=1, tenant_id=0) and excludes INCLUDE column
     // amount.

@@ -369,6 +369,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
         ],
         attnum_field_ids: BTreeMap::from([(1, 1), (2, 2)]),
         relfilenode: Some(5000),
+        pk_attnums: Vec::new(),
     };
 
     // Constant default (atthasmissing=true) resolves cleanly; extra ahead-of-stream column in PG is
@@ -409,6 +410,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let catalog = CatalogRelationInfo {
         relid: 1000,
@@ -464,6 +466,7 @@ fn resolve_wire_relation_and_startup_validation_enforce_attnum_and_volatile_defa
                 xmin: 102,
             },
         ],
+        pk_attnums: Vec::new(),
     };
     let resolved = resolve_wire_relation(&wire, &current, &catalog, Some(101))?;
     assert_eq!(resolved.columns[2].attnum, 3);
@@ -534,6 +537,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         ],
         attnum_field_ids: BTreeMap::from([(1, 1), (2, 2)]),
         relfilenode: Some(5000),
+        pk_attnums: Vec::new(),
     };
 
     // L1 (xid 100) added column `c1` (text) and L1 DML (xid 101) emitted this wire relation.
@@ -573,6 +577,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
 
     let base_cols = vec![
@@ -608,6 +613,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         relfilenode: 5000,
         identity: b'd',
         columns: base_cols.clone(),
+        pk_attnums: Vec::new(),
     };
     renamed_cat.columns.push(CatalogColumnInfo {
         attnum: 3,
@@ -633,6 +639,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         relfilenode: 5000,
         identity: b'd',
         columns: base_cols.clone(),
+        pk_attnums: Vec::new(),
     };
     let err = resolve_wire_relation(&wire_l1, &current, &dropped_cat, Some(101)).unwrap_err();
     assert!(
@@ -647,6 +654,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         relfilenode: 5000,
         identity: b'd',
         columns: base_cols.clone(),
+        pk_attnums: Vec::new(),
     };
     drop_readd_cat.columns.push(CatalogColumnInfo {
         attnum: 4,
@@ -672,6 +680,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         relfilenode: 5000,
         identity: b'd',
         columns: base_cols.clone(),
+        pk_attnums: Vec::new(),
     };
     retyped_cat.columns[1].oid = 20;
     retyped_cat.columns.push(CatalogColumnInfo {
@@ -701,6 +710,7 @@ fn resolve_wire_relation_fences_lagged_concurrent_ddl_via_xmin_and_type() -> Res
         relfilenode: 5000,
         identity: b'd',
         columns: base_cols.clone(),
+        pk_attnums: Vec::new(),
     };
     back_to_back_cat.columns.push(CatalogColumnInfo {
         attnum: 3,

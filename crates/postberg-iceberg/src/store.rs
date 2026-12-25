@@ -599,6 +599,7 @@ pub struct S3Store {
     client: Client,
     aimd: Arc<S3AimdLimiter>,
     default_pool: PermitPool,
+    refresh_uses_aimd: bool,
     root: String,
 }
 
@@ -691,6 +692,7 @@ impl S3Store {
                 .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?,
             aimd: Arc::new(S3AimdLimiter::default()),
             default_pool: PermitPool::DataPut,
+            refresh_uses_aimd: false,
             root,
         })
     }
@@ -698,6 +700,15 @@ impl S3Store {
     /// Attach a shared [`S3AimdLimiter`] to this store.
     pub fn with_aimd(mut self, aimd: Arc<S3AimdLimiter>) -> Self {
         self.aimd = aimd;
+        self
+    }
+
+    /// Mark that the credential-refresh closure already runs under the same
+    /// [`S3AimdLimiter`] `PermitPool::Control` budget so [`Self::session`] does
+    /// not reentrantly acquire a second outer `Control` permit and self-deadlock
+    /// when `control_initial_limit == 1` or under concurrent STS refreshes.
+    pub(crate) fn with_aimd_managed_refresh(mut self) -> Self {
+        self.refresh_uses_aimd = true;
         self
     }
 
@@ -738,19 +749,24 @@ impl S3Store {
         let mut current = self.session.lock().unwrap();
         if current.credentials.expiring() || rejected.is_some_and(|old| Arc::ptr_eq(old, &current))
         {
-            let permit = self.aimd.acquire_with_deadline(
-                PermitPool::Control,
-                RequestSemantics::Idempotent,
-                deadline,
-            )?;
-            match (self.refresh)() {
-                Ok(refreshed) => {
-                    permit.record_success();
-                    *current = Arc::new(refreshed);
-                }
-                Err(err) => {
-                    permit.release();
-                    return Err(err);
+            if self.refresh_uses_aimd {
+                let refreshed = (self.refresh)()?;
+                *current = Arc::new(refreshed);
+            } else {
+                let permit = self.aimd.acquire_with_deadline(
+                    PermitPool::Control,
+                    RequestSemantics::Idempotent,
+                    deadline,
+                )?;
+                match (self.refresh)() {
+                    Ok(refreshed) => {
+                        permit.record_success();
+                        *current = Arc::new(refreshed);
+                    }
+                    Err(err) => {
+                        permit.release();
+                        return Err(err);
+                    }
                 }
             }
         }

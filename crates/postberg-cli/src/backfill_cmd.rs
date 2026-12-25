@@ -730,7 +730,56 @@ fn relation_from_preflight(source: &Source, table: &str, info: &LiveTablePreflig
             .collect(),
         attnum_field_ids: std::collections::BTreeMap::new(),
         relfilenode: None,
+        pk_attnums: info.validated.pk_attnums.clone(),
     }
+}
+
+/// Fail closed when resuming an interrupted `Building` backfill if the live
+/// PostgreSQL table definition or primary-key index order diverged from the
+/// persisted Iceberg snapshot relation (for example `PRIMARY KEY (b, a)` changed
+/// to `(a, b)`, or resuming a pre-`pk_attnums` legacy reverse-attnum table).
+fn validate_resumed_backfill_relation(persisted: &Relation, live: &Relation) -> Result<()> {
+    ensure!(
+        persisted.id == live.id
+            && persisted.namespace == live.namespace
+            && persisted.name == live.name,
+        CliError::new(format!(
+            "resumed backfill source table {}.{} changed identity; resnapshot required",
+            live.namespace, live.name
+        ))
+    );
+    let persisted_pk = persisted.pk_column_indices().map_err(from_exn)?;
+    let live_pk = live.pk_column_indices().map_err(from_exn)?;
+    fn pk_sig<'a>(rel: &'a Relation, indices: &[usize]) -> Vec<(i16, &'a str, u32, i32)> {
+        indices
+            .iter()
+            .map(|&i| {
+                let c = &rel.columns[i];
+                (c.attnum, c.name.as_str(), c.oid, c.typmod)
+            })
+            .collect()
+    }
+    ensure!(
+        pk_sig(persisted, &persisted_pk) == pk_sig(live, &live_pk),
+        CliError::new(format!(
+            "resumed backfill primary key definition or key order changed for {}.{}; resnapshot required",
+            live.namespace, live.name
+        ))
+    );
+    fn col_sig(rel: &Relation) -> Vec<(i16, &str, u32, i32, bool)> {
+        rel.columns
+            .iter()
+            .map(|c| (c.attnum, c.name.as_str(), c.oid, c.typmod, c.key))
+            .collect()
+    }
+    ensure!(
+        col_sig(persisted) == col_sig(live),
+        CliError::new(format!(
+            "resumed backfill schema changed for {}.{}; resnapshot required",
+            live.namespace, live.name
+        ))
+    );
+    Ok(())
 }
 
 /// Build a full-width tuple containing only the decoded primary-key columns
@@ -1268,6 +1317,9 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             Some((spill_pool.clone(), config.spool_threshold())),
         )
         .map_err(from_exn)?;
+        if coordinator.state().id != 0 {
+            validate_resumed_backfill_relation(coordinator.relation(), &rel)?;
+        }
         prepared.push((table, info, rel, coordinator, initial_table_cp));
     }
 
@@ -1613,6 +1665,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let store = Arc::new(MemoryStore::default());
         let slot = test_slot(&[("bf_tbl", 42)]);
@@ -1814,6 +1867,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let store = Arc::new(MemoryStore::default());
         let initial_slot = test_slot(&[("seed_t0", 1)]);
@@ -1906,6 +1960,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let bf_binding = Binding {
             source_relation_incarnation: SourceRelationIncarnation {
@@ -2101,6 +2156,7 @@ mod tests {
                 }],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             };
             let binding = Binding {
                 source_relation_incarnation: SourceRelationIncarnation {
@@ -2222,6 +2278,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         // Pre-initialize empty Iceberg table metadata on LocalFsCatalog so our HTTP mock
         // serves real Iceberg v3 metadata and delegates POST commits to LocalFsCatalog.
@@ -2379,6 +2436,7 @@ mod tests {
                 ],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             };
             let binding = Binding {
                 source_relation_incarnation: SourceRelationIncarnation {
@@ -2545,6 +2603,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let rel_a = make_rel(10, "t_a");
         let rel_b = make_rel(20, "t_b");
@@ -2975,6 +3034,7 @@ mod tests {
             ],
             attnum_field_ids: BTreeMap::new(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let pk_specs = vec![PkColumnSpec {
             name: "id".into(),
@@ -3063,5 +3123,61 @@ mod tests {
             .expect_err("incompatible Event::Relation must fail backfill via SchemaBarrier");
         assert!(err.to_string().contains("incompatible DDL"), "{err}");
         Ok(())
+    }
+
+    #[test]
+    fn resumed_backfill_rejects_pk_reorder_and_legacy_reverse_pk() {
+        let make_rel = |pk_attnums: Vec<i16>| Relation {
+            id: 42,
+            namespace: "public".into(),
+            name: "orders".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "a".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    id: 2,
+                    name: "b".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: BTreeMap::new(),
+            relfilenode: None,
+            pk_attnums,
+        };
+
+        let persisted_rev = make_rel(vec![2, 1]);
+        let live_rev = make_rel(vec![2, 1]);
+        validate_resumed_backfill_relation(&persisted_rev, &live_rev).unwrap();
+
+        // PK reordered from (b, a) -> (a, b) during interrupted backfill must fail closed.
+        let live_fwd = make_rel(vec![1, 2]);
+        let err_reorder = validate_resumed_backfill_relation(&persisted_rev, &live_fwd)
+            .expect_err("PK reorder during resumed backfill must fail closed");
+        assert!(
+            err_reorder.to_string().contains("primary key"),
+            "{err_reorder}"
+        );
+
+        // Pre-PR#20 legacy relation (`pk_attnums = []`, decoded in attnum order [a, b]) resumed
+        // against a live reverse-attnum PK (b, a) must fail closed.
+        let legacy_empty = make_rel(vec![]);
+        let err_legacy = validate_resumed_backfill_relation(&legacy_empty, &live_rev)
+            .expect_err("legacy empty pk_attnums resumed against reverse PK must fail closed");
+        assert!(
+            err_legacy.to_string().contains("primary key"),
+            "{err_legacy}"
+        );
     }
 }

@@ -65,36 +65,45 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
                     old.columns.iter().any(|o| o.key && o.name == c.name)
                 };
             }
+            if rel.pk_attnums.is_empty() && !old.pk_attnums.is_empty() {
+                rel.pk_attnums = old.pk_attnums.clone();
+            }
         }
+        let old_pk_idx = old.pk_column_indices().map_err(from_exn)?;
+        let new_pk_idx = rel.pk_column_indices().map_err(from_exn)?;
         if use_attnum {
-            let old_keys: Vec<(i16, u32, i32)> = old
-                .columns
+            let old_keys: Vec<(i16, u32, i32)> = old_pk_idx
                 .iter()
-                .filter(|c| c.key)
-                .map(|c| (c.attnum, c.oid, c.typmod))
+                .map(|&i| {
+                    let c = &old.columns[i];
+                    (c.attnum, c.oid, c.typmod)
+                })
                 .collect();
-            let new_keys: Vec<(i16, u32, i32)> = rel
-                .columns
+            let new_keys: Vec<(i16, u32, i32)> = new_pk_idx
                 .iter()
-                .filter(|c| c.key)
-                .map(|c| (c.attnum, c.oid, c.typmod))
+                .map(|&i| {
+                    let c = &rel.columns[i];
+                    (c.attnum, c.oid, c.typmod)
+                })
                 .collect();
             ensure!(
                 old_keys == new_keys,
                 EngineError::new("primary key change requires resnapshot")
             );
         } else {
-            let old_keys: Vec<(&str, u32, i32)> = old
-                .columns
+            let old_keys: Vec<(&str, u32, i32)> = old_pk_idx
                 .iter()
-                .filter(|c| c.key)
-                .map(|c| (c.name.as_str(), c.oid, c.typmod))
+                .map(|&i| {
+                    let c = &old.columns[i];
+                    (c.name.as_str(), c.oid, c.typmod)
+                })
                 .collect();
-            let new_keys: Vec<(&str, u32, i32)> = rel
-                .columns
+            let new_keys: Vec<(&str, u32, i32)> = new_pk_idx
                 .iter()
-                .filter(|c| c.key)
-                .map(|c| (c.name.as_str(), c.oid, c.typmod))
+                .map(|&i| {
+                    let c = &rel.columns[i];
+                    (c.name.as_str(), c.oid, c.typmod)
+                })
                 .collect();
             ensure!(
                 old_keys == new_keys,
@@ -200,6 +209,7 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
         rel.columns.iter().any(|c| c.key),
         EngineError::new("primary key required")
     );
+    let _ = rel.pk_column_indices().map_err(from_exn)?;
     let mut seen_names = BTreeSet::new();
     let mut fields = vec![];
     let mut keys = vec![];

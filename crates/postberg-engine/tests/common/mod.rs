@@ -45,6 +45,7 @@ pub fn relation() -> Relation {
             .collect(),
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     }
 }
 pub fn text(s: &str) -> V {

@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use bytes::Bytes;
 use exn::OptionExt;
@@ -30,15 +31,20 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::AimdError;
 use crate::AwsCredentials;
 use crate::AwsOptions;
 use crate::IcebergCatalog;
 use crate::IcebergError;
+use crate::PermitPool;
+use crate::RequestSemantics;
 use crate::Result;
+use crate::S3AimdLimiter;
 use crate::S3Session;
 use crate::S3Store;
 use crate::State;
 use crate::Store;
+use crate::aimd::parse_retry_after;
 use crate::aws::encode;
 use crate::aws::sign;
 use crate::catalog::current;
@@ -96,8 +102,12 @@ fn parse_arn(arn: &str) -> Result<BucketArn<'_>> {
     })
 }
 
+const S3_TABLES_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const S3_TABLES_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct SignedClient {
     http: Client,
+    aimd: Arc<S3AimdLimiter>,
     region: String,
     service: String,
     options: AwsOptions,
@@ -113,19 +123,130 @@ impl SignedClient {
         Ok(credentials.clone())
     }
 
-    fn send(&self, builder: RequestBuilder) -> Result<Response> {
-        let mut request = builder
-            .build()
-            .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?;
-        sign(
-            &mut request,
-            &self.credentials()?,
-            &self.region,
-            &self.service,
-        )?;
-        self.http
-            .execute(request)
-            .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))
+    fn send(
+        &self,
+        mut build: impl FnMut() -> RequestBuilder,
+        semantics: RequestSemantics,
+    ) -> Result<Response> {
+        let pool = PermitPool::Control;
+        let deadline = self.aimd.deadline();
+        let mut attempt = 0usize;
+        loop {
+            let permit = self.aimd.acquire_with_deadline(pool, semantics, deadline)?;
+            let remaining = self.aimd.remaining(deadline);
+            if remaining.is_zero() {
+                permit.record_timeout();
+                return Err(crate::error::failure(AimdError::DeadlineExceeded {
+                    pool,
+                    semantics,
+                    detail: "S3 Tables REST request deadline exceeded before send".into(),
+                }));
+            }
+            let mut request = build()
+                .timeout(remaining.min(S3_TABLES_REQUEST_TIMEOUT))
+                .build()
+                .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?;
+            sign(
+                &mut request,
+                &self.credentials()?,
+                &self.region,
+                &self.service,
+            )?;
+            let response = match self.http.execute(request) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if err.is_timeout() || self.aimd.remaining(deadline).is_zero() {
+                        permit.record_timeout();
+                        return Err(crate::error::transport_failure(
+                            AimdError::DeadlineExceeded {
+                                pool,
+                                semantics,
+                                detail: format!("S3 Tables REST timeout: {err}"),
+                            },
+                            err,
+                        ));
+                    }
+                    permit.release();
+                    if semantics == RequestSemantics::Idempotent
+                        && attempt < self.aimd.config().max_idempotent_retries
+                    {
+                        let backoff = self.aimd.backoff_duration(attempt, None);
+                        let left = self.aimd.remaining(deadline);
+                        if left.is_zero() || backoff >= left {
+                            self.aimd.record_timeout_counter(pool);
+                            return Err(crate::error::transport_failure(
+                                AimdError::DeadlineExceeded {
+                                    pool,
+                                    semantics,
+                                    detail: format!("S3 Tables REST retry timeout: {err}"),
+                                },
+                                err,
+                            ));
+                        }
+                        if !self.aimd.sleep_backoff(backoff) {
+                            return Err(crate::error::failure(err));
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    if semantics == RequestSemantics::Idempotent {
+                        return Err(crate::error::failure(err));
+                    }
+                    return Err(crate::error::transport_failure(
+                        AimdError::UnknownOutcome {
+                            pool,
+                            status: None,
+                            detail: format!("S3 Tables REST transport error: {err}"),
+                        },
+                        err,
+                    ));
+                }
+            };
+            let code = response.status().as_u16();
+            if S3AimdLimiter::is_throttle_status(code) {
+                let retry_after = parse_retry_after(&response);
+                drop(response);
+                let backoff = permit.record_throttle(attempt, retry_after);
+                if semantics == RequestSemantics::UnknownOutcome {
+                    return Err(crate::error::failure(AimdError::UnknownOutcome {
+                        pool,
+                        status: Some(code),
+                        detail: format!("S3 Tables REST throttled with HTTP {code}"),
+                    }));
+                }
+                if attempt >= self.aimd.config().max_idempotent_retries {
+                    return Err(crate::error::failure(AimdError::Throttled {
+                        pool,
+                        semantics,
+                        status: code,
+                    }));
+                }
+                let left = self.aimd.remaining(deadline);
+                if left.is_zero() || backoff >= left {
+                    self.aimd.record_timeout_counter(pool);
+                    return Err(crate::error::failure(AimdError::DeadlineExceeded {
+                        pool,
+                        semantics,
+                        detail: format!("S3 Tables REST backoff exceeded deadline (HTTP {code})"),
+                    }));
+                }
+                if !self.aimd.sleep_backoff(backoff) {
+                    return Err(crate::error::failure(AimdError::Throttled {
+                        pool,
+                        semantics,
+                        status: code,
+                    }));
+                }
+                attempt += 1;
+                continue;
+            }
+            if matches!(code, 200 | 404 | 409) {
+                permit.record_success();
+            } else {
+                permit.release();
+            }
+            return Ok(response);
+        }
     }
 }
 
@@ -166,9 +287,11 @@ impl Table {
     }
 
     fn get(&self) -> Result<Option<Value>> {
-        let response = self
-            .client
-            .send(delegated(self.client.http.get(self.url())))?;
+        let url = self.url();
+        let response = self.client.send(
+            || delegated(self.client.http.get(&url)),
+            RequestSemantics::Idempotent,
+        )?;
         if response.status() == 404 {
             return Ok(None);
         }
@@ -181,12 +304,11 @@ impl Table {
     }
 
     fn create(&self, initial: &State) -> Result<Value> {
-        let request = self
-            .client
-            .http
-            .post(&self.base)
-            .json(&s3_tables_create_table_payload(&self.name, initial));
-        let response = self.client.send(delegated(request))?;
+        let payload = s3_tables_create_table_payload(&self.name, initial);
+        let response = self.client.send(
+            || delegated(self.client.http.post(&self.base).json(&payload)),
+            RequestSemantics::UnknownOutcome,
+        )?;
         if response.status() == 409 {
             return self.reload();
         }
@@ -398,6 +520,14 @@ impl S3TablesCatalog {
         config: &S3TablesConfig,
         credentials: Option<AwsCredentials>,
     ) -> Result<Self> {
+        Self::with_credentials_and_aimd(config, credentials, Arc::new(S3AimdLimiter::default()))
+    }
+
+    pub fn with_credentials_and_aimd(
+        config: &S3TablesConfig,
+        credentials: Option<AwsCredentials>,
+        aimd: Arc<S3AimdLimiter>,
+    ) -> Result<Self> {
         let arn = parse_arn(&config.table_bucket_arn)?;
         let service = config.signing_service.as_deref().unwrap_or("s3tables");
         let warehouse = match service {
@@ -432,16 +562,20 @@ impl S3TablesCatalog {
         let client = SignedClient {
             http: Client::builder()
                 .redirect(Policy::none())
+                .connect_timeout(S3_TABLES_CONNECT_TIMEOUT)
+                .timeout(S3_TABLES_REQUEST_TIMEOUT)
                 .build()
                 .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?,
+            aimd,
             region,
             service: service.into(),
             options,
             credentials: Mutex::new(credentials),
         };
         let url = format!("{endpoint}/v1/config?warehouse={}", encode(&warehouse));
-        let cfg: Value =
-            crate::catalog::catalog_json(success(client.send(client.http.get(url))?)?)?;
+        let cfg: Value = crate::catalog::catalog_json(success(
+            client.send(|| client.http.get(&url), RequestSemantics::Idempotent)?,
+        )?)?;
         let mut settings = Map::new();
         for layer in ["defaults", "overrides"] {
             if let Some(map) = cfg[layer].as_object() {
@@ -466,13 +600,13 @@ impl S3TablesCatalog {
             format!("{root}/{prefix}/namespaces")
         };
         let namespace = format!("{namespaces}/{}", encode(&config.namespace));
-        let response = client.send(client.http.get(&namespace))?;
+        let response = client.send(|| client.http.get(&namespace), RequestSemantics::Idempotent)?;
         if response.status() == 404 {
-            let create = client
-                .http
-                .post(&namespaces)
-                .json(&json!({"namespace":[config.namespace],"properties":{}}));
-            let response = client.send(create)?;
+            let body = json!({"namespace":[config.namespace],"properties":{}});
+            let response = client.send(
+                || client.http.post(&namespaces).json(&body),
+                RequestSemantics::UnknownOutcome,
+            )?;
             if response.status() != 409 {
                 success(response)?;
             }
@@ -505,6 +639,7 @@ impl S3TablesCatalog {
             let table = self.table.clone();
             let pinned = (uuid.to_owned(), location.to_owned());
             let session = table.session(result)?;
+            let aimd = table.client.aimd.clone();
             let store = S3Store::with_refresh(location, session, move || {
                 let result = table.reload()?;
                 let meta = &result["metadata"];
@@ -515,7 +650,9 @@ impl S3TablesCatalog {
                     IcebergError::new("S3 table changed during credential refresh")
                 );
                 table.session(&result)
-            })?;
+            })?
+            .with_aimd(aimd)
+            .with_aimd_managed_refresh();
             let _ = self.store.0.set(Binding {
                 uuid: uuid.into(),
                 store,
@@ -607,8 +744,12 @@ impl IcebergCatalog for S3TablesCatalog {
             }
         }
         let client = &self.table.client;
+        let url = self.table.url();
         submitted(
-            client.send(client.http.post(self.table.url()).json(body))?,
+            client.send(
+                || client.http.post(&url).json(body),
+                RequestSemantics::UnknownOutcome,
+            )?,
             body,
         )
     }
@@ -622,4 +763,229 @@ fn arn_region() -> Result<()> {
     assert!(parse_arn("arn:aws:s3:::bucket/test").is_err());
     assert!(parse_arn("arn:aws:s3tables::123456789012:bucket/test").is_err());
     Ok(())
+}
+
+#[test]
+fn s3_tables_client_enforces_control_pool_and_bounded_timeout() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let srv = thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        // Hold socket open without replying until client times out and test signals release.
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cfg = crate::AimdConfig {
+        control_initial_limit: 2,
+        control_min_limit: 1,
+        request_deadline: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let aimd = Arc::new(S3AimdLimiter::new(cfg));
+    let started = std::time::Instant::now();
+    let err = S3TablesCatalog::with_credentials_and_aimd(
+        &S3TablesConfig {
+            table_bucket_arn: "arn:aws:s3tables:us-east-1:123456789012:bucket/demo".into(),
+            region: Some("us-east-1".into()),
+            namespace: "ns".into(),
+            table: "t".into(),
+            endpoint: Some(format!("http://{addr}")),
+            signing_service: None,
+            aws_profile: None,
+            iceberg_version: Some(3),
+        },
+        Some(AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+            expiration_ms: None,
+        }),
+        aimd.clone(),
+    )
+    .err()
+    .expect("stalled S3 Tables REST server must time out within AIMD deadline");
+    let _ = tx.send(());
+    srv.join().unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "S3TablesCatalog must not hang; elapsed={:?}, err={err:#}",
+        started.elapsed()
+    );
+    assert!(
+        aimd.snapshot(PermitPool::Control).timeout_events >= 1,
+        "S3TablesCatalog REST timeouts must be accounted on PermitPool::Control"
+    );
+    assert_eq!(aimd.snapshot(PermitPool::Control).in_flight, 0);
+}
+
+#[test]
+fn s3_tables_vended_store_refresh_does_not_deadlock_control_pool_limit_one() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    let s3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = s3_listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let body = b"hello-vended";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"e1\"\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let rest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let table_gets = Arc::new(AtomicUsize::new(0));
+    let table_gets_srv = table_gets.clone();
+    let rest_srv = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = rest_listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                break;
+            }
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            let body = if path.starts_with("/v1/config") {
+                serde_json::to_vec(&json!({
+                    "defaults": {},
+                    "overrides": {"prefix": "pfx"}
+                }))
+                .unwrap()
+            } else if path.ends_with("/namespaces/ns") {
+                serde_json::to_vec(&json!({"namespace": ["ns"], "properties": {}})).unwrap()
+            } else {
+                let n = table_gets_srv.fetch_add(1, Ordering::SeqCst);
+                // First LoadTable vends already-expired credentials (`expiration_ms = 1`);
+                // refresh LoadTable vends long-lived credentials (`expiration_ms = u64::MAX`).
+                let exp = if n == 0 {
+                    "1970-01-01T00:00:01Z"
+                } else {
+                    "2099-01-01T00:00:00Z"
+                };
+                serde_json::to_vec(&json!({
+                    "metadata-location": "s3://demo-bucket/tbl/metadata/v1.metadata.json",
+                    "metadata": {
+                        "format-version": 3,
+                        "table-uuid": "11111111-2222-4333-8444-555555555555",
+                        "location": "s3://demo-bucket/tbl",
+                        "last-sequence-number": 0,
+                        "last-updated-ms": 1,
+                        "last-column-id": 1,
+                        "current-schema-id": 0,
+                        "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}],
+                        "default-spec-id": 0,
+                        "partition-specs": [{"spec-id": 0, "fields": []}],
+                        "last-partition-id": 999,
+                        "default-sort-order-id": 0,
+                        "sort-orders": [{"order-id": 0, "fields": []}],
+                        "properties": {"goose.managed_by": "postberg"},
+                        "snapshots": []
+                    },
+                    "config": {
+                        "s3.region": "us-east-1",
+                        "s3.endpoint": format!("http://{s3_addr}"),
+                        "s3.access-key-id": "AKIAIOSFODNN7EXAMPLE",
+                        "s3.secret-access-key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                        "s3.session-token": format!("tok-{n}"),
+                        "s3.session-token-expires-at": exp
+                    }
+                }))
+                .unwrap()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    // Strict `control_initial_limit = 1` (1-vCPU): previously deadlocked when `S3Store::session()`
+    // held a Control permit while calling `table.reload()` -> `SignedClient::send()` on the same
+    // aimd.
+    let cfg = crate::AimdConfig {
+        control_initial_limit: 1,
+        control_min_limit: 1,
+        request_deadline: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let aimd = Arc::new(S3AimdLimiter::new(cfg));
+    let cat = S3TablesCatalog::with_credentials_and_aimd(
+        &S3TablesConfig {
+            table_bucket_arn: "arn:aws:s3tables:us-east-1:123456789012:bucket/demo".into(),
+            region: Some("us-east-1".into()),
+            namespace: "ns".into(),
+            table: "t".into(),
+            endpoint: Some(format!("http://{rest_addr}")),
+            signing_service: None,
+            aws_profile: None,
+            iceberg_version: Some(3),
+        },
+        Some(AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+            expiration_ms: None,
+        }),
+        aimd.clone(),
+    )
+    .unwrap()
+    .governed(
+        crate::Retention::postberg(crate::Exclusion::InceptionExclusion, false),
+        false,
+    );
+
+    // First `metadata()` binds `ManagedStore` with already-expired STS credentials.
+    let _ = cat.metadata().unwrap();
+    // Fetching an object triggers `S3Store::session()` -> `table.reload()` under `control_limit =
+    // 1`.
+    let started = std::time::Instant::now();
+    let got = cat
+        .store()
+        .get("s3://demo-bucket/tbl/data/probe.parquet")
+        .unwrap();
+    rest_srv.join().unwrap();
+    s3_srv.join().unwrap();
+
+    assert_eq!(got.as_ref(), b"hello-vended");
+    assert_eq!(table_gets.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "vended refresh deadlocked under control_limit=1: elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(aimd.snapshot(PermitPool::Control).in_flight, 0);
 }
