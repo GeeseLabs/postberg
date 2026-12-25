@@ -716,7 +716,7 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-catalog"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=27d1da7348f35a8bae694a3795b699ad1208000f#27d1da7348f35a8bae694a3795b699ad1208000f"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=109d07b062d616621c9c0cd7f2ec4eb844a31ac9#109d07b062d616621c9c0cd7f2ec4eb844a31ac9"
 dependencies = [
  "anyhow",
  "goose-iceberg-spec",
@@ -729,7 +729,7 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-spec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=27d1da7348f35a8bae694a3795b699ad1208000f#27d1da7348f35a8bae694a3795b699ad1208000f"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=109d07b062d616621c9c0cd7f2ec4eb844a31ac9#109d07b062d616621c9c0cd7f2ec4eb844a31ac9"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1478,6 +1478,7 @@ dependencies = [
  "crc32fast",
  "exn",
  "goose-iceberg-catalog",
+ "goose-iceberg-spec",
  "hex",
  "hmac",
  "jiff",

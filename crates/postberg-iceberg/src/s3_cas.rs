@@ -21,7 +21,12 @@
 //! external REST or Glue catalog server.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use exn::ResultExt;
 use exn::bail;
@@ -29,6 +34,7 @@ use exn::ensure;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::Catalog as GooseCatalog;
 use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::Conflict;
 use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
@@ -41,12 +47,14 @@ use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::check_managed_table_write;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::TableMetadata;
 use serde_json::Value;
 
 use crate::CatalogRejection;
 use crate::IcebergCatalog;
 use crate::IcebergError;
 use crate::METADATA_LIMIT;
+use crate::PermitPool;
 use crate::PreconditionConflict;
 use crate::Result;
 use crate::S3AimdLimiter;
@@ -77,6 +85,10 @@ pub struct S3CasConfig {
     pub aws_profile: Option<String>,
 }
 
+fn cas_io_concurrency() -> usize {
+    (crate::effective_cpus() * 4).clamp(8, 32)
+}
+
 struct StoreCasAdapter(Arc<dyn Store>);
 
 impl ObjectIO for StoreCasAdapter {
@@ -93,6 +105,81 @@ impl ObjectIO for StoreCasAdapter {
             .get_uncached(path, METADATA_LIMIT)
             .map(|b| b.to_vec())
             .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+        for (index, &path) in paths.iter().enumerate() {
+            groups.entry(path).or_default().push(index);
+        }
+        let unique: Vec<(&str, Vec<usize>)> = groups.into_iter().collect();
+        let mut results = vec![Vec::new(); paths.len()];
+        if unique.len() == 1 {
+            let (path, indices) = &unique[0];
+            let bytes = self.get(path)?;
+            for &index in &indices[1..] {
+                results[index] = bytes.clone();
+            }
+            results[indices[0]] = bytes;
+            return Ok(results);
+        }
+        let workers = cas_io_concurrency().min(unique.len());
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let fetched: Vec<Mutex<Option<Vec<u8>>>> =
+            (0..unique.len()).map(|_| Mutex::new(None)).collect();
+        let run_worker = || {
+            while !failed.load(Ordering::Acquire) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= unique.len() {
+                    break;
+                }
+                match self.get(unique[idx].0) {
+                    Ok(bytes) => {
+                        *fetched[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    }
+                    Err(err) => {
+                        failed.store(true, Ordering::Release);
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                // Fall back to fewer workers (down to inline execution on this thread)
+                // if OS thread creation hits process limits.
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, run_worker)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run_worker();
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        for ((_, indices), slot) in unique.into_iter().zip(fetched) {
+            let bytes = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| anyhow::anyhow!("incomplete object batch"))?;
+            for &index in &indices[1..] {
+                results[index] = bytes.clone();
+            }
+            results[indices[0]] = bytes;
+        }
+        Ok(results)
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -144,6 +231,56 @@ impl CasObjectStore for StoreCasAdapter {
         self.0.delete(path).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    fn delete_many(&self, keys: &[String]) -> std::result::Result<(), S3CasError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let unique: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.len() == 1 {
+            return self.delete(unique[0]).map_err(S3CasError::from);
+        }
+        let workers = cas_io_concurrency().min(unique.len());
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<S3CasError>> = Mutex::new(None);
+        let run_worker = || {
+            while !failed.load(Ordering::Acquire) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= unique.len() {
+                    break;
+                }
+                if let Err(err) = self.delete(unique[idx]) {
+                    failed.store(true, Ordering::Release);
+                    let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(S3CasError::from(err));
+                    }
+                    break;
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, run_worker)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run_worker();
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         self.0
             .list_prefix(prefix)
@@ -180,7 +317,8 @@ impl S3CasCatalog {
                 config.aws_profile.as_deref(),
                 warehouse,
             )?
-            .with_aimd(aimd.clone()),
+            .with_aimd(aimd.clone())
+            .with_default_pool(PermitPool::Control),
         );
         let endpoint = config.endpoint.clone();
         let region = config.region.clone();
@@ -435,27 +573,83 @@ impl IcebergCatalog for S3CasCatalog {
             body,
             Some(&loaded.pointer.metadata_location),
         )?;
-        let bytes = serde_json::to_vec(&meta)
-            .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
+        let location = meta["location"].as_str().unwrap_or_default();
         ensure!(
-            bytes.len() <= METADATA_LIMIT,
-            IcebergError::new("catalog metadata capacity exceeded")
+            self.handle
+                .same_location(location)
+                .map_err(|e| exn::Exn::new(IcebergError::new(format!(
+                    "wrong table location: {e}"
+                ))))?,
+            IcebergError::new("wrong table location")
         );
-        match self.handle.compare_and_swap(Some(&loaded.etag), &bytes) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                if let Some(catalog_err) = err.downcast_ref::<CatalogError>() {
-                    return Err(crate::error::failure(catalog_err.clone()));
+        let has_add_snapshot = body["updates"].as_array().is_some_and(|updates| {
+            updates
+                .iter()
+                .any(|update| update["action"] == "add-snapshot")
+        });
+        if has_add_snapshot {
+            // Postberg's manifest writer emits a consolidated manifest per flush
+            // (`existing_files_count > 0`) and `stage()` may reuse an earlier schema ID
+            // after `DROP COLUMN` (matching REST/local catalogs). Route `add-snapshot`
+            // commits through `compare_and_swap` so flushes stay O(1) without full-history
+            // manifest re-reads or rejecting reused schema IDs.
+            let bytes = serde_json::to_vec(&meta)
+                .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
+            ensure!(
+                bytes.len() <= METADATA_LIMIT,
+                IcebergError::new("catalog metadata capacity exceeded")
+            );
+            match self.handle.compare_and_swap(Some(&loaded.etag), &bytes) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    if let Some(catalog_err) = err.downcast_ref::<CatalogError>() {
+                        return Err(crate::error::failure(catalog_err.clone()));
+                    }
+                    if err.is::<Conflict>() {
+                        return Err(crate::error::failure(CatalogRejection(
+                            "catalog CAS conflict".into(),
+                        )));
+                    }
+                    bail!(IcebergError::new(format!(
+                        "iceberg-s3 commit failed for {}: {err}",
+                        self.ident
+                    )))
                 }
-                if err.is::<Conflict>() {
-                    return Err(crate::error::failure(CatalogRejection(
-                        "catalog CAS conflict".into(),
-                    )));
-                }
-                bail!(IcebergError::new(format!(
-                    "iceberg-s3 commit failed for {}: {err}",
+            }
+        } else {
+            // Metadata-only and snapshot-expiration commits carry no new snapshots, so
+            // `commit_table_from_loaded` validates in O(1) with zero manifest reads and
+            // avoids a redundant pointer/metadata reload.
+            let next = TableMetadata::validate(meta).map_err(|e| {
+                exn::Exn::new(IcebergError::new(format!(
+                    "invalid updated iceberg-s3 metadata for {}: {e}",
                     self.ident
                 )))
+            })?;
+            let bytes = next.to_bytes().map_err(|e| {
+                exn::Exn::new(IcebergError::new(format!(
+                    "Iceberg JSON conversion failed: {e}"
+                )))
+            })?;
+            ensure!(
+                bytes.len() <= METADATA_LIMIT,
+                IcebergError::new("catalog metadata capacity exceeded")
+            );
+            let options =
+                CommitOptions::new().with_write_origin(self.handle.write_origin().clone());
+            match self
+                .catalog
+                .commit_table_from_loaded(&self.ident, &loaded, &next, &options)
+            {
+                Ok(_) => Ok(()),
+                Err(S3CasError::Ownership(catalog_err)) => Err(crate::error::failure(catalog_err)),
+                Err(S3CasError::CommitConflict { .. }) => Err(crate::error::failure(
+                    CatalogRejection("catalog CAS conflict".into()),
+                )),
+                Err(err) => bail!(IcebergError::new(format!(
+                    "iceberg-s3 commit failed for {}: {err}",
+                    self.ident
+                ))),
             }
         }
     }
