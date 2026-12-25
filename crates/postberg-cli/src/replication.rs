@@ -2302,6 +2302,15 @@ mod tests {
     static LARGE_ROWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn binary_writer(dir: &Path, threshold: usize, seed: Option<usize>) -> Result<ReplicationLoop> {
+        binary_writer_with_budget(dir, threshold, seed, None)
+    }
+
+    fn binary_writer_with_budget(
+        dir: &Path,
+        threshold: usize,
+        seed: Option<usize>,
+        compaction_memory_bytes: Option<usize>,
+    ) -> Result<ReplicationLoop> {
         let cp = checkpoint(dir)?;
         let cat = Arc::new(LocalFsCatalog::new(dir.join("items"))?);
         let mut c = Coordinator::open_managed(
@@ -2324,6 +2333,7 @@ mod tests {
             &Config {
                 spool_dir: Some(dir.into()),
                 compaction_file_threshold: Some(threshold),
+                compaction_memory_bytes,
                 ..Default::default()
             },
         )?)
@@ -2478,7 +2488,9 @@ mod tests {
     fn oversized_compaction_reports_capacity_and_retries_on_new_snapshot() -> Result<()> {
         let _guard = LARGE_ROWS.lock().unwrap();
         let dir = tempfile::tempdir()?;
-        let mut writer = binary_writer(dir.path(), 2, Some(33 << 20))?;
+        // Pin an explicit compaction budget below the 33 MiB row so the capacity
+        // guard fires deterministically regardless of host RAM size.
+        let mut writer = binary_writer_with_budget(dir.path(), 2, Some(33 << 20), Some(16 << 20))?;
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -2566,7 +2578,8 @@ mod tests {
 
         // Also verify automatic skip + manual Capacity propagation directly.
         let dir2 = tempfile::tempdir()?;
-        let mut manual_writer = binary_writer(dir2.path(), 2, Some(33 << 20))?;
+        let mut manual_writer =
+            binary_writer_with_budget(dir2.path(), 2, Some(33 << 20), Some(16 << 20))?;
         let mut tx = Transactions::default();
         for frame in [&begin()[..], &binary_insert(false, 2, 1), &commit(20)] {
             manual_writer.accept(&mut tx, frame)?;
