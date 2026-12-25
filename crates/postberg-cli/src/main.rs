@@ -166,20 +166,24 @@ impl Config {
                 CliError::new("managed compaction requires trusted replacements")
             );
             Arc::new(
-                S3TablesCatalog::new(&S3TablesConfig {
-                    table: name
-                        .as_ref()
-                        .or(t.table.as_ref())
-                        .ok_or_raise(|| CliError::new("missing s3_tables.table"))?
-                        .clone(),
-                    table_bucket_arn: t.table_bucket_arn.clone(),
-                    region: t.region.clone(),
-                    namespace: t.namespace.clone(),
-                    endpoint: t.endpoint.clone(),
-                    signing_service: t.signing_service.clone(),
-                    aws_profile: t.aws_profile.clone(),
-                    iceberg_version: t.iceberg_version,
-                })
+                S3TablesCatalog::with_credentials_and_aimd(
+                    &S3TablesConfig {
+                        table: name
+                            .as_ref()
+                            .or(t.table.as_ref())
+                            .ok_or_raise(|| CliError::new("missing s3_tables.table"))?
+                            .clone(),
+                        table_bucket_arn: t.table_bucket_arn.clone(),
+                        region: t.region.clone(),
+                        namespace: t.namespace.clone(),
+                        endpoint: t.endpoint.clone(),
+                        signing_service: t.signing_service.clone(),
+                        aws_profile: t.aws_profile.clone(),
+                        iceberg_version: t.iceberg_version,
+                    },
+                    None,
+                    aimd.clone(),
+                )
                 .map_err(from_exn)?
                 .governed(policy, managed),
             )
@@ -349,6 +353,7 @@ fn demo_catalog(dir: &Path, version: u8, catalog: Arc<dyn IcebergCatalog>) -> Re
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut c = Coordinator::open(catalog.clone(), index, Some(schema), "demo", version)
         .map_err(from_exn)?;
@@ -2067,6 +2072,7 @@ fn manual_compact_and_gc_startup_use_configured_spool_dir() -> TestResult<()> {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let binding = config.binding(&slot, "items")?;
         {
@@ -2216,6 +2222,7 @@ fn exhaustive_compact_drains_multiple_batches_in_one_call() -> TestResult<()> {
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut c = Coordinator::open(cat, idx, Some(rel), "slot", 3)?;
     c.configure_spill(&spool, 4 << 20)?;

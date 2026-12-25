@@ -57,9 +57,11 @@ pub fn key(rel: &Relation, row: &PgTuple) -> Result<EncodedPk> {
         row.len() == rel.columns.len(),
         EngineError::new("row width mismatch")
     );
+    let pk_indices = rel.pk_column_indices().map_err(from_exn)?;
     let mut pk = EncodedPk::default();
-    for (col, v) in rel.columns.iter().zip(row).filter(|(c, _)| c.key) {
-        pk = append_key(pk, &col.name, v)?;
+    for idx in pk_indices {
+        let col = &rel.columns[idx];
+        pk = append_key(pk, &col.name, &row[idx])?;
     }
     ensure!(!pk.0.is_empty(), EngineError::new("primary key required"));
     Ok(pk)
@@ -812,12 +814,16 @@ impl crate::Coordinator {
         }
         let pk = self
             .relation()
-            .columns
-            .iter()
-            .zip(tuple)
-            .filter(|(col, _)| col.key)
-            .try_fold(EncodedPk::default(), |pk, (col, datum)| {
-                append_key(pk, &col.name, &col.value(datum).map_err(from_exn)?)
+            .pk_column_indices()
+            .map_err(from_exn)
+            .and_then(|indices| {
+                indices
+                    .into_iter()
+                    .try_fold(EncodedPk::default(), |pk, idx| {
+                        let col = &self.relation().columns[idx];
+                        let val = col.value(&tuple[idx]).map_err(from_exn)?;
+                        append_key(pk, &col.name, &val)
+                    })
             });
         crate::index_entry_bytes(pk.map_or(MAX_KEY_BYTES, |pk| pk.0.len()))
     }

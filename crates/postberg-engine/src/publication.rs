@@ -2078,6 +2078,7 @@ fn truncate_releases_removed_descriptors_on_install() -> Result<()> {
             }],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         }),
         "slot",
         3,

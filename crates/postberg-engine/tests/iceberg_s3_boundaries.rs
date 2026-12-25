@@ -139,6 +139,7 @@ fn s3_cas_temporal_and_bytea_primary_keys_round_trip() -> TestResult<()> {
             .into_iter()
             .collect(),
         relfilenode: Some(0),
+        pk_attnums: Vec::new(),
     };
 
     let row1 = vec![
@@ -317,6 +318,7 @@ fn s3_cas_coordinator_enforces_managed_by_postberg_ownership() -> TestResult<()>
         ],
         attnum_field_ids: [(1, 1), (2, 2)].into_iter().collect(),
         relfilenode: Some(0),
+        pk_attnums: Vec::new(),
     };
 
     // 1. Coordinator-created S3-CAS table is stamped goose.managed_by = "postberg"

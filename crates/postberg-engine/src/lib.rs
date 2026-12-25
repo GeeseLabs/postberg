@@ -719,6 +719,7 @@ impl Coordinator {
                     }
                     r.attnum_field_ids = self.relation.attnum_field_ids.clone();
                     r.relfilenode = self.relation.relfilenode;
+                    r.pk_attnums = self.relation.pk_attnums.clone();
                     let mut prior = self.relation.clone();
                     prior.identity = r.identity;
                     ensure!(

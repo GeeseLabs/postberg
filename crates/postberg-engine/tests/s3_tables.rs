@@ -347,6 +347,7 @@ fn lifecycle(version: u8, service: &'static str) -> Result<()> {
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let index = Arc::new(InMemoryPkIndex::default());
     let open = |source| -> Result<Coordinator> {
@@ -768,6 +769,7 @@ fn expired_intent_verification_bypasses_s3_puffin_cache() -> Result<()> {
         ],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let slot = SlotIncarnation {
         slot_name: "slot".into(),

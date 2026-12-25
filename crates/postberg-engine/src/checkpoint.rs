@@ -3597,6 +3597,7 @@ mod tests {
                     }],
                     attnum_field_ids: Default::default(),
                     relfilenode: None,
+                    pk_attnums: Vec::new(),
                 };
                 tables.push(Coordinator::open_managed(
                     Arc::new(LocalFsCatalog::new(dir.path().join(name)).map_err(from_exn)?),

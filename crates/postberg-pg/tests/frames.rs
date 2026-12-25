@@ -138,6 +138,7 @@ fn typed_batch() -> Result<()> {
         columns: vec![],
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let mut row = vec![];
     for (oid, text, binary) in [

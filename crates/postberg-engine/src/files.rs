@@ -1174,6 +1174,7 @@ fn shared_puffin_get_and_footer_counts() -> Result<()> {
             }],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let mut s = State {
             version: 3,

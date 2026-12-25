@@ -54,6 +54,7 @@ fn relation() -> Relation {
             .collect(),
         attnum_field_ids: Default::default(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     }
 }
 fn pk(n: i64) -> EncodedPk {

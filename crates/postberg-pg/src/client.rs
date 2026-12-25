@@ -345,6 +345,46 @@ pub struct CatalogRelationInfo {
     pub relfilenode: u32,
     pub identity: u8,
     pub columns: Vec<CatalogColumnInfo>,
+    pub pk_attnums: Vec<i16>,
+}
+
+impl CatalogRelationInfo {
+    /// Return indices into [`Self::columns`] for primary-key columns in authoritative
+    /// PostgreSQL primary-key index order (`pk_attnums` when populated, else `key == true` order).
+    pub fn pk_column_indices(&self) -> Result<Vec<usize>> {
+        if self.pk_attnums.is_empty() {
+            let indices: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.key.then_some(i))
+                .collect();
+            ensure!(!indices.is_empty(), PgError::new("primary key required"));
+            return Ok(indices);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut indices = Vec::with_capacity(self.pk_attnums.len());
+        for &att in &self.pk_attnums {
+            ensure!(
+                att > 0 && seen.insert(att),
+                PgError::new(format!("invalid or duplicate catalog PK attnum {att}"))
+            );
+            let idx = self
+                .columns
+                .iter()
+                .position(|c| c.attnum == att && c.key)
+                .ok_or_raise(|| {
+                    PgError::new(format!("catalog PK attnum {att} missing or not marked key"))
+                })?;
+            indices.push(idx);
+        }
+        let key_count = self.columns.iter().filter(|c| c.key).count();
+        ensure!(
+            indices.len() == key_count,
+            PgError::new("catalog pk_attnums disagrees with key columns")
+        );
+        Ok(indices)
+    }
 }
 
 type Attributes = std::collections::BTreeMap<String, String>;
@@ -397,7 +437,16 @@ impl Certification {
                             ELSE NULL
                         END,
                         a.xmin::text::bigint,
-                        c.relkind::text
+                        c.relkind::text,
+                        COALESCE(
+                            (
+                                SELECT i.indkey[0:i.indnkeyatts-1]::int2[]
+                                FROM pg_index i
+                                WHERE i.indrelid = c.oid AND i.indisprimary
+                                LIMIT 1
+                            ),
+                            ARRAY[]::int2[]
+                        )
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -426,6 +475,7 @@ impl Certification {
         let relfilenode: u32 = first.get(1);
         let ident_str: String = first.get(2);
         let relkind: String = first.get(13);
+        let pk_attnums: Vec<i16> = first.get(14);
         let identity = ident_str
             .as_bytes()
             .first()
@@ -501,6 +551,7 @@ impl Certification {
             relfilenode,
             identity,
             columns,
+            pk_attnums,
         })
     }
     /// Fetch live child partition leaf OIDs for the given partitioned root OIDs.
@@ -843,6 +894,7 @@ pub fn resolve_wire_relation(
         columns,
         attnum_field_ids: current.attnum_field_ids.clone(),
         relfilenode: Some(catalog.relfilenode),
+        pk_attnums: catalog.pk_attnums.clone(),
     })
 }
 
@@ -860,18 +912,22 @@ pub fn validate_live_catalog_against_relation(
     );
     let current_uses_attnum =
         !current.columns.is_empty() && current.columns.iter().all(|c| c.attnum > 0);
+    let old_pk_idx = current.pk_column_indices()?;
+    let new_pk_idx = catalog.pk_column_indices()?;
     if current_uses_attnum {
-        let old_pks: Vec<(i16, u32, i32)> = current
-            .columns
+        let old_pks: Vec<(i16, u32, i32)> = old_pk_idx
             .iter()
-            .filter(|c| c.key)
-            .map(|c| (c.attnum, c.oid, c.typmod))
+            .map(|&i| {
+                let c = &current.columns[i];
+                (c.attnum, c.oid, c.typmod)
+            })
             .collect();
-        let new_pks: Vec<(i16, u32, i32)> = catalog
-            .columns
+        let new_pks: Vec<(i16, u32, i32)> = new_pk_idx
             .iter()
-            .filter(|c| c.key)
-            .map(|c| (c.attnum, c.oid, c.typmod))
+            .map(|&i| {
+                let c = &catalog.columns[i];
+                (c.attnum, c.oid, c.typmod)
+            })
             .collect();
         ensure!(
             old_pks == new_pks,
@@ -914,17 +970,19 @@ pub fn validate_live_catalog_against_relation(
             }
         }
     } else {
-        let old_pks: Vec<(&str, u32, i32)> = current
-            .columns
+        let old_pks: Vec<(&str, u32, i32)> = old_pk_idx
             .iter()
-            .filter(|c| c.key)
-            .map(|c| (c.name.as_str(), c.oid, c.typmod))
+            .map(|&i| {
+                let c = &current.columns[i];
+                (c.name.as_str(), c.oid, c.typmod)
+            })
             .collect();
-        let new_pks: Vec<(&str, u32, i32)> = catalog
-            .columns
+        let new_pks: Vec<(&str, u32, i32)> = new_pk_idx
             .iter()
-            .filter(|c| c.key)
-            .map(|c| (c.name.as_str(), c.oid, c.typmod))
+            .map(|&i| {
+                let c = &catalog.columns[i];
+                (c.name.as_str(), c.oid, c.typmod)
+            })
             .collect();
         ensure!(
             old_pks == new_pks,
@@ -1768,7 +1826,8 @@ impl Replication {
         let s = &self.source;
         let table = format!("\"{}\".\"{}\"", s.namespace, name);
         let cols=client.query("SELECT a.attrelid, COALESCE(pg_relation_filenode(a.attrelid), 0), c.relkind::text, c.relreplident::text, a.attnum, a.attname, a.atttypid, a.atttypmod,
-          EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
+          EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1])),
+          COALESCE((SELECT i.indkey[0:i.indnkeyatts-1]::int2[] FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary LIMIT 1), ARRAY[]::int2[])
           FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",&[&table]).await
           .or_raise(|| PgError::new(format!("failed to query columns for {table}")))?;
         let first = cols
@@ -1801,45 +1860,15 @@ impl Replication {
                 .collect(),
             attnum_field_ids: std::collections::BTreeMap::new(),
             relfilenode: Some(first.get(1)),
+            pk_attnums: first.get(9),
         };
         ensure!(
             rel.columns.iter().any(|c| c.key),
             PgError::new("primary key required")
         );
-        // Size the exact binary representation on the server under the
-        // same snapshot and relation lock, before the driver can buffer
-        // CopyData. record_send includes an extra type OID per column.
+        // Enforce wire frame and decoded memory limits directly during the single
+        // streaming binary COPY pass without a redundant pre-COPY `record_send` table scan.
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
-        let framing = 2 + 4 * rel.columns.len();
-        let from_clause = if is_partitioned {
-            table.clone()
-        } else {
-            format!("ONLY {table}")
-        };
-        let query = format!(
-            "SELECT coalesce(sum(n),0)::bigint + count(*) * ({overhead} - {framing}), coalesce(max(n),0)
-             FROM (SELECT octet_length(pg_catalog.record_send(t.*)) AS n FROM {from_clause} t) sizes"
-        );
-        let sizes = client
-            .query_one(&query, &[])
-            .await
-            .or_raise(|| PgError::new(format!("failed to estimate COPY size for {table}")))?;
-        let total = usize::try_from(sizes.get::<_, i64>(0))
-            .or_raise(|| PgError::new("negative or overflowing COPY total size"))?;
-        let largest = usize::try_from(sizes.get::<_, i32>(1))
-            .or_raise(|| PgError::new("negative or overflowing COPY row size"))?;
-        // record_send uses an i32 field count and an OID per field.
-        // COPY uses an i16 count, no OIDs, a 19-byte initial header and
-        // a separate trailer. Backend lengths include their own four bytes.
-        let row = largest.saturating_sub(framing);
-        ensure!(
-            4 + 19 + row <= self.reader.limit as usize,
-            PgError::new("initial COPY exceeds pre-allocation limit (max_wire_frame_bytes)")
-        );
-        ensure!(
-            total + 21 <= *budget,
-            PgError::new("initial COPY exceeds pre-allocation limit (128 MiB decoded budget)")
-        );
         let copy_sql = if is_partitioned {
             let col_list = rel
                 .columns
@@ -2034,7 +2063,8 @@ impl Replication {
         let cols = client
             .query(
                 "SELECT a.attrelid, COALESCE(pg_relation_filenode(a.attrelid), 0), c.relkind::text, c.relreplident::text, a.attnum, a.attname, a.atttypid, a.atttypmod,
-                  EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1]))
+                  EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND a.attnum=ANY(i.indkey[0:i.indnkeyatts-1])),
+                  COALESCE((SELECT i.indkey[0:i.indnkeyatts-1]::int2[] FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary LIMIT 1), ARRAY[]::int2[])
                   FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' ORDER BY a.attnum",
                 &[&table],
             )
@@ -2070,40 +2100,16 @@ impl Replication {
                 .collect(),
             attnum_field_ids: std::collections::BTreeMap::new(),
             relfilenode: Some(first.get(1)),
+            pk_attnums: first.get(9),
         };
         ensure!(
             rel.columns.iter().any(|c| c.key),
             PgError::new("primary key required")
         );
+        // Enforce `max_wire_frame_bytes` and `MAX_BOOTSTRAP_ROW_BYTES` inline during the
+        // single streaming binary COPY pass (no redundant pre-COPY `record_send` table scan).
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
-        let framing = 2 + 4 * rel.columns.len();
-        let from_clause = if is_partitioned {
-            table.clone()
-        } else {
-            format!("ONLY {table}")
-        };
-        let query = format!(
-            "SELECT coalesce(max(octet_length(pg_catalog.record_send(t.*))), 0) FROM {from_clause} t"
-        );
-        let largest = usize::try_from(
-            client
-                .query_one(&query, &[])
-                .await
-                .or_raise(|| PgError::new(format!("failed to estimate COPY row size for {table}")))?
-                .get::<_, i32>(0),
-        )
-        .or_raise(|| PgError::new("negative or overflowing COPY row size"))?;
-        let row = largest.saturating_sub(framing);
-        ensure!(
-            row <= MAX_BOOTSTRAP_ROW_BYTES,
-            PgError::new("initial COPY row exceeds 64 MiB decoded row limit")
-        );
-        ensure!(
-            4 + 19 + row <= self.reader.limit as usize,
-            PgError::new("initial COPY exceeds pre-allocation limit (max_wire_frame_bytes)")
-        );
-        let worst_chunk = chunk_max_bytes.max(row.saturating_add(overhead));
-        let _chunk_scratch = reserve(worst_chunk.saturating_mul(3).max(1 << 20))?;
+        let _chunk_scratch = reserve(chunk_max_bytes.saturating_mul(3).max(1 << 20))?;
         let copy_sql = if is_partitioned {
             let col_list = rel
                 .columns
@@ -2469,6 +2475,7 @@ mod tests {
             ],
             attnum_field_ids: std::collections::BTreeMap::new(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         // Build a synthetic binary COPY stream totaling >136 MiB of decoded payload
         // (past the old 128 MiB full-table COPY cap), delivered in 64 KiB row chunks.

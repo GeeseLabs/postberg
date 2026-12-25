@@ -731,6 +731,7 @@ fn relation_from_preflight(source: &Source, table: &str, info: &LiveTablePreflig
             .collect(),
         attnum_field_ids: std::collections::BTreeMap::new(),
         relfilenode: None,
+        pk_attnums: info.validated.pk_attnums.clone(),
     }
 }
 
@@ -1614,6 +1615,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let store = Arc::new(MemoryStore::default());
         let slot = test_slot(&[("bf_tbl", 42)]);
@@ -1815,6 +1817,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let store = Arc::new(MemoryStore::default());
         let initial_slot = test_slot(&[("seed_t0", 1)]);
@@ -1907,6 +1910,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let bf_binding = Binding {
             source_relation_incarnation: SourceRelationIncarnation {
@@ -2102,6 +2106,7 @@ mod tests {
                 }],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             };
             let binding = Binding {
                 source_relation_incarnation: SourceRelationIncarnation {
@@ -2223,6 +2228,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         // Pre-initialize empty Iceberg table metadata on LocalFsCatalog so our HTTP mock
         // serves real Iceberg v3 metadata and delegates POST commits to LocalFsCatalog.
@@ -2380,6 +2386,7 @@ mod tests {
                 ],
                 attnum_field_ids: Default::default(),
                 relfilenode: None,
+                pk_attnums: Vec::new(),
             };
             let binding = Binding {
                 source_relation_incarnation: SourceRelationIncarnation {
@@ -2546,6 +2553,7 @@ mod tests {
             ],
             attnum_field_ids: Default::default(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let rel_a = make_rel(10, "t_a");
         let rel_b = make_rel(20, "t_b");
@@ -2976,6 +2984,7 @@ mod tests {
             ],
             attnum_field_ids: BTreeMap::new(),
             relfilenode: None,
+            pk_attnums: Vec::new(),
         };
         let pk_specs = vec![PkColumnSpec {
             name: "id".into(),

@@ -783,6 +783,7 @@ fn resolve_committed_row_returns_ok_none_on_tombstone_and_truncate() -> Result<(
         ],
         attnum_field_ids: BTreeMap::new(),
         relfilenode: None,
+        pk_attnums: Vec::new(),
     };
     let catalog = Arc::new(LocalFsCatalog::new(dir.path().join("cat"))?);
     let index = Arc::new(InMemoryPkIndex::default());
@@ -819,6 +820,116 @@ fn resolve_committed_row_returns_ok_none_on_tombstone_and_truncate() -> Result<(
     assert_eq!(
         coord.resolve_committed_row(&vec![V::I32(3), V::Null])?,
         None
+    );
+    Ok(())
+}
+
+#[test]
+fn reverse_attnum_composite_pk_encodes_in_pk_index_order_and_rejects_reorder() -> Result<()> {
+    use postberg_pg::CatalogColumnInfo;
+    use postberg_pg::CatalogRelationInfo;
+    use postberg_pg::Column;
+    use postberg_pg::Relation;
+    use postberg_pg::validate_live_catalog_against_relation;
+
+    // CREATE TABLE t (a INT, b INT, val TEXT, PRIMARY KEY (b, a))
+    // Physical attnum order is (a=1, b=2), while PK index order is (b=2, a=1).
+    let rel = Relation {
+        id: 77,
+        namespace: "public".into(),
+        name: "rev_pk".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                name: "a".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                id: 1,
+                attnum: 1,
+                initial_default: None,
+            },
+            Column {
+                name: "b".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                id: 2,
+                attnum: 2,
+                initial_default: None,
+            },
+            Column {
+                name: "val".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                id: 3,
+                attnum: 3,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: BTreeMap::from([(1, 1), (2, 2), (3, 3)]),
+        relfilenode: Some(100),
+        pk_attnums: vec![2, 1],
+    };
+
+    // Row (a=10, b=1) MUST sort BEFORE (a=2, b=2) because PK is (b, a), NOT (a, b).
+    let k_10_1 = postberg_engine::key(&rel, &vec![V::I32(10), V::I32(1), V::Text("x".into())])?;
+    let k_2_2 = postberg_engine::key(&rel, &vec![V::I32(2), V::I32(2), V::Text("y".into())])?;
+    assert!(
+        k_10_1 < k_2_2,
+        "reverse-attnum composite PK (b, a) must order by b first, then a"
+    );
+
+    // Matching catalog validates cleanly; reordered PK (a, b) fails closed.
+    let make_cat = |pk_attnums: Vec<i16>| CatalogRelationInfo {
+        relid: 77,
+        relfilenode: 100,
+        identity: b'd',
+        columns: vec![
+            CatalogColumnInfo {
+                attnum: 1,
+                name: "a".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                not_null: true,
+                has_default: false,
+                has_missing: false,
+                missing_val_text: None,
+                xmin: 1,
+            },
+            CatalogColumnInfo {
+                attnum: 2,
+                name: "b".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                not_null: true,
+                has_default: false,
+                has_missing: false,
+                missing_val_text: None,
+                xmin: 1,
+            },
+            CatalogColumnInfo {
+                attnum: 3,
+                name: "val".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                not_null: false,
+                has_default: false,
+                has_missing: false,
+                missing_val_text: None,
+                xmin: 1,
+            },
+        ],
+        pk_attnums,
+    };
+    validate_live_catalog_against_relation(&rel, &make_cat(vec![2, 1]))?;
+    assert!(
+        validate_live_catalog_against_relation(&rel, &make_cat(vec![1, 2])).is_err(),
+        "reordering PK from (b, a) to (a, b) must fail closed"
     );
     Ok(())
 }
