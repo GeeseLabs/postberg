@@ -1866,6 +1866,7 @@ impl Replication {
             rel.columns.iter().any(|c| c.key),
             PgError::new("primary key required")
         );
+        let _ = rel.pk_column_indices()?;
         // Enforce wire frame and decoded memory limits directly during the single
         // streaming binary COPY pass without a redundant pre-COPY `record_send` table scan.
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
@@ -2106,6 +2107,7 @@ impl Replication {
             rel.columns.iter().any(|c| c.key),
             PgError::new("primary key required")
         );
+        let _ = rel.pk_column_indices()?;
         // Enforce `max_wire_frame_bytes` and `MAX_BOOTSTRAP_ROW_BYTES` inline during the
         // single streaming binary COPY pass (no redundant pre-COPY `record_send` table scan).
         let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
@@ -2140,6 +2142,16 @@ impl Replication {
                 chunk.len() + 4 <= self.reader.limit as usize,
                 PgError::new("COPY exceeds max_wire_frame_bytes")
             );
+            let _jumbo_scratch = if chunk.len() > chunk_max_bytes {
+                Some(reserve(
+                    chunk
+                        .len()
+                        .saturating_sub(chunk_max_bytes)
+                        .saturating_mul(3),
+                )?)
+            } else {
+                None
+            };
             let mut r = Reader(&chunk);
             if header {
                 copy_header(&mut r)?;

@@ -190,6 +190,9 @@ impl SignedClient {
                         attempt += 1;
                         continue;
                     }
+                    if semantics == RequestSemantics::Idempotent {
+                        return Err(crate::error::failure(err));
+                    }
                     return Err(crate::error::transport_failure(
                         AimdError::UnknownOutcome {
                             pool,
@@ -238,7 +241,7 @@ impl SignedClient {
                 attempt += 1;
                 continue;
             }
-            if (200..500).contains(&code) {
+            if matches!(code, 200 | 404 | 409) {
                 permit.record_success();
             } else {
                 permit.release();
@@ -649,7 +652,8 @@ impl S3TablesCatalog {
                 );
                 table.session(&result)
             })?
-            .with_aimd(aimd);
+            .with_aimd(aimd)
+            .with_aimd_managed_refresh();
             let _ = self.store.0.set(Binding {
                 uuid: uuid.into(),
                 store,
@@ -816,6 +820,173 @@ fn s3_tables_client_enforces_control_pool_and_bounded_timeout() {
     assert!(
         aimd.snapshot(PermitPool::Control).timeout_events >= 1,
         "S3TablesCatalog REST timeouts must be accounted on PermitPool::Control"
+    );
+    assert_eq!(aimd.snapshot(PermitPool::Control).in_flight, 0);
+}
+
+#[test]
+fn s3_tables_vended_store_refresh_does_not_deadlock_control_pool_limit_one() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    let s3_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = s3_listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let body = b"hello-vended";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"e1\"\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let rest_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let table_gets = Arc::new(AtomicUsize::new(0));
+    let table_gets_srv = table_gets.clone();
+    let rest_srv = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = rest_listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                break;
+            }
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            let body = if path.starts_with("/v1/config") {
+                serde_json::to_vec(&json!({
+                    "defaults": {},
+                    "overrides": {"prefix": "pfx"}
+                }))
+                .unwrap()
+            } else if path.ends_with("/namespaces/ns") {
+                serde_json::to_vec(&json!({"namespace": ["ns"], "properties": {}})).unwrap()
+            } else {
+                let n = table_gets_srv.fetch_add(1, Ordering::SeqCst);
+                // First LoadTable vends already-expired credentials (`expiration_ms = 1`);
+                // refresh LoadTable vends long-lived credentials (`expiration_ms = u64::MAX`).
+                let exp = if n == 0 {
+                    "1970-01-01T00:00:01Z"
+                } else {
+                    "2099-01-01T00:00:00Z"
+                };
+                serde_json::to_vec(&json!({
+                    "metadata-location": "s3://demo-bucket/tbl/metadata/v1.metadata.json",
+                    "metadata": {
+                        "format-version": 3,
+                        "table-uuid": "11111111-2222-4333-8444-555555555555",
+                        "location": "s3://demo-bucket/tbl",
+                        "last-sequence-number": 0,
+                        "last-updated-ms": 1,
+                        "last-column-id": 1,
+                        "current-schema-id": 0,
+                        "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}],
+                        "default-spec-id": 0,
+                        "partition-specs": [{"spec-id": 0, "fields": []}],
+                        "last-partition-id": 999,
+                        "default-sort-order-id": 0,
+                        "sort-orders": [{"order-id": 0, "fields": []}],
+                        "properties": {"goose.managed_by": "postberg"},
+                        "snapshots": []
+                    },
+                    "config": {
+                        "s3.region": "us-east-1",
+                        "s3.endpoint": format!("http://{s3_addr}"),
+                        "s3.access-key-id": "AKIAIOSFODNN7EXAMPLE",
+                        "s3.secret-access-key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                        "s3.session-token": format!("tok-{n}"),
+                        "s3.session-token-expires-at": exp
+                    }
+                }))
+                .unwrap()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    // Strict `control_initial_limit = 1` (1-vCPU): previously deadlocked when `S3Store::session()`
+    // held a Control permit while calling `table.reload()` -> `SignedClient::send()` on the same
+    // aimd.
+    let cfg = crate::AimdConfig {
+        control_initial_limit: 1,
+        control_min_limit: 1,
+        request_deadline: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let aimd = Arc::new(S3AimdLimiter::new(cfg));
+    let cat = S3TablesCatalog::with_credentials_and_aimd(
+        &S3TablesConfig {
+            table_bucket_arn: "arn:aws:s3tables:us-east-1:123456789012:bucket/demo".into(),
+            region: Some("us-east-1".into()),
+            namespace: "ns".into(),
+            table: "t".into(),
+            endpoint: Some(format!("http://{rest_addr}")),
+            signing_service: None,
+            aws_profile: None,
+            iceberg_version: Some(3),
+        },
+        Some(AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+            expiration_ms: None,
+        }),
+        aimd.clone(),
+    )
+    .unwrap()
+    .governed(
+        crate::Retention::postberg(crate::Exclusion::InceptionExclusion, false),
+        false,
+    );
+
+    // First `metadata()` binds `ManagedStore` with already-expired STS credentials.
+    let _ = cat.metadata().unwrap();
+    // Fetching an object triggers `S3Store::session()` -> `table.reload()` under `control_limit =
+    // 1`.
+    let started = std::time::Instant::now();
+    let got = cat
+        .store()
+        .get("s3://demo-bucket/tbl/data/probe.parquet")
+        .unwrap();
+    rest_srv.join().unwrap();
+    s3_srv.join().unwrap();
+
+    assert_eq!(got.as_ref(), b"hello-vended");
+    assert_eq!(table_gets.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "vended refresh deadlocked under control_limit=1: elapsed={:?}",
+        started.elapsed()
     );
     assert_eq!(aimd.snapshot(PermitPool::Control).in_flight, 0);
 }

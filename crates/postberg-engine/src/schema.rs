@@ -210,6 +210,7 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
         rel.columns.iter().any(|c| c.key),
         EngineError::new("primary key required")
     );
+    let _ = rel.pk_column_indices().map_err(from_exn)?;
     let mut seen_names = BTreeSet::new();
     let mut fields = vec![];
     let mut keys = vec![];
