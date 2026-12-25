@@ -439,9 +439,12 @@ impl InstalledDelta {
         }
         for k in other.deletes {
             self.upserts.remove(&k);
-            self.deletes.push(k);
+            if !self.deletes.contains(&k) {
+                self.deletes.push(k);
+            }
         }
         for (k, v) in other.upserts {
+            self.deletes.retain(|d| d != &k);
             self.upserts.insert(k, v);
         }
     }
@@ -655,13 +658,21 @@ impl Backfill {
                 }
             }
         }
-        // Finish all fallible reads before mutating the staged prefix. An
-        // explicit tombstone also removes a key that was present in SQL.
-        let mut removed = Vec::new();
+        // Finish all fallible reads before mutating the staged prefix. Runs are
+        // merged oldest-to-newest followed by `pending` (newest), so a newer
+        // `Present` override clears any older spilled `Absent` tombstone for the
+        // same key, keeping spilled and in-memory execution identical.
+        let mut removed = std::collections::BTreeSet::new();
         let mut merge = |(key, value): Entry| {
-            if value == Override::Absent && route(&self.working, None, &key) == Route::PrefixOverlay
-            {
-                removed.push(key.clone());
+            match &value {
+                Override::Absent => {
+                    if route(&self.working, None, &key) == Route::PrefixOverlay {
+                        removed.insert(key.clone());
+                    }
+                }
+                Override::Present(_) => {
+                    removed.remove(&key);
+                }
             }
             apply(&mut sql, key, value);
             Ok(())
@@ -670,17 +681,18 @@ impl Backfill {
         for entry in overrides.pending {
             merge(entry)?;
         }
+        let deletes: Vec<EncodedPkKey> = removed.iter().cloned().collect();
         let mut delta = InstalledDelta {
             cleared,
             upserts: sql.clone(),
-            deletes: removed.clone(),
+            deletes,
         };
         if cleared {
             self.rows.clear();
         }
-        for key in removed {
-            self.rows.remove(&key);
-            delta.upserts.remove(&key);
+        for key in &removed {
+            self.rows.remove(key);
+            delta.upserts.remove(key);
         }
         self.rows.append(&mut sql);
         let coverage = &mut self.working.0;

@@ -2153,4 +2153,169 @@ mod tests {
         server.join().unwrap();
         Ok(())
     }
+
+    #[test]
+    fn open_initial_backfill_returns_reconciled_cursor_after_publish_crashes() -> Result<()> {
+        for (idx_case, crash) in [Crash::BeforeCatalog, Crash::AfterCatalog, Crash::AfterIndex]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = tempfile::tempdir().map_err(failure)?;
+            let store = Arc::new(MemoryStore::default());
+            let slot = test_slot(&[("bf_crash", 77)]);
+            let cp = Checkpoint::acquire_after_drain(store.clone(), &slot, 1).map_err(from_exn)?;
+            let cat = Arc::new(LocalFsCatalog::new(dir.path().join("tbl")).map_err(from_exn)?);
+            let idx = Arc::new(LsmPkIndex::open(dir.path().join("idx1")).map_err(from_exn)?);
+            let rel = Relation {
+                id: 77,
+                namespace: "public".into(),
+                name: "bf_crash".into(),
+                identity: b'd',
+                columns: vec![
+                    Column {
+                        id: 1,
+                        name: "id".into(),
+                        oid: 23,
+                        typmod: -1,
+                        key: true,
+                        attnum: 1,
+                        initial_default: None,
+                    },
+                    Column {
+                        id: 2,
+                        name: "v".into(),
+                        oid: 25,
+                        typmod: -1,
+                        key: false,
+                        attnum: 2,
+                        initial_default: None,
+                    },
+                ],
+                attnum_field_ids: Default::default(),
+                relfilenode: None,
+            };
+            let binding = Binding {
+                source_relation_incarnation: SourceRelationIncarnation {
+                    source_system_id: slot.source_system_id.clone(),
+                    database_oid: slot.database_oid,
+                    table_oid: 77,
+                    topology_generation: 1,
+                },
+                membership_epoch: 1,
+                destination_catalog_id: "bf_crash".into(),
+                table_uuid: String::new(),
+                target_ref: "main".into(),
+                destination_generation: 1,
+                activation_id: "initial".into(),
+            };
+            let pk_specs = vec![PkColumnSpec {
+                name: "id".into(),
+                ty: PkColumnType::Int4,
+            }];
+            let pk2 = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(2)]).map_err(from_exn)?);
+            let pk3 = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(3)]).map_err(from_exn)?);
+
+            let (mut coord, _tcp1) = Coordinator::open_initial_backfill_with_spool(
+                cat.clone(),
+                idx,
+                Some(rel.clone()),
+                "slot",
+                3,
+                cp.clone(),
+                binding.clone(),
+                50,
+                None,
+            )
+            .map_err(from_exn)?;
+
+            // Commit chunk 1 cleanly: rows 1 and 2, cursor at pk=2, cut LSN=60.
+            coord
+                .insert(vec![PgValue::I32(1), PgValue::Text("v1".into())])
+                .map_err(from_exn)?;
+            coord
+                .insert(vec![PgValue::I32(2), PgValue::Text("v2".into())])
+                .map_err(from_exn)?;
+            let cov1 = PartialCoverage {
+                committed_pk: Some(pk2.0.clone()),
+                committed_cut_lsn: 60,
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            };
+            coord
+                .flush_with_coverage(60, cov1.clone(), Crash::None)
+                .map_err(from_exn)?;
+
+            // Chunk 2 deletes id=1 (via WAL), inserts id=3, advances cursor to pk=3 @ LSN 90,
+            // and crashes at `crash` before `cp.finish()` marks the proposal complete.
+            coord
+                .delete(&vec![PgValue::I32(1), PgValue::Null])
+                .map_err(from_exn)?;
+            coord
+                .insert(vec![PgValue::I32(3), PgValue::Text("v3".into())])
+                .map_err(from_exn)?;
+            let cov2 = PartialCoverage {
+                committed_pk: Some(pk3.0.clone()),
+                committed_cut_lsn: 90,
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            };
+            assert!(
+                coord.flush_with_coverage(90, cov2.clone(), crash).is_err(),
+                "case {idx_case}: expected injected crash {crash:?}"
+            );
+            drop(coord);
+
+            // Reopen after crash: `open_initial_backfill_with_spool` MUST return the post-`bind()`
+            // reconciled cursor matching durable checkpoint state, never the stale pre-bind cursor.
+            let cp2 = Checkpoint::acquire_after_drain(store.clone(), &slot, 2).map_err(from_exn)?;
+            let idx2 = Arc::new(LsmPkIndex::open(dir.path().join("idx2")).map_err(from_exn)?);
+            let (reopened, reopened_tcp) = Coordinator::open_initial_backfill_with_spool(
+                cat.clone(),
+                idx2,
+                Some(rel.clone()),
+                "slot",
+                3,
+                cp2.clone(),
+                binding.clone(),
+                50,
+                None,
+            )
+            .map_err(from_exn)?;
+
+            let durable_tcp = cp2
+                .table(&reopened_tcp.binding.key())
+                .expect("durable table checkpoint after bind");
+            assert_eq!(
+                reopened_tcp.partial_coverage, durable_tcp.partial_coverage,
+                "case {idx_case} ({crash:?}): returned table_cp must reflect post-bind reconciliation"
+            );
+            let live = reopened.live().map_err(from_exn)?;
+            let mut ids: Vec<i32> = live
+                .values()
+                .map(|r| match r[0] {
+                    PgValue::I32(id) => id,
+                    ref other => panic!("unexpected pk {other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            // `bind()` replays a `Prepared` proposal forward (BeforeCatalog) and finishes
+            // reconciliation after catalog/index commit (AfterCatalog/AfterIndex), so every
+            // crash point must return `cov2` and live rows `{2, 3}` without resurrecting `id=1`.
+            assert_eq!(
+                reopened_tcp.partial_coverage.as_ref(),
+                Some(&cov2),
+                "case {idx_case} ({crash:?}): expected reconciled cursor cov2"
+            );
+            assert_eq!(
+                ids,
+                vec![2, 3],
+                "case {idx_case} ({crash:?}): deleted id=1 must not be resurrected"
+            );
+        }
+        Ok(())
+    }
 }

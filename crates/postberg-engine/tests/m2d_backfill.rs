@@ -384,3 +384,80 @@ fn pre_low_replay_and_cancel_do_not_publish_mixed_state() -> Result<()> {
     assert_eq!(s.working.0.committed_cut_lsn, Lsn(40));
     Ok(())
 }
+
+#[test]
+fn spilled_tombstone_does_not_kill_subsequent_insert_and_matches_in_memory() -> Result<()> {
+    let run_with_budget = |budget: usize| -> Result<(Rows, InstalledDelta)> {
+        let dir = tempdir()?;
+        let mut s = start()?;
+        s.install(
+            window(&s, dir.path(), 20, vec![row(1, 10), row(5, 50)], false)?,
+            &encode,
+        )?;
+        let mut a = Attempt::register("b".into(), 1, 2, s.working.clone(), dir.path(), budget)?;
+        let id = a.id.clone();
+        assert!(a.signal(&id, Signal::Low(Lsn(30))));
+        assert!(a.signal(
+            &id,
+            Signal::Page {
+                rows: vec![row(10, 100)],
+                eof: false,
+            }
+        ));
+        assert!(a.signal(&id, Signal::High(Lsn(50))));
+        // DELETE 1 (in prefix), then INSERT 9 (triggers spill under tiny budget), then INSERT 1
+        // again (stays in pending). Spilled tombstone for key=1 must NOT clobber the newer INSERT
+        // 1.
+        a.hold(&tx(31, vec![Change::Delete(key(1))]))?;
+        a.hold(&tx(
+            32,
+            vec![
+                Change::Insert(row(6, 60)),
+                Change::Insert(row(7, 70)),
+                Change::Insert(row(8, 80)),
+                Change::Insert(row(9, 90)),
+            ],
+        ))?;
+        a.hold(&tx(33, vec![Change::Insert(row(1, 999))]))?;
+        let delta = s.install_delta(a, &encode)?;
+        Ok((s.rows, delta))
+    };
+
+    let (in_mem_rows, in_mem_delta) = run_with_budget(1 << 20)?;
+    let (spilled_rows, spilled_delta) = run_with_budget(64)?;
+    assert_eq!(spilled_rows, in_mem_rows);
+    assert_eq!(spilled_delta, in_mem_delta);
+    assert!(spilled_delta.deletes.is_empty());
+    assert_eq!(
+        spilled_delta.upserts.get(&key(1)).unwrap().values,
+        row(1, 999)
+    );
+    parity(
+        &spilled_rows,
+        &BTreeMap::from([
+            (1, 999),
+            (5, 50),
+            (6, 60),
+            (7, 70),
+            (8, 80),
+            (9, 90),
+            (10, 100),
+        ]),
+    );
+
+    // InstalledDelta::merge must also clear an earlier delete when a later delta re-inserts the
+    // key.
+    let mut merged = InstalledDelta {
+        cleared: false,
+        upserts: BTreeMap::new(),
+        deletes: vec![key(1)],
+    };
+    merged.merge(InstalledDelta {
+        cleared: false,
+        upserts: BTreeMap::from([(key(1), FullRow::new(row(1, 777), Lsn(60))?)]),
+        deletes: Vec::new(),
+    });
+    assert!(merged.deletes.is_empty());
+    assert_eq!(merged.upserts.get(&key(1)).unwrap().values, row(1, 777));
+    Ok(())
+}
