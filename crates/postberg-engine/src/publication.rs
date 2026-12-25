@@ -14,6 +14,14 @@
 //! Upload workers see only immutable batches. All parent-dependent work
 //! (delete masks, manifests, index installation) stays with the coordinator.
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::sync::Mutex;
 
 use exn::ResultExt;
 
@@ -317,14 +325,14 @@ impl PublicationCoordinator {
                     found => return Ok(found),
                 },
                 FrozenRows::Staged(staged) => {
-                    if staged.deletes.binary_search(key).is_ok() {
+                    if staged.deletes.position_of(key)?.is_some() {
                         return Ok(RowLookup::Deleted);
                     }
                     let i = staged
                         .chunks
                         .partition_point(|c| c.keys.last().unwrap() < key);
                     if let Some(chunk) = staged.chunks.get(i)
-                        && let Ok(pos) = chunk.keys.binary_search(key)
+                        && let Some(pos) = chunk.keys.position_of(key)?
                     {
                         // The worker needs the write lock to install its successor
                         // and release its lease. Keep only the immutable file locator.
@@ -427,14 +435,14 @@ impl PublicationCoordinator {
                 }
                 FrozenRows::Staged(staged) => {
                     ensure!(
-                        staged.deletes.binary_search(key).is_err(),
+                        staged.deletes.position_of(key)?.is_none(),
                         EngineError::new("TOAST after tombstone")
                     );
                     let i = staged
                         .chunks
                         .partition_point(|c| c.keys.last().unwrap() < key);
                     if let Some(chunk) = staged.chunks.get(i)
-                        && let Ok(pos) = chunk.keys.binary_search(key)
+                        && let Some(pos) = chunk.keys.position_of(key)?
                     {
                         // The worker needs the write lock to install its successor
                         // and release its lease. Keep only the immutable file locator.
@@ -517,10 +525,167 @@ pub struct Upload {
     pub batch: Arc<FrozenBatch>,
     store: Arc<dyn Store>,
     pub(crate) checkpoint: Option<(Arc<Checkpoint>, Binding)>,
+    spill_index: Option<crate::SpillPool>,
+}
+#[derive(Clone)]
+struct SpilledKeyLog {
+    file: Arc<Mutex<File>>,
+    first: Option<EncodedPk>,
+    last: Option<EncodedPk>,
+    count: usize,
+}
+struct SpilledKeyWriter {
+    writer: BufWriter<File>,
+    first: Option<EncodedPk>,
+    last: Option<EncodedPk>,
+    count: usize,
+}
+impl SpilledKeyWriter {
+    fn new(pool: &crate::SpillPool) -> Result<Self> {
+        let f = tempfile::tempfile_in(&pool.dir).map_err(failure)?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(64 << 10, f),
+            first: None,
+            last: None,
+            count: 0,
+        })
+    }
+    fn push(&mut self, pk: &EncodedPk) -> Result<()> {
+        let len = u32::try_from(pk.0.len()).map_err(failure)?;
+        self.writer.write_all(&len.to_le_bytes()).map_err(failure)?;
+        self.writer.write_all(&pk.0).map_err(failure)?;
+        if self.first.is_none() {
+            self.first = Some(pk.clone());
+        }
+        self.last = Some(pk.clone());
+        self.count += 1;
+        Ok(())
+    }
+    fn finish(mut self) -> Result<SpilledKeyLog> {
+        self.writer.flush().map_err(failure)?;
+        let file = self
+            .writer
+            .into_inner()
+            .map_err(|e| failure(e.into_error()))?;
+        Ok(SpilledKeyLog {
+            file: Arc::new(Mutex::new(file)),
+            first: self.first,
+            last: self.last,
+            count: self.count,
+        })
+    }
+}
+fn read_spilled_pk(r: &mut BufReader<&mut File>) -> Result<EncodedPk> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf).map_err(failure)?;
+    let mut buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+    r.read_exact(&mut buf).map_err(failure)?;
+    Ok(EncodedPk(buf))
+}
+#[derive(Clone)]
+enum KeySet {
+    Memory(Vec<EncodedPk>),
+    Spilled(SpilledKeyLog),
+}
+impl KeySet {
+    fn from_spilled(pool: &crate::SpillPool, keys: &[EncodedPk]) -> Result<Self> {
+        let mut w = SpilledKeyWriter::new(pool)?;
+        for pk in keys {
+            w.push(pk)?;
+        }
+        Ok(Self::Spilled(w.finish()?))
+    }
+    fn first(&self) -> Option<&EncodedPk> {
+        match self {
+            Self::Memory(v) => v.first(),
+            Self::Spilled(log) => log.first.as_ref(),
+        }
+    }
+    fn last(&self) -> Option<&EncodedPk> {
+        match self {
+            Self::Memory(v) => v.last(),
+            Self::Spilled(log) => log.last.as_ref(),
+        }
+    }
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Memory(v) => retained_keys(v),
+            Self::Spilled(log) => {
+                size_of::<SpilledKeyLog>()
+                    + log.first.as_ref().map_or(0, |k| k.0.capacity() + 32)
+                    + log.last.as_ref().map_or(0, |k| k.0.capacity() + 32)
+                    + 128
+            }
+        }
+    }
+    fn position_of(&self, key: &EncodedPk) -> Result<Option<usize>> {
+        match self {
+            Self::Memory(v) => Ok(v.binary_search(key).ok()),
+            Self::Spilled(log) => {
+                let (Some(first), Some(last)) = (&log.first, &log.last) else {
+                    return Ok(None);
+                };
+                if key < first || key > last {
+                    return Ok(None);
+                }
+                let mut f = log.file.lock().unwrap();
+                f.seek(SeekFrom::Start(0)).map_err(failure)?;
+                let mut r = BufReader::with_capacity(64 << 10, &mut *f);
+                for pos in 0..log.count {
+                    match read_spilled_pk(&mut r)?.cmp(key) {
+                        std::cmp::Ordering::Equal => return Ok(Some(pos)),
+                        std::cmp::Ordering::Greater => return Ok(None),
+                        std::cmp::Ordering::Less => {}
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+    fn for_each_chunk(
+        &self,
+        max_keys: usize,
+        mut f: impl FnMut(&[EncodedPk]) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Memory(v) => {
+                if !v.is_empty() {
+                    f(v)?;
+                }
+                Ok(())
+            }
+            Self::Spilled(log) if log.count == 0 => Ok(()),
+            Self::Spilled(log) => {
+                let mut file = log.file.lock().unwrap();
+                file.seek(SeekFrom::Start(0)).map_err(failure)?;
+                let mut r = BufReader::with_capacity(64 << 10, &mut *file);
+                let mut batch = Vec::with_capacity(max_keys.min(log.count));
+                for _ in 0..log.count {
+                    batch.push(read_spilled_pk(&mut r)?);
+                    if batch.len() >= max_keys {
+                        f(&batch)?;
+                        batch.clear();
+                    }
+                }
+                if !batch.is_empty() {
+                    f(&batch)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn for_each(&self, mut f: impl FnMut(EncodedPk) -> Result<()>) -> Result<()> {
+        self.for_each_chunk(4096, |chunk| {
+            for pk in chunk {
+                f(pk.clone())?;
+            }
+            Ok(())
+        })
+    }
 }
 struct Chunk {
     file: DataFile,
-    keys: Vec<EncodedPk>,
+    keys: KeySet,
 }
 // A later transaction can still need TOAST while this batch awaits
 // installation. Switch atomically from mutable-format rows to the staged
@@ -535,9 +700,17 @@ enum FrozenRows {
 struct Staged {
     credits: Credits,
     chunks: Vec<Chunk>,
-    deletes: Vec<EncodedPk>,
+    deletes: KeySet,
     index: usize,
     views: Vec<(Arc<State>, Credits)>,
+}
+enum PendingOps {
+    Batch(Vec<IndexOp>),
+    Stream {
+        deletes: KeySet,
+        chunks: Vec<(u32, KeySet)>,
+        end_lsn: u64,
+    },
 }
 pub struct Uploaded {
     batch: Arc<FrozenBatch>,
@@ -587,18 +760,23 @@ pub(crate) fn index_entry_bytes(key_len: usize) -> usize {
     key_len * 8 + 768
 }
 impl Upload {
-    fn peak_bytes(&self, active: &MemTable) -> Result<(usize, usize)> {
+    fn peak_bytes(&self, active: &MemTable) -> Result<(usize, usize, bool)> {
         // Size the consolidated key set before acquiring a lease. Include
         // the owned PKs, changes tree, batch copies, masks and intent JSON.
+        // Backends without streaming out-of-core apply (e.g. `InMemoryPkIndex`)
+        // enforce the 256 MiB working-set limit up front; `LsmPkIndex` +
+        // `SpillPool` spill staged key logs to disk within bounded heap RAM.
         let mut index_bytes = 0usize;
         let mut largest = 0;
         let mut payload = 0usize;
         active.sizes(|key_len, size| {
-            index_bytes += index_entry_bytes(key_len);
-            ensure!(
-                index_bytes <= INDEX_LIMIT,
-                EngineError::new("atomic index working set exceeds 256 MiB")
-            );
+            index_bytes = index_bytes.saturating_add(index_entry_bytes(key_len));
+            if self.spill_index.is_none() {
+                ensure!(
+                    index_bytes <= INDEX_LIMIT,
+                    EngineError::new("atomic index working set exceeds 256 MiB")
+                );
+            }
             largest = largest.max(size);
             payload += size;
             Ok(())
@@ -610,17 +788,20 @@ impl Upload {
             chunks <= MAX_CHUNKS,
             EngineError::new("too many staged chunks")
         );
+        let spilled = self.spill_index.is_some() && index_bytes > INDEX_LIMIT;
+        let index_budget = index_bytes.min(INDEX_LIMIT);
         // Check the larger phase. The ordered commit re-enters admission
         // against its actual parent, which may have changed since freeze.
         Ok((
             publication_peak(
-                index_bytes,
+                index_budget,
                 chunks,
                 payload,
                 largest,
                 self.commit + self.deletes,
             ),
-            index_bytes,
+            index_budget,
+            spilled,
         ))
     }
     pub fn execute(self, crash: Crash) -> Result<Uploaded> {
@@ -639,7 +820,7 @@ impl Upload {
         let FrozenRows::Pending(active) = &*rows_guard else {
             bail!(EngineError::new("already staged"))
         };
-        let (peak, index) = self.peak_bytes(active)?;
+        let (peak, index, spilled) = self.peak_bytes(active)?;
         before_admission(peak)?;
         let mut credits = sizing.admit(peak)?;
         let lease = self
@@ -658,24 +839,38 @@ impl Upload {
             crash != Crash::AfterLease,
             EngineError::new("injected crash after lease")
         );
+        let spill_pool = if spilled {
+            self.spill_index.as_ref()
+        } else {
+            None
+        };
         let mut chunks = vec![];
         let mut rows = vec![];
         let mut keys = vec![];
-        let mut deletes = vec![];
+        let mut deletes_mem = vec![];
+        let mut deletes_spill = spill_pool.map(SpilledKeyWriter::new).transpose()?;
         let mut bytes = 0;
 
         let mut drain = |rows: &mut Vec<PgTuple>, keys: &mut Vec<EncodedPk>| -> Result<()> {
             if !rows.is_empty() {
+                let file = write_data(
+                    &*self.store,
+                    &self.batch.relation,
+                    rows,
+                    keys,
+                    None,
+                    lease.as_deref(),
+                )?;
+                let chunk_keys = if let Some(pool) = spill_pool {
+                    let ks = KeySet::from_spilled(pool, keys)?;
+                    keys.clear();
+                    ks
+                } else {
+                    KeySet::Memory(std::mem::take(keys))
+                };
                 chunks.push(Chunk {
-                    file: write_data(
-                        &*self.store,
-                        &self.batch.relation,
-                        rows,
-                        keys,
-                        None,
-                        lease.as_deref(),
-                    )?,
-                    keys: std::mem::take(keys),
+                    file,
+                    keys: chunk_keys,
                 });
                 rows.clear();
             }
@@ -683,7 +878,13 @@ impl Upload {
         };
         active.consolidated(&credits, |pk, op| {
             match op {
-                Mutation::Delete => deletes.push(pk),
+                Mutation::Delete => {
+                    if let Some(w) = &mut deletes_spill {
+                        w.push(&pk)?;
+                    } else {
+                        deletes_mem.push(pk);
+                    }
+                }
                 Mutation::Insert(row) | Mutation::Update(row) => {
                     bytes += row_bytes(&row);
                     keys.push(pk);
@@ -697,14 +898,18 @@ impl Upload {
             Ok(())
         })?;
         drain(&mut rows, &mut keys)?;
+        let deletes = match deletes_spill {
+            Some(w) => KeySet::Spilled(w.finish()?),
+            None => KeySet::Memory(deletes_mem),
+        };
         drop(rows);
         drop(rows_guard);
         let retained = 8192
-            + retained_keys(&deletes)
+            + deletes.retained_bytes()
             + chunks.capacity() * size_of::<Chunk>()
             + chunks
                 .iter()
-                .map(|c| retained_keys(&c.keys) + c.file.path.capacity())
+                .map(|c| c.keys.retained_bytes() + c.file.path.capacity())
                 .sum::<usize>();
         let staged = Staged {
             credits: credits.split(retained)?,
@@ -808,10 +1013,20 @@ impl Coordinator {
             spool: self.buffer.spool.clone(),
             ..Default::default()
         };
+        let spill_index = self
+            .index
+            .supports_streaming_apply()
+            .then(|| self.buffer.spool.as_ref().map(|(pool, _)| pool.clone()))
+            .flatten();
         let deletes = if self.truncate {
             0
         } else {
-            delete_peak(&self.state, self.buffer.index_upper_bound)?
+            let bound = if spill_index.is_some() {
+                self.buffer.index_upper_bound.min(INDEX_LIMIT)
+            } else {
+                self.buffer.index_upper_bound
+            };
+            delete_peak(&self.state, bound)?
         };
         let window = std::mem::replace(&mut self.buffer, next);
         let batch = Arc::new(FrozenBatch {
@@ -840,6 +1055,7 @@ impl Coordinator {
             batch,
             store: self.catalog.store(),
             checkpoint: self.publication.checkpoint.clone(),
+            spill_index,
         })
     }
     pub fn publish_uploaded(&mut self, uploaded: Uploaded, crash: Crash) -> Result<()> {
@@ -945,10 +1161,11 @@ impl Coordinator {
             }
             Ok(())
         };
-        mask(deletes)?;
-        let mut ops: Vec<_> = deletes.iter().cloned().map(IndexOp::Delete).collect();
+        deletes.for_each_chunk(4096, &mut mask)?;
+        let deletes_keys = deletes.clone();
+        let mut chunk_keys = Vec::with_capacity(staged.chunks.len());
         for chunk in &staged.chunks {
-            mask(&chunk.keys)?;
+            chunk.keys.for_each_chunk(4096, &mut mask)?;
             let id = attach(&mut next, chunk.file.clone(), batch.end_lsn)?;
             next.stats.insert(
                 id,
@@ -963,32 +1180,39 @@ impl Coordinator {
                     ..Default::default()
                 },
             );
-            for (pos, pk) in chunk.keys.iter().cloned().enumerate() {
-                ops.push(IndexOp::Put(
-                    pk,
-                    RowLocation {
-                        file_id: id,
-                        row_pos: pos.try_into().map_err(failure)?,
-                        commit_lsn: batch.end_lsn,
-                    },
-                ));
-            }
+            chunk_keys.push((id, chunk.keys.clone()));
         }
         drop(rows);
         if let Some(active) = &mut self.active
             && !active.witness.is_empty()
         {
-            for op in &ops {
-                let (pk, value) = match op {
-                    IndexOp::Delete(pk) => (pk, None),
-                    IndexOp::Put(pk, loc) => (pk, Some(*loc)),
-                    IndexOp::CasUpdateByLsn { .. } => bail!(EngineError::new("invalid CDC move")),
-                };
+            deletes_keys.for_each(|pk| {
                 if let Some(expected) = active.witness.get_mut(&checkpoint::digest(&pk.0)) {
-                    *expected = value;
+                    *expected = None;
                 }
+                Ok(())
+            })?;
+            for (id, keys) in &chunk_keys {
+                let mut pos = 0usize;
+                keys.for_each(|pk| {
+                    let row_pos = pos.try_into().map_err(failure)?;
+                    pos += 1;
+                    if let Some(expected) = active.witness.get_mut(&checkpoint::digest(&pk.0)) {
+                        *expected = Some(RowLocation {
+                            file_id: *id,
+                            row_pos,
+                            commit_lsn: batch.end_lsn,
+                        });
+                    }
+                    Ok(())
+                })?;
             }
         }
+        let pending_ops = PendingOps::Stream {
+            deletes: deletes_keys,
+            chunks: chunk_keys,
+            end_lsn: batch.end_lsn,
+        };
         let masks = if self.active.is_some() {
             changes.clone()
         } else {
@@ -1005,7 +1229,7 @@ impl Coordinator {
         });
         self.publish_for(
             next,
-            ops,
+            pending_ops,
             masks,
             PublicationKind::Overwrite {
                 reset: batch.truncate,
@@ -1142,7 +1366,16 @@ impl Coordinator {
         crash: Crash,
         proposal: Option<Proposal>,
     ) -> Result<()> {
-        self.publish_for(next, ops, masks, kind, crash, proposal, None, None)
+        self.publish_for(
+            next,
+            PendingOps::Batch(ops),
+            masks,
+            kind,
+            crash,
+            proposal,
+            None,
+            None,
+        )
     }
     #[expect(
         clippy::too_many_arguments,
@@ -1151,7 +1384,7 @@ impl Coordinator {
     fn publish_for(
         &mut self,
         mut next: State,
-        ops: Vec<IndexOp>,
+        ops: PendingOps,
         masks: BTreeMap<u32, Roaring64Bitmap>,
         kind: PublicationKind,
         crash: Crash,
@@ -1315,9 +1548,44 @@ impl Coordinator {
                 })
                 .map_err(from_exn)?;
         } else {
-            self.index
-                .apply_batch(self.relation.id, &ops, cursor(&next), reset)
-                .map_err(from_exn)?;
+            match ops {
+                PendingOps::Batch(ops) => {
+                    self.index
+                        .apply_batch(self.relation.id, &ops, cursor(&next), reset)
+                        .map_err(from_exn)?;
+                }
+                PendingOps::Stream {
+                    deletes,
+                    chunks,
+                    end_lsn,
+                } => {
+                    self.index
+                        .apply_stream(self.relation.id, cursor(&next), reset, &mut |emit| {
+                            deletes
+                                .for_each(|pk| emit(IndexOp::Delete(pk)).map_err(from_exn))
+                                .map_err(to_index)?;
+                            for (file_id, keys) in &chunks {
+                                let mut pos = 0usize;
+                                keys.for_each(|pk| {
+                                    let row_pos = pos.try_into().map_err(failure)?;
+                                    pos += 1;
+                                    emit(IndexOp::Put(
+                                        pk,
+                                        RowLocation {
+                                            file_id: *file_id,
+                                            row_pos,
+                                            commit_lsn: end_lsn,
+                                        },
+                                    ))
+                                    .map_err(from_exn)
+                                })
+                                .map_err(to_index)?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(from_exn)?;
+                }
+            }
         }
         ensure!(
             crash != Crash::AfterIndex,
@@ -2094,7 +2362,7 @@ fn truncate_releases_removed_descriptors_on_install() -> Result<()> {
         file.path = format!("{}/data/{id}.parquet", c.catalog.store().root());
         upload.chunks.push(Chunk {
             file,
-            keys: vec![EncodedPk::default().i32(id)],
+            keys: KeySet::Memory(vec![EncodedPk::default().i32(id)]),
         });
     }
     drop(rows);

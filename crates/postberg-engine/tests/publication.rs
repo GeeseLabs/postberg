@@ -1061,3 +1061,55 @@ fn bootstrap_rejects_oversized_pk_cross_chunk_duplicates_and_enforces_spool_quot
     );
     Ok(())
 }
+
+#[test]
+fn single_transaction_exceeding_256_mib_index_limit_streams_with_lsm_and_spill() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let idx_dir = dir.path().join("index");
+    let spill_dir = dir.path().join("spill");
+    let cat = Arc::new(LocalFsCatalog::new(dir.path().join("table"))?);
+    let cp_store = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(cp_store.clone(), &slot(), 1)?;
+    let idx = Arc::new(LsmPkIndex::open(&idx_dir)?);
+    let mut c = managed(cat.clone(), cp.clone(), idx)?;
+    c.configure_spill(&spill_dir, 1 << 20)?;
+
+    // Exact same single-transaction shape that exceeds `INDEX_LIMIT = 256 MiB`
+    // (`550 * (62004 * 8 + 768) = 273 MiB > 256 MiB`) and fails on `InMemoryPkIndex`.
+    let pad = "x".repeat(62_000);
+    for i in 0..550 {
+        c.insert(row(&format!("{i:04}{pad}")))?;
+    }
+    let upload = c.freeze(10)?;
+    let uploaded = upload.execute(Crash::None)?;
+    c.publish_uploaded(uploaded, Crash::None)?;
+
+    // Follow-up oversized transaction deleting the first 275 keys and updating the rest.
+    for i in 0..275 {
+        c.delete(&row(&format!("{i:04}{pad}")))?;
+    }
+    for i in 275..550 {
+        c.update(row(&format!("{i:04}{pad}")), None, false)?;
+    }
+    c.flush(20, Crash::None)?;
+
+    let live = c.live()?;
+    assert_eq!(live.len(), 275);
+    assert!(live.contains_key(&EncodedPk::default().utf8(&format!("{:04}{pad}", 275))));
+    assert!(!live.contains_key(&EncodedPk::default().utf8(&format!("{:04}{pad}", 0))));
+
+    // Cold reopen must recover all 275 surviving rows identically.
+    cp.checkpoint_only(20, [(c.binding_id(), c.published_batch_id())].into())?;
+    drop(c);
+    let reopened = Coordinator::open_managed(
+        cat,
+        Arc::new(LsmPkIndex::open(dir.path().join("reopened_index"))?),
+        None,
+        "slot",
+        3,
+        Checkpoint::acquire_after_drain(cp_store, &slot(), 2)?,
+        binding(),
+    )?;
+    assert_eq!(reopened.live()?.len(), 275);
+    Ok(())
+}
