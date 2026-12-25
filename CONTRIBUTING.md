@@ -34,7 +34,7 @@ cargo +stable test --locked --workspace --doc
 
 - Use Conventional Commits for PR titles (`feat:`, `fix:`, `docs:`, `refactor:`, `perf:`, `test:`, `ci:`, `chore:`).
 - Keep changes focused and backed by unit or integration tests.
-- All source files require the Goose Community License 1.0 license header (`Copyright 2026 Yu Lei <leiysky@scopedb.io>`); run `hawkeye format` to apply it automatically.
+- All source files require the Goose Community License 1.0 license header (`Copyright 2026 Yu Lei <leiysky@outlook.com>`); run `hawkeye format` to apply it automatically.
 
 ## Contributor License Grant
 

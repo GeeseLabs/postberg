@@ -19,7 +19,7 @@
 
 ## Engineering Standards
 
-- **License Header**: Every `Dockerfile`, `.rs`, `.toml`, `.yml`, `.yaml`, `.py`, `.sh` file must begin with the Goose Community License 1.0 header (`Copyright 2026 Yu Lei <leiysky@scopedb.io>`), enforced by `hawkeye check`.
+- **License Header**: Every `Dockerfile`, `.rs`, `.toml`, `.yml`, `.yaml`, `.py`, `.sh` file must begin with the Goose Community License 1.0 header (`Copyright 2026 Yu Lei <leiysky@outlook.com>`), enforced by `hawkeye check`.
 - **Verification Gates**:
   - `hawkeye check`
   - `taplo format --check`

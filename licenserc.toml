@@ -1,4 +1,4 @@
-# Copyright 2026 Yu Lei <leiysky@scopedb.io>
+# Copyright 2026 Yu Lei <leiysky@outlook.com>
 #
 # Licensed under the Goose Community License 1.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -40,5 +40,5 @@ includes = [
 ]
 
 [props]
-copyright_owner = "Yu Lei <leiysky@scopedb.io>"
+copyright_owner = "Yu Lei <leiysky@outlook.com>"
 inception_year = 2026
