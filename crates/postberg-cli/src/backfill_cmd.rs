@@ -585,6 +585,53 @@ pub fn run_preflight(config: Config) -> Result<()> {
     })
 }
 
+/// Convert proleptic Gregorian days since `1970-01-01` to `(year, month, day)` using
+/// exact integer arithmetic (Howard Hinnant's civil-from-days algorithm).
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m as u32, d as u32)
+}
+
+fn format_pg_date_literal(days: i32) -> String {
+    let (y, m, d) = civil_from_unix_days(i64::from(days));
+    if y <= 0 {
+        let bc = 1 - y;
+        format!("DATE '{bc:04}-{m:02}-{d:02} BC'")
+    } else {
+        format!("DATE '{y:04}-{m:02}-{d:02}'")
+    }
+}
+
+fn format_pg_timestamp_literal(us: i64, tz: bool) -> String {
+    let total_secs = us.div_euclid(1_000_000);
+    let sub_us = us.rem_euclid(1_000_000);
+    let days = total_secs.div_euclid(86_400);
+    let sod = total_secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let (y, m, d) = civil_from_unix_days(days);
+    let kind = if tz { "TIMESTAMPTZ" } else { "TIMESTAMP" };
+    let offset = if tz { "+00" } else { "" };
+    if y <= 0 {
+        let bc = 1 - y;
+        format!("{kind} '{bc:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{sub_us:06}{offset} BC'")
+    } else {
+        format!("{kind} '{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{sub_us:06}{offset}'")
+    }
+}
+
 fn build_cursor_literal_sql(
     spec: &ChunkSelectSpec,
     cursor_values: Option<&[PgValue]>,
@@ -600,21 +647,23 @@ fn build_cursor_literal_sql(
         .iter()
         .zip(&spec.pk_columns)
         .map(|(val, col)| match (col.ty, val) {
-            (_, PgValue::I16(v)) => Ok(v.to_string()),
-            (_, PgValue::I32(v)) => Ok(v.to_string()),
-            (_, PgValue::I64(v)) => Ok(v.to_string()),
+            // Parenthesize signed integers so minimum values like `(-9223372036854775808)::bigint`
+            // do not collide with PostgreSQL's `::` precedence over unary `-`.
+            (_, PgValue::I16(v)) => Ok(format!("({v})")),
+            (_, PgValue::I32(v)) => Ok(format!("({v})")),
+            (_, PgValue::I64(v)) => Ok(format!("({v})")),
             (_, PgValue::Text(s)) => Ok(format!("'{}'", s.replace('\'', "''"))),
             (_, PgValue::Bytes(b)) => Ok(format!("'\\x{}'::bytea", hex::encode(b))),
             (_, PgValue::Uuid(u)) => Ok(format!("'{}'::uuid", Uuid::from_bytes(*u))),
             (postberg_pg::PkColumnType::Date, PgValue::Date(days)) => {
-                Ok(format!("(DATE '1970-01-01' + ({days})::int)"))
+                Ok(format_pg_date_literal(*days))
             }
-            (postberg_pg::PkColumnType::Timestamp, PgValue::Timestamp(us)) => Ok(format!(
-                "(TIMESTAMP '1970-01-01 00:00:00' + ({us})::bigint * INTERVAL '1 microsecond')"
-            )),
-            (postberg_pg::PkColumnType::Timestamptz, PgValue::Timestamp(us)) => Ok(format!(
-                "(TIMESTAMPTZ '1970-01-01 00:00:00+00' + ({us})::bigint * INTERVAL '1 microsecond')"
-            )),
+            (postberg_pg::PkColumnType::Timestamp, PgValue::Timestamp(us)) => {
+                Ok(format_pg_timestamp_literal(*us, false))
+            }
+            (postberg_pg::PkColumnType::Timestamptz, PgValue::Timestamp(us)) => {
+                Ok(format_pg_timestamp_literal(*us, true))
+            }
             other => exn::bail!(CliError::new(format!(
                 "unsupported backfill cursor PK value {other:?}"
             ))),
@@ -752,6 +801,13 @@ impl BackfillTableCodec {
     }
 }
 
+fn backfill_relation_compatible(expected: &Relation, wire: &Relation) -> bool {
+    expected.columns.len() == wire.columns.len()
+        && expected.columns.iter().zip(&wire.columns).all(|(e, w)| {
+            e.name == w.name && e.oid == w.oid && e.typmod == w.typmod && e.key == w.key
+        })
+}
+
 #[derive(Default)]
 struct StreamedBackfillTx {
     /// `(subxid, rel_id, change)` tuples received for this streamed top-level transaction.
@@ -791,6 +847,23 @@ fn apply_backfill_wal_frame(
     };
 
     match frame.event {
+        Event::Relation(wire_rel) => {
+            let oid = wire_rel.id;
+            let interested = active_stream_xid.is_some() || oid == target_rel_id;
+            if interested
+                && let Some(codec) = tables.get(&oid)
+                && !backfill_relation_compatible(&codec.rel, &wire_rel)
+            {
+                push_change(
+                    oid,
+                    BackfillChange::SchemaBarrier { compatible: false },
+                    frame.xid,
+                    *active_stream_xid,
+                    streamed_xids,
+                    current_changes,
+                );
+            }
+        }
         Event::Begin { .. } => {
             current_changes.clear();
         }
@@ -2784,12 +2857,15 @@ mod tests {
     }
 
     #[test]
-    fn cursor_literal_sql_supports_date_timestamp_timestamptz_uuid_and_bytea() -> Result<()> {
+    fn cursor_literal_sql_supports_exact_temporal_min_ints_uuid_and_bytea() -> Result<()> {
         let spec = ChunkSelectSpec {
             schema: "public".into(),
             table: "events".into(),
             is_partitioned_root: false,
             all_columns: vec![
+                "s".into(),
+                "i".into(),
+                "l".into(),
                 "d".into(),
                 "ts".into(),
                 "tstz".into(),
@@ -2797,6 +2873,18 @@ mod tests {
                 "b".into(),
             ],
             pk_columns: vec![
+                PkColumnSpec {
+                    name: "s".into(),
+                    ty: PkColumnType::Int2,
+                },
+                PkColumnSpec {
+                    name: "i".into(),
+                    ty: PkColumnType::Int4,
+                },
+                PkColumnSpec {
+                    name: "l".into(),
+                    ty: PkColumnType::Int8,
+                },
                 PkColumnSpec {
                     name: "d".into(),
                     ty: PkColumnType::Date,
@@ -2823,25 +2911,31 @@ mod tests {
             lock_timeout_ms: 1000,
             statement_timeout_ms: 5000,
         };
+        // `10_000_000_000_000_003` exceeds 2^53 (float8 mantissa) and would round to `.000004`
+        // under `bigint * INTERVAL '1 microsecond'`.
         let sql = build_cursor_literal_sql(
             &spec,
             Some(&[
-                PgValue::Date(-10),
-                PgValue::Timestamp(1_234_567),
-                PgValue::Timestamp(-987_654),
+                PgValue::I16(i16::MIN),
+                PgValue::I32(i32::MIN),
+                PgValue::I64(i64::MIN),
+                PgValue::Date(-719_528), // 0001-01-01 BC
+                PgValue::Timestamp(10_000_000_000_000_003),
+                PgValue::Timestamp(-1),
                 PgValue::Uuid([0x11; 16]),
                 PgValue::Bytes(vec![0xde, 0xad]),
             ]),
         )?;
-        assert!(sql.contains("(DATE '1970-01-01' + (-10)::int)"), "{sql}");
+        assert!(sql.contains("(-32768)::smallint"), "{sql}");
+        assert!(sql.contains("(-2147483648)::integer"), "{sql}");
+        assert!(sql.contains("(-9223372036854775808)::bigint"), "{sql}");
+        assert!(sql.contains("DATE '0001-01-01 BC'"), "{sql}");
         assert!(
-            sql.contains(
-                "(TIMESTAMP '1970-01-01 00:00:00' + (1234567)::bigint * INTERVAL '1 microsecond')"
-            ),
+            sql.contains("TIMESTAMP '2286-11-20 17:46:40.000003'"),
             "{sql}"
         );
         assert!(
-            sql.contains("(TIMESTAMPTZ '1970-01-01 00:00:00+00' + (-987654)::bigint * INTERVAL '1 microsecond')"),
+            sql.contains("TIMESTAMPTZ '1969-12-31 23:59:59.999999+00'"),
             "{sql}"
         );
         assert!(
@@ -2849,6 +2943,126 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("'\\xdead'::bytea"), "{sql}");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_backfill_wal_frame_injects_schema_barrier_on_same_width_ddl() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Relation {
+            id: 10,
+            namespace: "public".into(),
+            name: "t".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    id: 1,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    name: "val".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: false,
+                    id: 2,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: BTreeMap::new(),
+            relfilenode: None,
+        };
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let tables = BTreeMap::from([(
+            10,
+            BackfillTableCodec {
+                rel: rel.clone(),
+                pk_specs: pk_specs.clone(),
+                pk_positions: vec![0],
+            },
+        )]);
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(encode_pk_v1(&pk_specs, &row[..1]).unwrap()))
+        };
+
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+        let mut att =
+            Attempt::register("t:10".into(), 1, 0, bf.working.clone(), dir.path(), 1 << 20)
+                .map_err(from_exn)?;
+        let id = att.id.clone();
+        assert!(att.signal(&id, Signal::Low(Lsn(20))));
+        assert!(att.signal(
+            &id,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(1), PgValue::I32(42)]],
+                eof: true,
+            }
+        ));
+        assert!(att.signal(&id, Signal::High(Lsn(50))));
+
+        // Same-width type change on column 2 (`int4` -> `float4`).
+        let mut mutated_rel = rel.clone();
+        mutated_rel.columns[1].oid = 700; // float4
+
+        let mut streamed_xids = BTreeMap::new();
+        let mut current = Vec::new();
+        let mut active = None;
+        for frame in [
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Begin {
+                    final_lsn: 30,
+                    time: 0,
+                    xid: 700,
+                },
+            },
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Relation(mutated_rel),
+            },
+            postberg_pg::Frame {
+                xid: None,
+                event: Event::Commit {
+                    lsn: 30,
+                    end: 30,
+                    time: 0,
+                },
+            },
+        ] {
+            apply_backfill_wal_frame(
+                frame,
+                10,
+                &tables,
+                10,
+                &mut att,
+                &mut streamed_xids,
+                &mut current,
+                &mut active,
+            )?;
+        }
+        let err = bf
+            .install_delta(att, &encode)
+            .expect_err("incompatible Event::Relation must fail backfill via SchemaBarrier");
+        assert!(err.to_string().contains("incompatible DDL"), "{err}");
         Ok(())
     }
 }

@@ -574,3 +574,251 @@ fn unchanged_toast_resolves_from_sql_page_and_committed_prefix_and_skips_deferre
     );
     Ok(())
 }
+
+#[test]
+fn cross_time_sql_toast_isolation_and_composite_pk_unchanged_fail_closed() -> Result<()> {
+    let dir = tempdir().unwrap();
+
+    // 1. Pre-LOW (`at <= low`) PK-migrating update MUST NOT read future `sql.get(old_pk)`.
+    {
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: Some(key(2)),
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )?;
+        let mut a = Attempt::register(
+            "t:prelow".into(),
+            1,
+            1,
+            bf.working.clone(),
+            dir.path(),
+            1 << 20,
+        )?;
+        let id = a.id.clone();
+        assert!(a.signal(&id, Signal::Low(Lsn(30))));
+        assert!(a.signal(
+            &id,
+            Signal::Page {
+                rows: vec![vec![V::I32(5), V::Text("future-poison-5".into())]],
+                eof: false,
+            }
+        ));
+        assert!(a.signal(&id, Signal::High(Lsn(60))));
+        // At LSN 20 (<= low 30), key 5 migrates into covered prefix key 1 with Unchanged TOAST.
+        // Reading `sql` (snapshot >= 30) would copy "future-poison-5" into key 1!
+        a.hold(&tx(
+            20,
+            vec![Change::Update {
+                old_pk: key(5),
+                before: None,
+                after: vec![V::I32(1), V::Unchanged],
+            }],
+        ))?;
+        let err = bf
+            .install_delta_with_resolver(a, &encode, &mut |_| Ok(None))
+            .expect_err("pre-LOW update must never borrow TOAST from future SQL snapshot");
+        assert!(err.to_string().contains("unresolved TOAST"), "{err}");
+    }
+
+    // 2. In-window (`at > low`) PK-changing update (`old_pk != new_pk`) MUST NOT borrow TOAST
+    //    directly from `sql` OR transitively from a prior in-place update that borrowed `sql`.
+    for two_step in [false, true] {
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )?;
+        let mut a = Attempt::register(
+            "t:pkchg".into(),
+            1,
+            0,
+            bf.working.clone(),
+            dir.path(),
+            1 << 20,
+        )?;
+        let id = a.id.clone();
+        assert!(a.signal(&id, Signal::Low(Lsn(20))));
+        assert!(a.signal(
+            &id,
+            Signal::Page {
+                rows: vec![
+                    vec![V::I32(3), V::Text("future-reused-3".into())],
+                    vec![V::I32(10), V::Text("tail".into())],
+                ],
+                eof: true,
+            }
+        ));
+        assert!(a.signal(&id, Signal::High(Lsn(60))));
+        let mut changes = Vec::new();
+        if two_step {
+            changes.push(Change::Update {
+                old_pk: key(3),
+                before: None,
+                after: vec![V::I32(3), V::Unchanged],
+            });
+        }
+        changes.push(Change::Update {
+            old_pk: key(3),
+            before: None,
+            after: vec![V::I32(4), V::Unchanged],
+        });
+        a.hold(&tx(30, changes))?;
+        let err = bf
+            .install_delta_with_resolver(a, &encode, &mut |_| Ok(None))
+            .expect_err("PK-changing update must not copy TOAST from future SQL snapshot");
+        assert!(err.to_string().contains("unresolved TOAST"), "{err}");
+    }
+
+    // 3. Composite PK `(k1, k2)` where an unscanned row `(10, 1)` mutates `k1 -> 1` while `k2` is
+    //    `V::Unchanged` MUST fail closed instead of silently dropping the migrated row.
+    {
+        let comp_encode = |r: &[V]| -> postberg_engine::Result<EncodedPkKey> {
+            match (&r[0], &r[1]) {
+                (V::I32(k1), V::I32(k2)) => {
+                    let mut bytes = Vec::with_capacity(8);
+                    bytes.extend_from_slice(&((*k1 as u32) ^ 0x8000_0000).to_be_bytes());
+                    bytes.extend_from_slice(&((*k2 as u32) ^ 0x8000_0000).to_be_bytes());
+                    Ok(EncodedPkKey(bytes))
+                }
+                _ => exn::bail!(postberg_engine::EngineError::new(
+                    "non-concrete composite pk"
+                )),
+            }
+        };
+        let cov_key = comp_encode(&[V::I32(5), V::I32(1)])?;
+        let old_key = comp_encode(&[V::I32(10), V::I32(1)])?;
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: Some(cov_key),
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )?;
+        let mut a = Attempt::register(
+            "t:comp".into(),
+            1,
+            1,
+            bf.working.clone(),
+            dir.path(),
+            1 << 20,
+        )?;
+        let id = a.id.clone();
+        assert!(a.signal(&id, Signal::Low(Lsn(20))));
+        assert!(a.signal(
+            &id,
+            Signal::Page {
+                rows: vec![vec![V::I32(6), V::I32(1), V::Text("p6".into())]],
+                eof: false,
+            }
+        ));
+        assert!(a.signal(&id, Signal::High(Lsn(60))));
+        a.hold(&tx(
+            30,
+            vec![Change::Update {
+                old_pk: old_key,
+                before: None,
+                after: vec![V::I32(1), V::Unchanged, V::Text("migrated".into())],
+            }],
+        ))?;
+        let err = bf
+            .install_delta_with_resolver(a, &comp_encode, &mut |_| Ok(None))
+            .expect_err("composite PK with Unchanged key column must fail closed");
+        assert!(err.to_string().contains("unresolved TOAST"), "{err}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn resolve_committed_row_returns_ok_none_on_tombstone_and_truncate() -> Result<()> {
+    use std::sync::Arc;
+
+    use postberg_engine::Coordinator;
+    use postberg_iceberg::LocalFsCatalog;
+    use postberg_index::InMemoryPkIndex;
+    use postberg_pg::Column;
+    use postberg_pg::Relation;
+
+    let dir = tempdir().unwrap();
+    let rel = Relation {
+        id: 42,
+        namespace: "public".into(),
+        name: "t".into(),
+        identity: b'd',
+        columns: vec![
+            Column {
+                name: "id".into(),
+                oid: 23,
+                typmod: -1,
+                key: true,
+                id: 1,
+                attnum: 1,
+                initial_default: None,
+            },
+            Column {
+                name: "val".into(),
+                oid: 25,
+                typmod: -1,
+                key: false,
+                id: 2,
+                attnum: 2,
+                initial_default: None,
+            },
+        ],
+        attnum_field_ids: BTreeMap::new(),
+        relfilenode: None,
+    };
+    let catalog = Arc::new(LocalFsCatalog::new(dir.path().join("cat"))?);
+    let index = Arc::new(InMemoryPkIndex::default());
+    let mut coord = Coordinator::open(catalog, index, Some(rel), "slot", 3)?;
+    coord.insert(vec![V::I32(1), V::Text("live".into())])?;
+    assert_eq!(
+        coord.resolve_committed_row(&vec![V::I32(1), V::Null])?,
+        Some(vec![V::I32(1), V::Text("live".into())])
+    );
+    // Tombstone in active buffer MUST return Ok(None), NOT Err("TOAST after tombstone")!
+    coord.delete(&vec![V::I32(1), V::Null])?;
+    assert_eq!(
+        coord.resolve_committed_row(&vec![V::I32(1), V::Null])?,
+        None
+    );
+
+    // Committed row followed by pending delete in buffer must also return Ok(None).
+    coord.insert(vec![V::I32(2), V::Text("committed".into())])?;
+    coord.flush(10, postberg_engine::Crash::None)?;
+    assert_eq!(
+        coord.resolve_committed_row(&vec![V::I32(2), V::Null])?,
+        Some(vec![V::I32(2), V::Text("committed".into())])
+    );
+    coord.delete(&vec![V::I32(2), V::Null])?;
+    assert_eq!(
+        coord.resolve_committed_row(&vec![V::I32(2), V::Null])?,
+        None
+    );
+
+    // Truncate flag returns Ok(None) cleanly.
+    coord.insert(vec![V::I32(3), V::Text("tr".into())])?;
+    coord.flush(20, postberg_engine::Crash::None)?;
+    coord.truncate();
+    assert_eq!(
+        coord.resolve_committed_row(&vec![V::I32(3), V::Null])?,
+        None
+    );
+    Ok(())
+}

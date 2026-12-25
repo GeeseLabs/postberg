@@ -561,6 +561,13 @@ pub(crate) struct MemTable {
     pub bytes: usize,
     credits: crate::Credits,
 }
+#[derive(Debug)]
+pub(crate) enum RowLookup {
+    Present(PgTuple, crate::Credits),
+    Deleted,
+    Miss,
+}
+
 impl MemTable {
     // Move the hot history into the transaction. Replay failure poisons
     // the entire window, so no rollback copy is necessary.
@@ -586,13 +593,21 @@ impl MemTable {
             .map(|v| spill.read(&v, None))
             .transpose()
     }
+    pub(crate) fn lookup_row(&self, key: &EncodedPk) -> Result<RowLookup> {
+        let Some((e, credits)) = self.lookup(key)? else {
+            return Ok(RowLookup::Miss);
+        };
+        Ok(match e.op {
+            Some(Mutation::Insert(row) | Mutation::Update(row)) => RowLookup::Present(row, credits),
+            Some(Mutation::Delete) | None => RowLookup::Deleted,
+        })
+    }
     pub fn resolve(&self, key: &EncodedPk) -> Result<Option<(PgTuple, crate::Credits)>> {
-        self.lookup(key)?
-            .map(|(e, credits)| match e.op {
-                Some(Mutation::Insert(row) | Mutation::Update(row)) => Ok((row, credits)),
-                _ => bail!(EngineError::new("TOAST after tombstone")),
-            })
-            .transpose()
+        match self.lookup_row(key)? {
+            RowLookup::Present(row, credits) => Ok(Some((row, credits))),
+            RowLookup::Deleted => bail!(EngineError::new("TOAST after tombstone")),
+            RowLookup::Miss => Ok(None),
+        }
     }
     fn spill(&mut self, pool: &SpillPool) -> Result<()> {
         if self.spill.is_none() {
@@ -859,11 +874,18 @@ impl Window {
         self.seq = seq;
         self.end = end;
     }
-    pub fn resolve(&self, pk: &EncodedPk) -> Result<Option<(PgTuple, crate::Credits)>> {
-        if let Some(row) = self.tx.resolve(pk)? {
-            return Ok(Some(row));
+    pub(crate) fn lookup_row(&self, pk: &EncodedPk) -> Result<RowLookup> {
+        match self.tx.lookup_row(pk)? {
+            RowLookup::Miss => self.active.lookup_row(pk),
+            found => Ok(found),
         }
-        self.active.resolve(pk)
+    }
+    pub fn resolve(&self, pk: &EncodedPk) -> Result<Option<(PgTuple, crate::Credits)>> {
+        match self.lookup_row(pk)? {
+            RowLookup::Present(row, credits) => Ok(Some((row, credits))),
+            RowLookup::Deleted => bail!(EngineError::new("TOAST after tombstone")),
+            RowLookup::Miss => Ok(None),
+        }
     }
     pub fn push(&mut self, key: EncodedPk, op: Mutation) -> Result<()> {
         ensure!(

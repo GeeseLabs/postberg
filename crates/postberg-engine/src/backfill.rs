@@ -269,14 +269,19 @@ pub enum Route {
 /// updates on unscanned future rows skip cleanly without spurious TOAST errors,
 /// while updates moving into or within the covered region never silently turn
 /// unchanged TOAST into SQL `NULL`.
+struct ResolvedOld {
+    row: FullRow,
+    from_sql: bool,
+}
+
 fn endpoints_routed(
     change: Change,
     at: Lsn,
     working: &WorkingCursor,
     open: Option<&WindowHigh>,
-    lookup: impl FnOnce(&EncodedPkKey) -> Result<Option<FullRow>>,
+    lookup: impl FnOnce(&EncodedPkKey, bool) -> Result<Option<ResolvedOld>>,
     encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
-) -> Result<Vec<Entry>> {
+) -> Result<Vec<(EncodedPkKey, Override, bool)>> {
     match change {
         Change::Insert(v) => {
             let row = FullRow::new(v, at)?;
@@ -284,14 +289,14 @@ fn endpoints_routed(
             if route(working, open, &k) == Route::DeferFutureScan {
                 Ok(Vec::new())
             } else {
-                Ok(vec![(k, Override::Present(row))])
+                Ok(vec![(k, Override::Present(row), false)])
             }
         }
         Change::Delete(k) => {
             if route(working, open, &k) == Route::DeferFutureScan {
                 Ok(Vec::new())
             } else {
-                Ok(vec![(k, Override::Absent)])
+                Ok(vec![(k, Override::Absent, false)])
             }
         }
         Change::Update {
@@ -302,32 +307,42 @@ fn endpoints_routed(
             let old_covered = route(working, open, &old_pk) != Route::DeferFutureScan;
             let mut out = Vec::with_capacity(2);
             if old_covered {
-                out.push((old_pk.clone(), Override::Absent));
+                out.push((old_pk.clone(), Override::Absent, false));
             }
             if !after.contains(&V::Unchanged) {
                 let new_pk = encode(&after)?;
                 if route(working, open, &new_pk) != Route::DeferFutureScan {
-                    out.push((new_pk, Override::Present(FullRow::new(after, at)?)));
+                    out.push((new_pk, Override::Present(FullRow::new(after, at)?), false));
                 }
                 return Ok(out);
             }
             // If `after` has no unchanged PK columns, we can route `new_pk` before
             // fetching TOAST; if `new_pk` is also deferred to a future chunk scan,
             // skip TOAST resolution cleanly.
-            if let Ok(new_pk) = encode(&after)
-                && route(working, open, &new_pk) == Route::DeferFutureScan
-            {
-                return Ok(out);
-            }
-            // If a PK column itself is `V::Unchanged` and `before` is absent, PG only
-            // omits concrete PK values when they equal `old_pk`, so an uncovered `old_pk`
-            // implies `new_pk == old_pk` is also uncovered.
+            //
+            // Cross-time causality: `sql` was captured at a snapshot `S >= low` that
+            // may be strictly later than `at`. Reading `sql` is only safe when
+            // `open.is_some()` (`at > low`) AND `new_pk == old_pk` (in-place update on
+            // the same key). For `at <= low` or PK-changing updates (`old_pk != new_pk`),
+            // `sql` could hold a future re-inserted row at `old_pk`, so we forbid `sql`
+            // and require a causal source (`overrides`/`self.rows`/`committed`/`before`).
+            let allow_sql = match encode(&after) {
+                Ok(new_pk) => {
+                    if route(working, open, &new_pk) == Route::DeferFutureScan {
+                        return Ok(out);
+                    }
+                    open.is_some() && new_pk == old_pk
+                }
+                // A PK column itself is `V::Unchanged`: `new_pk` is unknown (a composite PK
+                // may have mutated another PK column to migrate into the covered range), so
+                // never assume `new_pk == old_pk` and never silently drop the update.
+                Err(_) => false,
+            };
             let mut origins = vec![at; after.len()];
-            let old = match lookup(&old_pk)? {
-                Some(old) => old,
+            let (old, from_sql) = match lookup(&old_pk, allow_sql)? {
+                Some(found) => (found.row, found.from_sql),
                 None => match before {
-                    Some(b) => FullRow::new(b, at)?,
-                    None if !old_covered && encode(&after).is_err() => return Ok(out),
+                    Some(b) => (FullRow::new(b, at)?, false),
                     None => bail!(EngineError::new("unresolved TOAST requires FULL")),
                 },
             };
@@ -351,6 +366,7 @@ fn endpoints_routed(
                         values: after,
                         origins,
                     }),
+                    from_sql,
                 ));
             }
             Ok(out)
@@ -560,15 +576,22 @@ impl Backfill {
                     ensure!(compatible, EngineError::new("incompatible DDL"))
                 }
                 other => {
-                    let lookup = |k: &EncodedPkKey| {
+                    let lookup = |k: &EncodedPkKey, _allow_sql: bool| {
                         Ok(match delta.get(k) {
-                            Some(Override::Present(row)) => Some(row.clone()),
+                            Some(Override::Present(row)) => Some(ResolvedOld {
+                                row: row.clone(),
+                                from_sql: false,
+                            }),
                             Some(Override::Absent) => None,
-                            None if !cleared => self.rows.get(k).cloned(),
+                            None if !cleared => self.rows.get(k).cloned().map(|row| ResolvedOld {
+                                row,
+                                from_sql: false,
+                            }),
                             None => None,
                         })
                     };
-                    for (k, v) in endpoints_routed(other, at, &self.working, None, lookup, encode)?
+                    for (k, v, _) in
+                        endpoints_routed(other, at, &self.working, None, lookup, encode)?
                     {
                         delta.insert(k, v);
                     }
@@ -663,6 +686,7 @@ impl Backfill {
             )
         };
         let mut cleared = false;
+        let mut sql_borrowed = std::collections::BTreeSet::<EncodedPkKey>::new();
         let records =
             serde_json::Deserializer::from_reader(BufReader::new(wal.reopen().map_err(failure)?))
                 .into_iter::<Transaction>();
@@ -684,24 +708,44 @@ impl Backfill {
                         overrides.pending.clear();
                         overrides.runs.clear();
                         overrides.used = 0;
+                        sql_borrowed.clear();
                     }
                     Change::SchemaBarrier { compatible } => {
                         ensure!(compatible, EngineError::new("incompatible DDL"))
                     }
                     other => {
                         let committed_lsn = self.working.0.committed_cut_lsn;
-                        let lookup = |k: &EncodedPkKey| {
+                        let lookup = |k: &EncodedPkKey, allow_sql: bool| {
                             Ok(match overrides.get(k)? {
-                                Some(Override::Present(row)) => Some(row),
+                                Some(Override::Present(row)) => {
+                                    let borrowed = sql_borrowed.contains(k);
+                                    if borrowed && !allow_sql {
+                                        None
+                                    } else {
+                                        Some(ResolvedOld {
+                                            row,
+                                            from_sql: borrowed,
+                                        })
+                                    }
+                                }
                                 Some(Override::Absent) => None,
                                 None => {
-                                    if let Some(row) = sql.get(k) {
-                                        Some(row.clone())
+                                    if allow_sql && let Some(row) = sql.get(k) {
+                                        Some(ResolvedOld {
+                                            row: row.clone(),
+                                            from_sql: true,
+                                        })
                                     } else if !cleared {
                                         if let Some(row) = self.rows.get(k) {
-                                            Some(row.clone())
+                                            Some(ResolvedOld {
+                                                row: row.clone(),
+                                                from_sql: false,
+                                            })
                                         } else if let Some(vals) = resolve_committed(k)? {
-                                            Some(FullRow::new(vals, committed_lsn)?)
+                                            Some(ResolvedOld {
+                                                row: FullRow::new(vals, committed_lsn)?,
+                                                from_sql: false,
+                                            })
                                         } else {
                                             None
                                         }
@@ -711,9 +755,14 @@ impl Backfill {
                                 }
                             })
                         };
-                        for (key, value) in
+                        for (key, value, borrowed_sql) in
                             endpoints_routed(other, at, &self.working, open, lookup, encode)?
                         {
+                            if borrowed_sql {
+                                sql_borrowed.insert(key.clone());
+                            } else {
+                                sql_borrowed.remove(&key);
+                            }
                             overrides.put(key, value)?;
                         }
                     }
