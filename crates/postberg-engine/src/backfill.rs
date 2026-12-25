@@ -263,57 +263,97 @@ pub enum Route {
 
 /// Resolve before extracting the new key, including unchanged PK columns.
 /// The caller supplies the same ordered PK codec used by the fenced scan.
-fn endpoints(
+///
+/// Only resolves `V::Unchanged` TOAST columns when the resulting row actually
+/// lands in the covered region (`new_route != DeferFutureScan`), so unrelated
+/// updates on unscanned future rows skip cleanly without spurious TOAST errors,
+/// while updates moving into or within the covered region never silently turn
+/// unchanged TOAST into SQL `NULL`.
+fn endpoints_routed(
     change: Change,
     at: Lsn,
+    working: &WorkingCursor,
+    open: Option<&WindowHigh>,
     lookup: impl FnOnce(&EncodedPkKey) -> Result<Option<FullRow>>,
     encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
 ) -> Result<Vec<Entry>> {
     match change {
         Change::Insert(v) => {
             let row = FullRow::new(v, at)?;
-            Ok(vec![(encode(&row.values)?, Override::Present(row))])
+            let k = encode(&row.values)?;
+            if route(working, open, &k) == Route::DeferFutureScan {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![(k, Override::Present(row))])
+            }
         }
-        Change::Delete(k) => Ok(vec![(k, Override::Absent)]),
+        Change::Delete(k) => {
+            if route(working, open, &k) == Route::DeferFutureScan {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![(k, Override::Absent)])
+            }
+        }
         Change::Update {
             old_pk,
             before,
             mut after,
         } => {
+            let old_covered = route(working, open, &old_pk) != Route::DeferFutureScan;
+            let mut out = Vec::with_capacity(2);
+            if old_covered {
+                out.push((old_pk.clone(), Override::Absent));
+            }
+            if !after.contains(&V::Unchanged) {
+                let new_pk = encode(&after)?;
+                if route(working, open, &new_pk) != Route::DeferFutureScan {
+                    out.push((new_pk, Override::Present(FullRow::new(after, at)?)));
+                }
+                return Ok(out);
+            }
+            // If `after` has no unchanged PK columns, we can route `new_pk` before
+            // fetching TOAST; if `new_pk` is also deferred to a future chunk scan,
+            // skip TOAST resolution cleanly.
+            if let Ok(new_pk) = encode(&after)
+                && route(working, open, &new_pk) == Route::DeferFutureScan
+            {
+                return Ok(out);
+            }
+            // If a PK column itself is `V::Unchanged` and `before` is absent, PG only
+            // omits concrete PK values when they equal `old_pk`, so an uncovered `old_pk`
+            // implies `new_pk == old_pk` is also uncovered.
             let mut origins = vec![at; after.len()];
-            if after.contains(&V::Unchanged) {
-                let old = match lookup(&old_pk)? {
-                    Some(old) => old,
-                    None => FullRow::new(
-                        before
-                            .ok_or_raise(|| EngineError::new("unresolved TOAST requires FULL"))?,
-                        at,
-                    )?,
-                };
-                ensure!(
-                    old.values.len() == after.len()
-                        && old.origins.len() == after.len()
-                        && encode(&old.values)? == old_pk,
-                    EngineError::new("old row mismatch")
-                );
-                for (i, v) in after.iter_mut().enumerate() {
-                    if *v == V::Unchanged {
-                        *v = old.values[i].clone();
-                        origins[i] = old.origins[i];
-                    }
+            let old = match lookup(&old_pk)? {
+                Some(old) => old,
+                None => match before {
+                    Some(b) => FullRow::new(b, at)?,
+                    None if !old_covered && encode(&after).is_err() => return Ok(out),
+                    None => bail!(EngineError::new("unresolved TOAST requires FULL")),
+                },
+            };
+            ensure!(
+                old.values.len() == after.len()
+                    && old.origins.len() == after.len()
+                    && encode(&old.values)? == old_pk,
+                EngineError::new("old row mismatch")
+            );
+            for (i, v) in after.iter_mut().enumerate() {
+                if *v == V::Unchanged {
+                    *v = old.values[i].clone();
+                    origins[i] = old.origins[i];
                 }
             }
             let new_pk = encode(&after)?;
-            Ok(vec![
-                (old_pk, Override::Absent),
-                (
+            if route(working, open, &new_pk) != Route::DeferFutureScan {
+                out.push((
                     new_pk,
                     Override::Present(FullRow {
                         values: after,
                         origins,
                     }),
-                ),
-            ])
+                ));
+            }
+            Ok(out)
         }
         _ => bail!(EngineError::new("expected row change")),
     }
@@ -528,10 +568,9 @@ impl Backfill {
                             None => None,
                         })
                     };
-                    for (k, v) in endpoints(other, at, lookup, encode)? {
-                        if route(&self.working, None, &k) == Route::PrefixOverlay {
-                            delta.insert(k, v);
-                        }
+                    for (k, v) in endpoints_routed(other, at, &self.working, None, lookup, encode)?
+                    {
+                        delta.insert(k, v);
                     }
                 }
             }
@@ -575,6 +614,15 @@ impl Backfill {
         &mut self,
         attempt: Attempt,
         encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
+    ) -> Result<InstalledDelta> {
+        self.install_delta_with_resolver(attempt, encode, &mut |_| Ok(None))
+    }
+
+    pub fn install_delta_with_resolver(
+        &mut self,
+        attempt: Attempt,
+        encode: &impl Fn(&[V]) -> Result<EncodedPkKey>,
+        resolve_committed: &mut impl FnMut(&EncodedPkKey) -> Result<Option<Vec<V>>>,
     ) -> Result<InstalledDelta> {
         let Attempt {
             id,
@@ -641,18 +689,32 @@ impl Backfill {
                         ensure!(compatible, EngineError::new("incompatible DDL"))
                     }
                     other => {
+                        let committed_lsn = self.working.0.committed_cut_lsn;
                         let lookup = |k: &EncodedPkKey| {
                             Ok(match overrides.get(k)? {
                                 Some(Override::Present(row)) => Some(row),
                                 Some(Override::Absent) => None,
-                                None if !cleared => self.rows.get(k).cloned(),
-                                None => None,
+                                None => {
+                                    if let Some(row) = sql.get(k) {
+                                        Some(row.clone())
+                                    } else if !cleared {
+                                        if let Some(row) = self.rows.get(k) {
+                                            Some(row.clone())
+                                        } else if let Some(vals) = resolve_committed(k)? {
+                                            Some(FullRow::new(vals, committed_lsn)?)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
                             })
                         };
-                        for (key, value) in endpoints(other, at, lookup, encode)? {
-                            if route(&self.working, open, &key) != Route::DeferFutureScan {
-                                overrides.put(key, value)?;
-                            }
+                        for (key, value) in
+                            endpoints_routed(other, at, &self.working, open, lookup, encode)?
+                        {
+                            overrides.put(key, value)?;
                         }
                     }
                 }

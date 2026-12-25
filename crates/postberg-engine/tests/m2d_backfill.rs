@@ -461,3 +461,116 @@ fn spilled_tombstone_does_not_kill_subsequent_insert_and_matches_in_memory() -> 
     assert_eq!(merged.upserts.get(&key(1)).unwrap().values, row(1, 777));
     Ok(())
 }
+
+#[test]
+fn unchanged_toast_resolves_from_sql_page_and_committed_prefix_and_skips_deferred_future_rows()
+-> Result<()> {
+    let dir = tempdir().unwrap();
+    let mut bf = Backfill::recover(
+        DurableCursor(PartialCoverageDescriptor {
+            committed_pk: Some(key(2)),
+            committed_cut_lsn: Lsn(10),
+            mandatory_future_scan_obligation: true,
+            reset_generation: 0,
+            membership_epoch: 1,
+            complete: false,
+        }),
+        BTreeMap::new(),
+    )?;
+
+    // Chunk 2 scans keys [3, 5] (not EOF).
+    let mut a = Attempt::register("t:1".into(), 1, 1, bf.working.clone(), dir.path(), 1 << 20)?;
+    let id = a.id.clone();
+    assert!(a.signal(&id, Signal::Low(Lsn(20))));
+    assert!(a.signal(
+        &id,
+        Signal::Page {
+            rows: vec![
+                vec![V::I32(3), V::Text("sql-toast-3".into())],
+                vec![V::I32(5), V::Text("sql-toast-5".into())],
+            ],
+            eof: false,
+        }
+    ));
+    assert!(a.signal(&id, Signal::High(Lsn(60))));
+
+    // 1. Update on unscanned future row key=99 with unchanged TOAST & before=None MUST skip
+    //    cleanly.
+    // 2. Update moving covered prefix key=1 (already evicted from `bf.rows`) -> key=4 resolves via
+    //    `resolve_committed`.
+    // 3. Update on current SQL-page row key=3 -> key=3 with unchanged TOAST resolves from `sql`.
+    // 4. Update moving covered key=5 -> unscanned future key=99 emits only delete(5) without TOAST
+    //    error.
+    a.hold(&tx(
+        25,
+        vec![
+            Change::Update {
+                old_pk: key(99),
+                before: None,
+                after: vec![V::I32(99), V::Unchanged],
+            },
+            Change::Update {
+                old_pk: key(1),
+                before: None,
+                after: vec![V::I32(4), V::Unchanged],
+            },
+            Change::Update {
+                old_pk: key(3),
+                before: None,
+                after: vec![V::I32(3), V::Unchanged],
+            },
+            Change::Update {
+                old_pk: key(5),
+                before: None,
+                after: vec![V::I32(99), V::Unchanged],
+            },
+        ],
+    ))?;
+
+    let mut committed = |k: &EncodedPkKey| -> postberg_engine::Result<Option<Vec<V>>> {
+        if *k == key(1) {
+            Ok(Some(vec![V::I32(1), V::Text("committed-toast-1".into())]))
+        } else {
+            Ok(None)
+        }
+    };
+    let delta = bf.install_delta_with_resolver(a, &encode, &mut committed)?;
+    assert_eq!(delta.deletes, vec![key(1)]);
+    assert_eq!(
+        delta.upserts.get(&key(4)).unwrap().values,
+        vec![V::I32(4), V::Text("committed-toast-1".into())]
+    );
+    assert_eq!(
+        delta.upserts.get(&key(3)).unwrap().values,
+        vec![V::I32(3), V::Text("sql-toast-3".into())]
+    );
+    assert!(!delta.upserts.contains_key(&key(5)));
+    assert!(!delta.upserts.contains_key(&key(99)));
+
+    // 5. Moving an unscanned future row (key=99) INTO covered prefix (key=2) with unchanged TOAST
+    //    and `before: None` MUST fail closed instead of silently writing NULL.
+    let mut a2 = Attempt::register("t:1".into(), 1, 2, bf.working.clone(), dir.path(), 1 << 20)?;
+    let id2 = a2.id.clone();
+    assert!(a2.signal(&id2, Signal::Low(Lsn(60))));
+    assert!(a2.signal(
+        &id2,
+        Signal::Page {
+            rows: vec![vec![V::I32(10), V::Text("p10".into())]],
+            eof: true,
+        }
+    ));
+    assert!(a2.signal(&id2, Signal::High(Lsn(80))));
+    a2.hold(&tx(
+        70,
+        vec![Change::Update {
+            old_pk: key(99),
+            before: None,
+            after: vec![V::I32(2), V::Unchanged],
+        }],
+    ))?;
+    assert!(
+        bf.install_delta_with_resolver(a2, &encode, &mut |_| Ok(None))
+            .is_err()
+    );
+    Ok(())
+}

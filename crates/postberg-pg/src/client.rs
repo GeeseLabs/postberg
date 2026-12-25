@@ -2402,6 +2402,40 @@ pub fn copy_binary(rel: &Relation, data: &[u8]) -> Result<Vec<PgTuple>> {
     Ok(rows)
 }
 
+/// Execute `COPY (<select_sql>) TO STDOUT (FORMAT binary)` and decode every column
+/// through the canonical binary [`Column::value`] codec (`copy_binary`), enforcing
+/// `max_bytes` on the wire stream so all PostgreSQL types (`DATE`, `TIMESTAMP`,
+/// `TIMESTAMPTZ`, `UUID`, `NUMERIC`, `JSON`, `JSONB`, etc.) share one binary decoder.
+pub async fn copy_query_binary(
+    client: &tokio_postgres::Client,
+    rel: &Relation,
+    select_sql: &str,
+    max_bytes: usize,
+) -> Result<Vec<PgTuple>> {
+    let trimmed = select_sql.trim().trim_end_matches(';');
+    let copy_sql = format!("COPY ({trimmed}) TO STDOUT (FORMAT binary)");
+    let stream = client
+        .copy_out(&copy_sql)
+        .await
+        .or_raise(|| PgError::new("failed to start binary COPY for backfill chunk query"))?;
+    pin_mut!(stream);
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .or_raise(|| PgError::new("failed reading binary COPY stream for backfill chunk"))?
+    {
+        ensure!(
+            buf.len().saturating_add(chunk.len()) <= max_bytes,
+            PgError::new(format!(
+                "backfill binary COPY chunk exceeded {max_bytes} byte cap"
+            ))
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    copy_binary(rel, &buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

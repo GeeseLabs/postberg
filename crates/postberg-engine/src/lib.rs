@@ -503,6 +503,55 @@ impl Coordinator {
             .push(key(&self.relation, row)?, Mutation::Delete)?;
         Ok(())
     }
+    /// Resolve the current full row for `key_row` from the in-memory overlay,
+    /// in-flight publication, or committed Iceberg snapshot + PK index.
+    ///
+    /// Returns `Ok(None)` when the key is absent (deleted or not yet written).
+    pub fn resolve_committed_row(&mut self, key_row: &PgTuple) -> Result<Option<PgTuple>> {
+        let pk = key(&self.relation, key_row)?;
+        if let Some((row, _credits)) = self.buffer.resolve(&pk)? {
+            return Ok(Some(row));
+        }
+        if self.truncate {
+            return Ok(None);
+        }
+        let template = vec![postberg_pg::PgValue::Unchanged; self.relation.columns.len()];
+        let store = self.catalog.store();
+        let mut spill = || self.buffer.reclaim();
+        if let Some((row, _credits)) = self.publication.resolve(
+            &*store,
+            &self.state,
+            &self.relation,
+            &*self.index,
+            &pk,
+            &template,
+            &mut spill,
+        )? {
+            return Ok(Some(row));
+        }
+        ensure!(
+            !self.publication.frozen.is_empty()
+                || self.index.cursor(self.relation.id).map_err(from_exn)? == cursor(&self.state),
+            EngineError::new("stale TOAST index")
+        );
+        let Some(loc) = self
+            .index
+            .get_batch(self.relation.id, std::slice::from_ref(&pk))
+            .map_err(from_exn)?[0]
+        else {
+            return Ok(None);
+        };
+        let (row, _credits) = point_row(
+            &*store,
+            &self.state,
+            &self.relation,
+            loc,
+            &pk,
+            &template,
+            &mut spill,
+        )?;
+        Ok(Some(row))
+    }
     fn indexed_location(&self, pk: &EncodedPk) -> Result<RowLocation> {
         ensure!(
             !self.publication.frozen.is_empty()
