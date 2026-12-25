@@ -328,10 +328,7 @@ impl PublicationCoordinator {
                     if staged.deletes.position_of(key)?.is_some() {
                         return Ok(RowLookup::Deleted);
                     }
-                    let i = staged
-                        .chunks
-                        .partition_point(|c| c.keys.last().unwrap() < key);
-                    if let Some(chunk) = staged.chunks.get(i)
+                    if let Some(chunk) = find_chunk(&staged.chunks, key)?
                         && let Some(pos) = chunk.keys.position_of(key)?
                     {
                         // The worker needs the write lock to install its successor
@@ -438,10 +435,7 @@ impl PublicationCoordinator {
                         staged.deletes.position_of(key)?.is_none(),
                         EngineError::new("TOAST after tombstone")
                     );
-                    let i = staged
-                        .chunks
-                        .partition_point(|c| c.keys.last().unwrap() < key);
-                    if let Some(chunk) = staged.chunks.get(i)
+                    if let Some(chunk) = find_chunk(&staged.chunks, key)?
                         && let Some(pos) = chunk.keys.position_of(key)?
                     {
                         // The worker needs the write lock to install its successor
@@ -527,37 +521,109 @@ pub struct Upload {
     pub(crate) checkpoint: Option<(Arc<Checkpoint>, Binding)>,
     spill_index: Option<crate::SpillPool>,
 }
+const KEY_CHUNK_MAX_KEYS: usize = 4096;
+const KEY_CHUNK_MAX_BYTES: usize = 4 << 20;
+const SPILLED_INDEX_MAX_ENTRIES: usize = 128;
+
+struct SparseIndex {
+    entries: Vec<(usize, u64)>,
+    stride: usize,
+}
+impl SparseIndex {
+    fn new(stride: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            stride: stride.max(64),
+        }
+    }
+    fn record(&mut self, pos: usize, offset: u64) {
+        if !pos.is_multiple_of(self.stride) {
+            return;
+        }
+        if self.entries.len() >= SPILLED_INDEX_MAX_ENTRIES {
+            self.entries = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &e)| (i % 2 == 0).then_some(e))
+                .collect();
+            self.stride = self.stride.saturating_mul(2);
+            if !pos.is_multiple_of(self.stride) {
+                return;
+            }
+        }
+        self.entries.push((pos, offset));
+    }
+}
 #[derive(Clone)]
 struct SpilledKeyLog {
     file: Arc<Mutex<File>>,
-    first: Option<EncodedPk>,
-    last: Option<EncodedPk>,
+    start_offset: u64,
+    last_offset: u64,
     count: usize,
+    /// Fixed-cap sparse `(row_pos, file_offset)` samples (<= 128 entries, <= 2 KiB, zero key
+    /// bytes).
+    index: Arc<Vec<(usize, u64)>>,
+}
+struct SharedKeyLogFile {
+    file: Arc<Mutex<File>>,
+    len: u64,
+}
+impl SharedKeyLogFile {
+    fn new(pool: &crate::SpillPool) -> Result<Self> {
+        let f = tempfile::tempfile_in(&pool.dir).map_err(failure)?;
+        Ok(Self {
+            file: Arc::new(Mutex::new(f)),
+            len: 0,
+        })
+    }
+    fn append_slice(&mut self, keys: &[EncodedPk]) -> Result<SpilledKeyLog> {
+        let start_offset = self.len;
+        let mut index = SparseIndex::new(keys.len() / SPILLED_INDEX_MAX_ENTRIES);
+        let (mut last_offset, mut cur) = (start_offset, start_offset);
+        {
+            let mut f = self.file.lock().unwrap();
+            f.seek(SeekFrom::Start(start_offset)).map_err(failure)?;
+            let mut w = BufWriter::with_capacity(64 << 10, &mut *f);
+            for (pos, pk) in keys.iter().enumerate() {
+                index.record(pos, cur);
+                last_offset = cur;
+                cur += write_spilled_pk(&mut w, pk)?;
+            }
+            w.flush().map_err(failure)?;
+        }
+        self.len = cur;
+        Ok(SpilledKeyLog {
+            file: self.file.clone(),
+            start_offset,
+            last_offset,
+            count: keys.len(),
+            index: Arc::new(index.entries),
+        })
+    }
 }
 struct SpilledKeyWriter {
     writer: BufWriter<File>,
-    first: Option<EncodedPk>,
-    last: Option<EncodedPk>,
+    offset: u64,
+    last_offset: u64,
     count: usize,
+    index: SparseIndex,
 }
 impl SpilledKeyWriter {
     fn new(pool: &crate::SpillPool) -> Result<Self> {
         let f = tempfile::tempfile_in(&pool.dir).map_err(failure)?;
         Ok(Self {
             writer: BufWriter::with_capacity(64 << 10, f),
-            first: None,
-            last: None,
+            offset: 0,
+            last_offset: 0,
             count: 0,
+            index: SparseIndex::new(64),
         })
     }
     fn push(&mut self, pk: &EncodedPk) -> Result<()> {
-        let len = u32::try_from(pk.0.len()).map_err(failure)?;
-        self.writer.write_all(&len.to_le_bytes()).map_err(failure)?;
-        self.writer.write_all(&pk.0).map_err(failure)?;
-        if self.first.is_none() {
-            self.first = Some(pk.clone());
-        }
-        self.last = Some(pk.clone());
+        self.index.record(self.count, self.offset);
+        self.last_offset = self.offset;
+        self.offset += write_spilled_pk(&mut self.writer, pk)?;
         self.count += 1;
         Ok(())
     }
@@ -569,18 +635,34 @@ impl SpilledKeyWriter {
             .map_err(|e| failure(e.into_error()))?;
         Ok(SpilledKeyLog {
             file: Arc::new(Mutex::new(file)),
-            first: self.first,
-            last: self.last,
+            start_offset: 0,
+            last_offset: self.last_offset,
             count: self.count,
+            index: Arc::new(self.index.entries),
         })
     }
 }
-fn read_spilled_pk(r: &mut BufReader<&mut File>) -> Result<EncodedPk> {
+fn write_spilled_pk(w: &mut impl Write, pk: &EncodedPk) -> Result<u64> {
+    let len = u32::try_from(pk.0.len()).map_err(failure)?;
+    w.write_all(&len.to_le_bytes()).map_err(failure)?;
+    w.write_all(&pk.0).map_err(failure)?;
+    Ok(4 + u64::from(len))
+}
+fn read_spilled_pk(r: &mut impl Read) -> Result<EncodedPk> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).map_err(failure)?;
-    let mut buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+    let len = u32::from_le_bytes(len_buf) as usize;
+    ensure!(
+        len <= postberg_index::MAX_PK_LEN,
+        EngineError::new("spilled key exceeds index limit")
+    );
+    let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).map_err(failure)?;
     Ok(EncodedPk(buf))
+}
+fn read_pk_at(file: &mut File, offset: u64) -> Result<EncodedPk> {
+    file.seek(SeekFrom::Start(offset)).map_err(failure)?;
+    read_spilled_pk(file)
 }
 #[derive(Clone)]
 enum KeySet {
@@ -588,50 +670,78 @@ enum KeySet {
     Spilled(SpilledKeyLog),
 }
 impl KeySet {
-    fn from_spilled(pool: &crate::SpillPool, keys: &[EncodedPk]) -> Result<Self> {
-        let mut w = SpilledKeyWriter::new(pool)?;
-        for pk in keys {
-            w.push(pk)?;
-        }
-        Ok(Self::Spilled(w.finish()?))
-    }
-    fn first(&self) -> Option<&EncodedPk> {
+    fn first(&self) -> Result<Option<EncodedPk>> {
         match self {
-            Self::Memory(v) => v.first(),
-            Self::Spilled(log) => log.first.as_ref(),
+            Self::Memory(v) => Ok(v.first().cloned()),
+            Self::Spilled(log) if log.count == 0 => Ok(None),
+            Self::Spilled(log) => {
+                let mut f = log.file.lock().unwrap();
+                Ok(Some(read_pk_at(&mut f, log.start_offset)?))
+            }
         }
     }
-    fn last(&self) -> Option<&EncodedPk> {
+    fn last(&self) -> Result<Option<EncodedPk>> {
         match self {
-            Self::Memory(v) => v.last(),
-            Self::Spilled(log) => log.last.as_ref(),
+            Self::Memory(v) => Ok(v.last().cloned()),
+            Self::Spilled(log) if log.count == 0 => Ok(None),
+            Self::Spilled(log) => {
+                let mut f = log.file.lock().unwrap();
+                Ok(Some(read_pk_at(&mut f, log.last_offset)?))
+            }
         }
     }
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Memory(v) => retained_keys(v),
             Self::Spilled(log) => {
-                size_of::<SpilledKeyLog>()
-                    + log.first.as_ref().map_or(0, |k| k.0.capacity() + 32)
-                    + log.last.as_ref().map_or(0, |k| k.0.capacity() + 32)
-                    + 128
+                size_of::<SpilledKeyLog>() + log.index.capacity() * size_of::<(usize, u64)>() + 128
             }
         }
     }
     fn position_of(&self, key: &EncodedPk) -> Result<Option<usize>> {
         match self {
             Self::Memory(v) => Ok(v.binary_search(key).ok()),
+            Self::Spilled(log) if log.count == 0 => Ok(None),
             Self::Spilled(log) => {
-                let (Some(first), Some(last)) = (&log.first, &log.last) else {
-                    return Ok(None);
-                };
-                if key < first || key > last {
+                let mut f = log.file.lock().unwrap();
+                let first = read_pk_at(&mut f, log.start_offset)?;
+                if key < &first {
                     return Ok(None);
                 }
-                let mut f = log.file.lock().unwrap();
-                f.seek(SeekFrom::Start(0)).map_err(failure)?;
+                if key == &first {
+                    return Ok(Some(0));
+                }
+                let last = read_pk_at(&mut f, log.last_offset)?;
+                if key > &last {
+                    return Ok(None);
+                }
+                if key == &last {
+                    return Ok(Some(log.count - 1));
+                }
+                let (mut lo_pos, mut lo_off) = (0usize, log.start_offset);
+                let mut hi_pos = log.count;
+                if !log.index.is_empty() {
+                    let (mut a, mut b) = (0usize, log.index.len());
+                    while a < b {
+                        let mid = a + (b - a) / 2;
+                        let (pos, off) = log.index[mid];
+                        match read_pk_at(&mut f, off)?.cmp(key) {
+                            std::cmp::Ordering::Equal => return Ok(Some(pos)),
+                            std::cmp::Ordering::Less => {
+                                lo_pos = pos;
+                                lo_off = off;
+                                a = mid + 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                hi_pos = pos;
+                                b = mid;
+                            }
+                        }
+                    }
+                }
+                f.seek(SeekFrom::Start(lo_off)).map_err(failure)?;
                 let mut r = BufReader::with_capacity(64 << 10, &mut *f);
-                for pos in 0..log.count {
+                for pos in lo_pos..hi_pos {
                     match read_spilled_pk(&mut r)?.cmp(key) {
                         std::cmp::Ordering::Equal => return Ok(Some(pos)),
                         std::cmp::Ordering::Greater => return Ok(None),
@@ -645,6 +755,7 @@ impl KeySet {
     fn for_each_chunk(
         &self,
         max_keys: usize,
+        max_bytes: usize,
         mut f: impl FnMut(&[EncodedPk]) -> Result<()>,
     ) -> Result<()> {
         match self {
@@ -656,32 +767,80 @@ impl KeySet {
             }
             Self::Spilled(log) if log.count == 0 => Ok(()),
             Self::Spilled(log) => {
-                let mut file = log.file.lock().unwrap();
-                file.seek(SeekFrom::Start(0)).map_err(failure)?;
-                let mut r = BufReader::with_capacity(64 << 10, &mut *file);
-                let mut batch = Vec::with_capacity(max_keys.min(log.count));
-                for _ in 0..log.count {
-                    batch.push(read_spilled_pk(&mut r)?);
-                    if batch.len() >= max_keys {
-                        f(&batch)?;
-                        batch.clear();
+                let mut offset = log.start_offset;
+                let mut remaining = log.count;
+                let mut batch = Vec::new();
+                while remaining > 0 {
+                    batch.clear();
+                    let mut batch_bytes = 0usize;
+                    {
+                        let mut file = log.file.lock().unwrap();
+                        file.seek(SeekFrom::Start(offset)).map_err(failure)?;
+                        let mut r = BufReader::with_capacity(64 << 10, &mut *file);
+                        while remaining > 0 {
+                            let pk = read_spilled_pk(&mut r)?;
+                            let rec_bytes = 4 + pk.0.len() as u64;
+                            let pk_mem = pk.0.len() + size_of::<EncodedPk>();
+                            if !batch.is_empty()
+                                && (batch.len() >= max_keys
+                                    || batch_bytes.saturating_add(pk_mem) > max_bytes)
+                            {
+                                break;
+                            }
+                            offset += rec_bytes;
+                            remaining -= 1;
+                            batch_bytes = batch_bytes.saturating_add(pk_mem);
+                            batch.push(pk);
+                            if batch.len() >= max_keys || batch_bytes >= max_bytes {
+                                break;
+                            }
+                        }
                     }
-                }
-                if !batch.is_empty() {
-                    f(&batch)?;
+                    if !batch.is_empty() {
+                        f(&batch)?;
+                    }
                 }
                 Ok(())
             }
         }
     }
     fn for_each(&self, mut f: impl FnMut(EncodedPk) -> Result<()>) -> Result<()> {
-        self.for_each_chunk(4096, |chunk| {
-            for pk in chunk {
-                f(pk.clone())?;
+        match self {
+            Self::Memory(v) => {
+                for pk in v {
+                    f(pk.clone())?;
+                }
+                Ok(())
             }
-            Ok(())
-        })
+            Self::Spilled(log) if log.count == 0 => Ok(()),
+            Self::Spilled(log) => {
+                let mut file = log.file.lock().unwrap();
+                file.seek(SeekFrom::Start(log.start_offset))
+                    .map_err(failure)?;
+                let mut r = BufReader::with_capacity(64 << 10, &mut *file);
+                for _ in 0..log.count {
+                    f(read_spilled_pk(&mut r)?)?;
+                }
+                Ok(())
+            }
+        }
     }
+}
+fn find_chunk<'a>(chunks: &'a [Chunk], key: &EncodedPk) -> Result<Option<&'a Chunk>> {
+    let (mut lo, mut hi) = (0usize, chunks.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let last = chunks[mid]
+            .keys
+            .last()?
+            .ok_or_raise(|| EngineError::new("empty staged chunk"))?;
+        if &last < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(chunks.get(lo))
 }
 struct Chunk {
     file: DataFile,
@@ -848,7 +1007,8 @@ impl Upload {
         let mut rows = vec![];
         let mut keys = vec![];
         let mut deletes_mem = vec![];
-        let mut deletes_spill = spill_pool.map(SpilledKeyWriter::new).transpose()?;
+        let mut deletes_spill: Option<SpilledKeyWriter> = None;
+        let mut shared_chunk_log: Option<SharedKeyLogFile> = None;
         let mut bytes = 0;
 
         let mut drain = |rows: &mut Vec<PgTuple>, keys: &mut Vec<EncodedPk>| -> Result<()> {
@@ -862,7 +1022,11 @@ impl Upload {
                     lease.as_deref(),
                 )?;
                 let chunk_keys = if let Some(pool) = spill_pool {
-                    let ks = KeySet::from_spilled(pool, keys)?;
+                    let shared = match &mut shared_chunk_log {
+                        Some(s) => s,
+                        None => shared_chunk_log.insert(SharedKeyLogFile::new(pool)?),
+                    };
+                    let ks = KeySet::Spilled(shared.append_slice(keys)?);
                     keys.clear();
                     ks
                 } else {
@@ -879,7 +1043,11 @@ impl Upload {
         active.consolidated(&credits, |pk, op| {
             match op {
                 Mutation::Delete => {
-                    if let Some(w) = &mut deletes_spill {
+                    if let Some(pool) = spill_pool {
+                        let w = match &mut deletes_spill {
+                            Some(w) => w,
+                            None => deletes_spill.insert(SpilledKeyWriter::new(pool)?),
+                        };
                         w.push(&pk)?;
                     } else {
                         deletes_mem.push(pk);
@@ -1161,22 +1329,27 @@ impl Coordinator {
             }
             Ok(())
         };
-        deletes.for_each_chunk(4096, &mut mask)?;
+        deletes.for_each_chunk(KEY_CHUNK_MAX_KEYS, KEY_CHUNK_MAX_BYTES, &mut mask)?;
         let deletes_keys = deletes.clone();
         let mut chunk_keys = Vec::with_capacity(staged.chunks.len());
         for chunk in &staged.chunks {
-            chunk.keys.for_each_chunk(4096, &mut mask)?;
+            chunk
+                .keys
+                .for_each_chunk(KEY_CHUNK_MAX_KEYS, KEY_CHUNK_MAX_BYTES, &mut mask)?;
             let id = attach(&mut next, chunk.file.clone(), batch.end_lsn)?;
             next.stats.insert(
                 id,
                 postberg_iceberg::FileStats {
                     min_pk: chunk
                         .keys
-                        .first()
+                        .first()?
                         .ok_or_raise(|| EngineError::new("empty data file"))?
-                        .0
-                        .clone(),
-                    max_pk: chunk.keys.last().unwrap().0.clone(),
+                        .0,
+                    max_pk: chunk
+                        .keys
+                        .last()?
+                        .ok_or_raise(|| EngineError::new("empty data file"))?
+                        .0,
                     ..Default::default()
                 },
             );
@@ -2373,5 +2546,95 @@ fn truncate_releases_removed_descriptors_on_install() -> Result<()> {
     c.install(installed)?;
     assert!(c.state.files.is_empty());
     assert_eq!(c.state.removed.capacity(), 0);
+    Ok(())
+}
+
+#[test]
+fn spilled_key_log_shares_one_fd_caps_retained_bytes_and_bounds_chunk_memory() -> Result<()> {
+    let dir = tempfile::tempdir().map_err(failure)?;
+    let pool = crate::SpillPool::new(dir.path())?;
+    let mut shared = SharedKeyLogFile::new(&pool)?;
+    let big_pad = "x".repeat(60_000);
+
+    // 1. P1-1 & P1-2: Append 200 chunks of 60 KiB PKs into ONE shared FD; every chunk's
+    // retained_bytes must stay strictly below the 8,192 B per-chunk budget (zero full PKs in RAM).
+    let mut logs = Vec::new();
+    for c in 0..200i32 {
+        let keys: Vec<EncodedPk> = (0..4)
+            .map(|j| EncodedPk::default().i32(c * 10 + j).utf8(&big_pad))
+            .collect();
+        let ks = KeySet::Spilled(shared.append_slice(&keys)?);
+        assert!(
+            ks.retained_bytes() <= 4096,
+            "retained_bytes {} must stay well below 8192 B even for 60 KiB PKs",
+            ks.retained_bytes()
+        );
+        if let KeySet::Spilled(ref l) = ks {
+            assert!(Arc::ptr_eq(&l.file, &shared.file));
+        }
+        assert_eq!(ks.first()?.unwrap(), keys[0]);
+        assert_eq!(ks.last()?.unwrap(), keys[3]);
+        assert_eq!(ks.position_of(&keys[2])?, Some(2));
+        assert_eq!(
+            ks.position_of(&EncodedPk::default().i32(c * 10 + 9).utf8(&big_pad))?,
+            None
+        );
+        logs.push((ks, keys));
+    }
+
+    // 2. P1-3 & P2-1/P2-2: SpilledKeyWriter with 300 x 60 KiB keys (~18 MiB) must cap
+    // for_each_chunk batches by byte budget (<= 4 MiB) and support sparse binary-search lookups.
+    let mut del_writer = SpilledKeyWriter::new(&pool)?;
+    let del_keys: Vec<EncodedPk> = (0..300i32)
+        .map(|i| EncodedPk::default().i32(i * 2).utf8(&big_pad))
+        .collect();
+    for pk in &del_keys {
+        del_writer.push(pk)?;
+    }
+    let del_set = KeySet::Spilled(del_writer.finish()?);
+    assert!(del_set.retained_bytes() <= 4096);
+    for (idx, pk) in [0usize, 1, 63, 64, 150, 299]
+        .into_iter()
+        .map(|i| (i, &del_keys[i]))
+    {
+        assert_eq!(del_set.position_of(pk)?, Some(idx));
+    }
+    assert_eq!(
+        del_set.position_of(&EncodedPk::default().i32(151).utf8(&big_pad))?,
+        None
+    );
+    let mut chunk_count = 0usize;
+    let mut total_seen = 0usize;
+    del_set.for_each_chunk(KEY_CHUNK_MAX_KEYS, KEY_CHUNK_MAX_BYTES, |batch| {
+        let bytes: usize = batch
+            .iter()
+            .map(|k| k.0.len() + size_of::<EncodedPk>())
+            .sum();
+        assert!(
+            bytes <= KEY_CHUNK_MAX_BYTES,
+            "chunk exceeded 4 MiB byte cap: {bytes}"
+        );
+        chunk_count += 1;
+        total_seen += batch.len();
+        Ok(())
+    })?;
+    assert_eq!(total_seen, del_keys.len());
+    assert!(
+        chunk_count >= 4,
+        "expected byte-bounded chunking, got {chunk_count}"
+    );
+
+    // 3. Zero-copy streaming for_each yields exact sequence.
+    let mut streamed = 0usize;
+    del_set.for_each(|pk| {
+        assert_eq!(pk, del_keys[streamed]);
+        streamed += 1;
+        Ok(())
+    })?;
+    assert_eq!(streamed, del_keys.len());
+
+    // 4. Corrupt > MAX_PK_LEN length prefix is rejected fail-closed.
+    let bad_len = (postberg_index::MAX_PK_LEN as u32 + 1).to_le_bytes();
+    assert!(read_spilled_pk(&mut &bad_len[..]).is_err());
     Ok(())
 }
