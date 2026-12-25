@@ -20,7 +20,7 @@ tables through a single logical replication slot into unpartitioned Apache
 Iceberg v3 or v2 tables without Kafka, Flink, or an external coordinator
 database. Updates append new rows and mask old physical positions via Iceberg v3
 Puffin deletion vectors (or v2 sorted position deletes), avoiding equality
-deletes so analytical readers such as DuckDB and GooseDB scan directly without
+deletes so analytical readers such as DuckDB and [GooseDB by GeeseLabs](https://goosedb.org) scan directly without
 requiring access to Postberg's local index.
 
 Key capabilities:
