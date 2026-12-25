@@ -3088,6 +3088,332 @@ pub struct Proposal {
     pub cancellations: Vec<CancellationCertificate>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Anchor {
+    binding: Binding,
+    snapshot: Hash,
+    relation: Value,
+    slot: String,
+}
+impl Checkpoint {
+    /// Explicit operator trust contract, independent of retention ownership.
+    pub fn trust_external_replacements(&self) {
+        self.trusted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn trusted(&self) -> bool {
+        self.trusted.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn anchor_context(
+        &self,
+        t: &TableCheckpoint,
+        snap: &Value,
+    ) -> Result<Option<(Value, String)>> {
+        let Some(hash) = t.external_anchor else {
+            return Ok(None);
+        };
+        let anchor: Anchor = load(&*self.store, "anchor", &hash, &mut Credits::default())?;
+        ensure!(
+            anchor.binding == t.binding
+                && anchor.snapshot == digest(&serde_json::to_vec(snap).map_err(failure)?),
+            EngineError::new("external anchor mismatch")
+        );
+        Ok(Some((anchor.relation, anchor.slot)))
+    }
+    pub(crate) fn durable_own(&self, b: &Binding, snap: &Value) -> Result<Option<Prepared>> {
+        let Some(id) = snap["summary"]["postberg.intent_id"].as_str() else {
+            return Ok(None);
+        };
+        Uuid::parse_str(id).map_err(failure)?;
+        let bytes = self
+            .store
+            .get_bounded(&self.intent_path(id), object_limit("prepared"))
+            .map_err(from_exn)?;
+        let p: Prepared = serde_json::from_slice(&bytes).map_err(failure)?;
+        let proposed = p.exact_replayable_commit_request["updates"]
+            .as_array()
+            .and_then(|v| v.iter().find_map(|u| u.get("snapshot")))
+            .ok_or_raise(|| EngineError::new("missing own proposal"))?;
+        ensure!(
+            p.intent_id == id
+                && p.source_lineage == self.root().slot_incarnation_sha256
+                && p.successor.binding == *b
+                && postberg_iceberg::matches_proposal(snap, proposed)
+                && snap["summary"]["postberg.intent_digest"]
+                    == hex::encode(p.successor_transition_digest),
+            EngineError::new("invalid own commit proof")
+        );
+        Ok(Some(p))
+    }
+    pub(crate) fn adopt_table_dir_budget(&self) -> usize {
+        self.view
+            .lock()
+            .unwrap()
+            .table_credits
+            .bytes()
+            .saturating_add(decoded_bytes("tables", 4096))
+    }
+    pub(crate) fn adopt_with_credits(
+        &self,
+        prior: &TableCheckpoint,
+        state: &State,
+        snap: &Value,
+        mut donor: Option<&mut Credits>,
+    ) -> Result<TableCheckpoint> {
+        let mut t = prior.clone();
+        t.dict_generation = t
+            .dict_generation
+            .checked_add(1)
+            .ok_or_raise(|| EngineError::new("dictionary exhausted"))?;
+        t.last_snapshot_id = state.id;
+        t.live_set = Some(live_set(state)?);
+        let dict = Dictionary {
+            pk_codec_version: postberg_index::PK_CODEC_VERSION,
+            previous: None,
+            high_water: state.next_file,
+            binding: Some((t.binding.table_uuid.clone(), t.dict_generation)),
+            files: state
+                .files
+                .iter()
+                .map(|(&id, f)| (f.path.clone(), (id, f.lsn)))
+                .collect(),
+            ranges: state
+                .stats
+                .iter()
+                .map(|(&id, st)| {
+                    (
+                        id,
+                        (st.tier, hex::encode(&st.min_pk), hex::encode(&st.max_pk)),
+                    )
+                })
+                .collect(),
+        };
+        let _prune = self.prune_guard.read().unwrap();
+        let (hash, len) = save_sized(&*self.store, "dict", &dict)?;
+        t.dictionary = Some(hash);
+        t.recovery = Some(TableRecovery {
+            resident: crate::Coordinator::resident_bytes(state),
+            dictionary_page: len,
+        });
+        t.external_anchor = Some(save(
+            &*self.store,
+            "anchor",
+            &Anchor {
+                binding: t.binding.clone(),
+                snapshot: digest(&serde_json::to_vec(snap).map_err(failure)?),
+                relation: state.relation.clone(),
+                slot: state.slot.clone(),
+            },
+        )?);
+        let expected = prior.clone();
+        let next = t.clone();
+        let source = self.source_bytes;
+        let shared_donor = donor
+            .as_deref_mut()
+            .map(|d| Arc::new(Mutex::new(std::mem::take(d))));
+        let res = self.change_with_donor(
+            move |v, _| {
+                let key = expected.binding.key();
+                let current = v
+                    .tables
+                    .get(&key)
+                    .ok_or_raise(|| EngineError::new("missing table"))?;
+                if current == &next {
+                    return Ok(());
+                }
+                ensure!(
+                    current.participates()
+                        && !matches!(current.generation, Some(Generation::Frozen { .. }))
+                        && v.root.effective_table(current) == expected
+                        && !v
+                            .intents
+                            .keys()
+                            .any(|id| v.leases[id].binding == expected.binding),
+                    EngineError::new("stale reconciliation predecessor")
+                );
+                v.tables.insert(key, next.clone());
+                v.check_recovery(source)
+            },
+            shared_donor.clone(),
+        );
+        if let (Some(d), Some(arc)) = (donor, shared_donor) {
+            *d = std::mem::take(&mut *arc.lock().unwrap());
+        }
+        res?;
+        Ok(t)
+    }
+}
+
+impl View {
+    pub(crate) fn busy(&self, key: &str) -> bool {
+        self.intents
+            .keys()
+            .any(|id| self.leases[id].binding.key() == key)
+    }
+    pub(crate) fn generation_leased(&self, key: &str) -> bool {
+        self.leases.iter().any(|(id, l)| {
+            l.binding.key() == key && l.retired.is_none() && !id.starts_with("generation-")
+        })
+    }
+    fn pin_generations(&mut self) -> Result<()> {
+        for (key, t) in &self.tables {
+            if t.generation.is_none() {
+                continue;
+            }
+            let id = format!("generation-{key}");
+            let snapshot = (t.last_snapshot_id != 0).then_some(t.last_snapshot_id);
+            if self
+                .leases
+                .get(&id)
+                .is_some_and(|l| l.input_snapshot == snapshot)
+            {
+                continue;
+            }
+            if let Some(s) = snapshot {
+                self.check_pin(&t.binding, s)?;
+            }
+            self.leases.insert(
+                id.clone(),
+                Lease {
+                    staged_at_ms: 0,
+                    protection_deadline_ms: u64::MAX,
+                    expiring: vec![],
+                    gc_epoch: self.root.gc_epoch,
+                    binding: t.binding.clone(),
+                    input_snapshot: snapshot,
+                    reader: None,
+                    retired: None,
+                    data_prefix: format!("pin/{id}"),
+                    metadata_prefix: format!("pin/{id}"),
+                    pending: None,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Checkpoint {
+    /// Keep the ordinary PREPARED envelope for immutable-object verification and
+    /// sweep traversal. Promotion IDs never enter the Iceberg POST replay path.
+    pub(crate) fn persist_promotion(
+        &self,
+        a: TableCheckpoint,
+        b: TableCheckpoint,
+        p: Promotion,
+    ) -> Result<String> {
+        let _prune = self.prune_guard.read().unwrap();
+        let id = format!("promotion-{}", uuid());
+        let root = self.root();
+        let body = serde_json::json!({"PROMOTION_PREPARED":p});
+        let prepared = Prepared {
+            _decoded: Default::default(),
+            staged_at_ms: 0,
+            protection_deadline_ms: u64::MAX,
+            intent_id: id.clone(),
+            writer_instance_id: root.writer_instance_id,
+            writer_epoch: root.writer_epoch,
+            source_lineage: root.slot_incarnation_sha256,
+            expected_parent_snapshot_id: Some(a.last_snapshot_id.try_into().map_err(failure)?),
+            proposed_snapshot_id: b.last_snapshot_id,
+            predecessor_batch_id: a.last_published_batch_id,
+            successor_batch_id: b.last_published_batch_id,
+            successor_transition_digest: digest(&serde_json::to_vec(&body).map_err(failure)?),
+            exact_replayable_commit_request: body,
+            successor: b.clone(),
+            table_coverage_interval: (p.k, p.k),
+            covered_commit_seqs: vec![],
+            cancellation_certs: vec![],
+            staged_object_uris: vec![],
+        };
+        let bytes = serde_json::to_vec(&prepared).map_err(failure)?;
+        ensure!(
+            bytes.len() <= object_limit("prepared"),
+            EngineError::new("promotion too large")
+        );
+        let sha = immutable(&*self.store, &self.intent_path(&id), bytes)?;
+        let token = id.clone();
+        self.change(move |v, retry| {
+            if retry && v.intents.get(&token) == Some(&sha) {
+                return Ok(());
+            }
+            for t in [&a, &b] {
+                let key = t.binding.key();
+                ensure!(
+                    !v.busy(&key)
+                        && v.tables
+                            .get(&key)
+                            .map(|current| v.root.effective_table(current))
+                            .as_ref()
+                            == Some(t),
+                    EngineError::new("promotion predecessor changed")
+                );
+                v.tables.get_mut(&key).unwrap().generation = Some(Generation::Frozen {
+                    intent: token.clone(),
+                    k: p.k,
+                    primary: t == &a,
+                });
+            }
+            let lease = v
+                .leases
+                .get(&format!("generation-{}", b.binding.key()))
+                .ok_or_raise(|| EngineError::new("missing shadow lease"))?
+                .clone();
+            v.leases.insert(token.clone(), lease);
+            v.intents.insert(token.clone(), sha);
+            Ok(())
+        })?;
+        Ok(id)
+    }
+    pub fn load_promotion(&self, id: &str) -> Result<(Promotion, Hash)> {
+        ensure!(
+            id.starts_with("promotion-"),
+            EngineError::new("not a promotion")
+        );
+        let (sha, lineage) = {
+            let v = self.view.lock().unwrap();
+            (
+                *v.intents
+                    .get(id)
+                    .ok_or_raise(|| EngineError::new("missing promotion"))?,
+                v.root.slot_incarnation_sha256,
+            )
+        };
+        let intent: Prepared = checked(
+            &*self.store,
+            &self.intent_path(id),
+            "prepared",
+            &sha,
+            &mut Credits::default(),
+        )?;
+        ensure!(
+            intent.intent_id == id && intent.source_lineage == lineage,
+            EngineError::new("invalid promotion")
+        );
+        Ok((
+            serde_json::from_value(
+                intent.exact_replayable_commit_request["PROMOTION_PREPARED"].clone(),
+            )
+            .map_err(failure)?,
+            sha,
+        ))
+    }
+    pub(crate) fn activate_guarded(
+        &self,
+        target: &dyn ActivationTarget,
+        p: &Promotion,
+    ) -> Result<Activation> {
+        let open = self.admission.read().unwrap();
+        ensure!(*open, EngineError::new("publisher drained"));
+        let result = target.activate(p);
+        if !matches!(result, Ok(Activation::Activated)) {
+            self.uncertain
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU8;
@@ -3999,331 +4325,5 @@ mod tests {
             .map_err(from_exn)?;
         assert!(View::read(&*store).is_err());
         Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Anchor {
-    binding: Binding,
-    snapshot: Hash,
-    relation: Value,
-    slot: String,
-}
-impl Checkpoint {
-    /// Explicit operator trust contract, independent of retention ownership.
-    pub fn trust_external_replacements(&self) {
-        self.trusted
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-    pub(crate) fn trusted(&self) -> bool {
-        self.trusted.load(std::sync::atomic::Ordering::Acquire)
-    }
-    pub(crate) fn anchor_context(
-        &self,
-        t: &TableCheckpoint,
-        snap: &Value,
-    ) -> Result<Option<(Value, String)>> {
-        let Some(hash) = t.external_anchor else {
-            return Ok(None);
-        };
-        let anchor: Anchor = load(&*self.store, "anchor", &hash, &mut Credits::default())?;
-        ensure!(
-            anchor.binding == t.binding
-                && anchor.snapshot == digest(&serde_json::to_vec(snap).map_err(failure)?),
-            EngineError::new("external anchor mismatch")
-        );
-        Ok(Some((anchor.relation, anchor.slot)))
-    }
-    pub(crate) fn durable_own(&self, b: &Binding, snap: &Value) -> Result<Option<Prepared>> {
-        let Some(id) = snap["summary"]["postberg.intent_id"].as_str() else {
-            return Ok(None);
-        };
-        Uuid::parse_str(id).map_err(failure)?;
-        let bytes = self
-            .store
-            .get_bounded(&self.intent_path(id), object_limit("prepared"))
-            .map_err(from_exn)?;
-        let p: Prepared = serde_json::from_slice(&bytes).map_err(failure)?;
-        let proposed = p.exact_replayable_commit_request["updates"]
-            .as_array()
-            .and_then(|v| v.iter().find_map(|u| u.get("snapshot")))
-            .ok_or_raise(|| EngineError::new("missing own proposal"))?;
-        ensure!(
-            p.intent_id == id
-                && p.source_lineage == self.root().slot_incarnation_sha256
-                && p.successor.binding == *b
-                && postberg_iceberg::matches_proposal(snap, proposed)
-                && snap["summary"]["postberg.intent_digest"]
-                    == hex::encode(p.successor_transition_digest),
-            EngineError::new("invalid own commit proof")
-        );
-        Ok(Some(p))
-    }
-    pub(crate) fn adopt_table_dir_budget(&self) -> usize {
-        self.view
-            .lock()
-            .unwrap()
-            .table_credits
-            .bytes()
-            .saturating_add(decoded_bytes("tables", 4096))
-    }
-    pub(crate) fn adopt_with_credits(
-        &self,
-        prior: &TableCheckpoint,
-        state: &State,
-        snap: &Value,
-        mut donor: Option<&mut Credits>,
-    ) -> Result<TableCheckpoint> {
-        let mut t = prior.clone();
-        t.dict_generation = t
-            .dict_generation
-            .checked_add(1)
-            .ok_or_raise(|| EngineError::new("dictionary exhausted"))?;
-        t.last_snapshot_id = state.id;
-        t.live_set = Some(live_set(state)?);
-        let dict = Dictionary {
-            pk_codec_version: postberg_index::PK_CODEC_VERSION,
-            previous: None,
-            high_water: state.next_file,
-            binding: Some((t.binding.table_uuid.clone(), t.dict_generation)),
-            files: state
-                .files
-                .iter()
-                .map(|(&id, f)| (f.path.clone(), (id, f.lsn)))
-                .collect(),
-            ranges: state
-                .stats
-                .iter()
-                .map(|(&id, st)| {
-                    (
-                        id,
-                        (st.tier, hex::encode(&st.min_pk), hex::encode(&st.max_pk)),
-                    )
-                })
-                .collect(),
-        };
-        let _prune = self.prune_guard.read().unwrap();
-        let (hash, len) = save_sized(&*self.store, "dict", &dict)?;
-        t.dictionary = Some(hash);
-        t.recovery = Some(TableRecovery {
-            resident: crate::Coordinator::resident_bytes(state),
-            dictionary_page: len,
-        });
-        t.external_anchor = Some(save(
-            &*self.store,
-            "anchor",
-            &Anchor {
-                binding: t.binding.clone(),
-                snapshot: digest(&serde_json::to_vec(snap).map_err(failure)?),
-                relation: state.relation.clone(),
-                slot: state.slot.clone(),
-            },
-        )?);
-        let expected = prior.clone();
-        let next = t.clone();
-        let source = self.source_bytes;
-        let shared_donor = donor
-            .as_deref_mut()
-            .map(|d| Arc::new(Mutex::new(std::mem::take(d))));
-        let res = self.change_with_donor(
-            move |v, _| {
-                let key = expected.binding.key();
-                let current = v
-                    .tables
-                    .get(&key)
-                    .ok_or_raise(|| EngineError::new("missing table"))?;
-                if current == &next {
-                    return Ok(());
-                }
-                ensure!(
-                    current.participates()
-                        && !matches!(current.generation, Some(Generation::Frozen { .. }))
-                        && v.root.effective_table(current) == expected
-                        && !v
-                            .intents
-                            .keys()
-                            .any(|id| v.leases[id].binding == expected.binding),
-                    EngineError::new("stale reconciliation predecessor")
-                );
-                v.tables.insert(key, next.clone());
-                v.check_recovery(source)
-            },
-            shared_donor.clone(),
-        );
-        if let (Some(d), Some(arc)) = (donor, shared_donor) {
-            *d = std::mem::take(&mut *arc.lock().unwrap());
-        }
-        res?;
-        Ok(t)
-    }
-}
-
-impl View {
-    pub(crate) fn busy(&self, key: &str) -> bool {
-        self.intents
-            .keys()
-            .any(|id| self.leases[id].binding.key() == key)
-    }
-    pub(crate) fn generation_leased(&self, key: &str) -> bool {
-        self.leases.iter().any(|(id, l)| {
-            l.binding.key() == key && l.retired.is_none() && !id.starts_with("generation-")
-        })
-    }
-    fn pin_generations(&mut self) -> Result<()> {
-        for (key, t) in &self.tables {
-            if t.generation.is_none() {
-                continue;
-            }
-            let id = format!("generation-{key}");
-            let snapshot = (t.last_snapshot_id != 0).then_some(t.last_snapshot_id);
-            if self
-                .leases
-                .get(&id)
-                .is_some_and(|l| l.input_snapshot == snapshot)
-            {
-                continue;
-            }
-            if let Some(s) = snapshot {
-                self.check_pin(&t.binding, s)?;
-            }
-            self.leases.insert(
-                id.clone(),
-                Lease {
-                    staged_at_ms: 0,
-                    protection_deadline_ms: u64::MAX,
-                    expiring: vec![],
-                    gc_epoch: self.root.gc_epoch,
-                    binding: t.binding.clone(),
-                    input_snapshot: snapshot,
-                    reader: None,
-                    retired: None,
-                    data_prefix: format!("pin/{id}"),
-                    metadata_prefix: format!("pin/{id}"),
-                    pending: None,
-                },
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Checkpoint {
-    /// Keep the ordinary PREPARED envelope for immutable-object verification and
-    /// sweep traversal. Promotion IDs never enter the Iceberg POST replay path.
-    pub(crate) fn persist_promotion(
-        &self,
-        a: TableCheckpoint,
-        b: TableCheckpoint,
-        p: Promotion,
-    ) -> Result<String> {
-        let _prune = self.prune_guard.read().unwrap();
-        let id = format!("promotion-{}", uuid());
-        let root = self.root();
-        let body = serde_json::json!({"PROMOTION_PREPARED":p});
-        let prepared = Prepared {
-            _decoded: Default::default(),
-            staged_at_ms: 0,
-            protection_deadline_ms: u64::MAX,
-            intent_id: id.clone(),
-            writer_instance_id: root.writer_instance_id,
-            writer_epoch: root.writer_epoch,
-            source_lineage: root.slot_incarnation_sha256,
-            expected_parent_snapshot_id: Some(a.last_snapshot_id.try_into().map_err(failure)?),
-            proposed_snapshot_id: b.last_snapshot_id,
-            predecessor_batch_id: a.last_published_batch_id,
-            successor_batch_id: b.last_published_batch_id,
-            successor_transition_digest: digest(&serde_json::to_vec(&body).map_err(failure)?),
-            exact_replayable_commit_request: body,
-            successor: b.clone(),
-            table_coverage_interval: (p.k, p.k),
-            covered_commit_seqs: vec![],
-            cancellation_certs: vec![],
-            staged_object_uris: vec![],
-        };
-        let bytes = serde_json::to_vec(&prepared).map_err(failure)?;
-        ensure!(
-            bytes.len() <= object_limit("prepared"),
-            EngineError::new("promotion too large")
-        );
-        let sha = immutable(&*self.store, &self.intent_path(&id), bytes)?;
-        let token = id.clone();
-        self.change(move |v, retry| {
-            if retry && v.intents.get(&token) == Some(&sha) {
-                return Ok(());
-            }
-            for t in [&a, &b] {
-                let key = t.binding.key();
-                ensure!(
-                    !v.busy(&key)
-                        && v.tables
-                            .get(&key)
-                            .map(|current| v.root.effective_table(current))
-                            .as_ref()
-                            == Some(t),
-                    EngineError::new("promotion predecessor changed")
-                );
-                v.tables.get_mut(&key).unwrap().generation = Some(Generation::Frozen {
-                    intent: token.clone(),
-                    k: p.k,
-                    primary: t == &a,
-                });
-            }
-            let lease = v
-                .leases
-                .get(&format!("generation-{}", b.binding.key()))
-                .ok_or_raise(|| EngineError::new("missing shadow lease"))?
-                .clone();
-            v.leases.insert(token.clone(), lease);
-            v.intents.insert(token.clone(), sha);
-            Ok(())
-        })?;
-        Ok(id)
-    }
-    pub fn load_promotion(&self, id: &str) -> Result<(Promotion, Hash)> {
-        ensure!(
-            id.starts_with("promotion-"),
-            EngineError::new("not a promotion")
-        );
-        let (sha, lineage) = {
-            let v = self.view.lock().unwrap();
-            (
-                *v.intents
-                    .get(id)
-                    .ok_or_raise(|| EngineError::new("missing promotion"))?,
-                v.root.slot_incarnation_sha256,
-            )
-        };
-        let intent: Prepared = checked(
-            &*self.store,
-            &self.intent_path(id),
-            "prepared",
-            &sha,
-            &mut Credits::default(),
-        )?;
-        ensure!(
-            intent.intent_id == id && intent.source_lineage == lineage,
-            EngineError::new("invalid promotion")
-        );
-        Ok((
-            serde_json::from_value(
-                intent.exact_replayable_commit_request["PROMOTION_PREPARED"].clone(),
-            )
-            .map_err(failure)?,
-            sha,
-        ))
-    }
-    pub(crate) fn activate_guarded(
-        &self,
-        target: &dyn ActivationTarget,
-        p: &Promotion,
-    ) -> Result<Activation> {
-        let open = self.admission.read().unwrap();
-        ensure!(*open, EngineError::new("publisher drained"));
-        let result = target.activate(p);
-        if !matches!(result, Ok(Activation::Activated)) {
-            self.uncertain
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        result
     }
 }
