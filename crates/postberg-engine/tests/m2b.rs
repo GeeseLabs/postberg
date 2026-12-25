@@ -1104,11 +1104,16 @@ fn dispatch_reprepares_against_branch_allocation_and_reopens() -> Result<()> {
     );
     for snap in [old, new] {
         let manifests = records(&*cat.store(), &snap["manifest-list"])?;
-        assert_eq!(manifests.len(), 1);
-        let entries = records(&*cat.store(), &manifests[0]["manifest_path"])?;
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1]["sequence_number"], snap["sequence-number"]);
-        assert_eq!(manifests[0]["first_row_id"], snap["first-row-id"]);
+        assert_eq!(manifests.len(), 2);
+        let retained_entries = records(&*cat.store(), &manifests[0]["manifest_path"])?;
+        assert_eq!(retained_entries.len(), 1);
+        assert_eq!(manifests[0]["first_row_id"], 0);
+        assert_eq!(manifests[1]["existing_files_count"], 0);
+        assert_eq!(manifests[1]["added_files_count"], 1);
+        let added_entries = records(&*cat.store(), &manifests[1]["manifest_path"])?;
+        assert_eq!(added_entries.len(), 1);
+        assert_eq!(added_entries[0]["sequence_number"], snap["sequence-number"]);
+        assert_eq!(manifests[1]["first_row_id"], snap["first-row-id"]);
     }
     assert_eq!(oracle(&cat)?["second"].2, [2, 3]);
     assert_eq!(oracle(&cat)?["base"].2, [0, 1]);

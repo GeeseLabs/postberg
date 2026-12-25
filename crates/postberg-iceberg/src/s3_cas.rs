@@ -581,75 +581,35 @@ impl IcebergCatalog for S3CasCatalog {
                 ))))?,
             IcebergError::new("wrong table location")
         );
-        let has_add_snapshot = body["updates"].as_array().is_some_and(|updates| {
-            updates
-                .iter()
-                .any(|update| update["action"] == "add-snapshot")
-        });
-        if has_add_snapshot {
-            // Postberg's manifest writer emits a consolidated manifest per flush
-            // (`existing_files_count > 0`) and `stage()` may reuse an earlier schema ID
-            // after `DROP COLUMN` (matching REST/local catalogs). Route `add-snapshot`
-            // commits through `compare_and_swap` so flushes stay O(1) without full-history
-            // manifest re-reads or rejecting reused schema IDs.
-            let bytes = serde_json::to_vec(&meta)
-                .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
-            ensure!(
-                bytes.len() <= METADATA_LIMIT,
-                IcebergError::new("catalog metadata capacity exceeded")
-            );
-            match self.handle.compare_and_swap(Some(&loaded.etag), &bytes) {
-                Ok(_) => Ok(()),
-                Err(err) => {
-                    if let Some(catalog_err) = err.downcast_ref::<CatalogError>() {
-                        return Err(crate::error::failure(catalog_err.clone()));
-                    }
-                    if err.is::<Conflict>() {
-                        return Err(crate::error::failure(CatalogRejection(
-                            "catalog CAS conflict".into(),
-                        )));
-                    }
-                    bail!(IcebergError::new(format!(
-                        "iceberg-s3 commit failed for {}: {err}",
-                        self.ident
-                    )))
-                }
-            }
-        } else {
-            // Metadata-only and snapshot-expiration commits carry no new snapshots, so
-            // `commit_table_from_loaded` validates in O(1) with zero manifest reads and
-            // avoids a redundant pointer/metadata reload.
-            let next = TableMetadata::validate(meta).map_err(|e| {
-                exn::Exn::new(IcebergError::new(format!(
-                    "invalid updated iceberg-s3 metadata for {}: {e}",
-                    self.ident
-                )))
-            })?;
-            let bytes = next.to_bytes().map_err(|e| {
-                exn::Exn::new(IcebergError::new(format!(
-                    "Iceberg JSON conversion failed: {e}"
-                )))
-            })?;
-            ensure!(
-                bytes.len() <= METADATA_LIMIT,
-                IcebergError::new("catalog metadata capacity exceeded")
-            );
-            let options =
-                CommitOptions::new().with_write_origin(self.handle.write_origin().clone());
-            match self
-                .catalog
-                .commit_table_from_loaded(&self.ident, &loaded, &next, &options)
-            {
-                Ok(_) => Ok(()),
-                Err(S3CasError::Ownership(catalog_err)) => Err(crate::error::failure(catalog_err)),
-                Err(S3CasError::CommitConflict { .. }) => Err(crate::error::failure(
-                    CatalogRejection("catalog CAS conflict".into()),
-                )),
-                Err(err) => bail!(IcebergError::new(format!(
-                    "iceberg-s3 commit failed for {}: {err}",
-                    self.ident
-                ))),
-            }
+        let next = TableMetadata::validate(meta).map_err(|e| {
+            exn::Exn::new(IcebergError::new(format!(
+                "invalid updated iceberg-s3 metadata for {}: {e}",
+                self.ident
+            )))
+        })?;
+        let bytes = next.to_bytes().map_err(|e| {
+            exn::Exn::new(IcebergError::new(format!(
+                "Iceberg JSON conversion failed: {e}"
+            )))
+        })?;
+        ensure!(
+            bytes.len() <= METADATA_LIMIT,
+            IcebergError::new("catalog metadata capacity exceeded")
+        );
+        let options = CommitOptions::new().with_write_origin(self.handle.write_origin().clone());
+        match self
+            .catalog
+            .commit_table_from_loaded(&self.ident, &loaded, &next, &options)
+        {
+            Ok(_) => Ok(()),
+            Err(S3CasError::Ownership(catalog_err)) => Err(crate::error::failure(catalog_err)),
+            Err(S3CasError::CommitConflict { .. }) => Err(crate::error::failure(CatalogRejection(
+                "catalog CAS conflict".into(),
+            ))),
+            Err(err) => bail!(IcebergError::new(format!(
+                "iceberg-s3 commit failed for {}: {err}",
+                self.ident
+            ))),
         }
     }
 }

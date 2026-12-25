@@ -1102,7 +1102,8 @@ impl Store for CountingStore {
 }
 
 #[test]
-fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> TestResult<()> {
+fn s3_cas_commit_o1_s100_incremental_manifests_and_monotonic_drop_column_schema() -> TestResult<()>
+{
     let dir = tempfile::tempdir()?;
     let raw_wh = Arc::new(LocalStore::new(dir.path())?);
     let warehouse = raw_wh.root().to_owned();
@@ -1123,11 +1124,18 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
     let mut state = initial_state(3);
     catalog.prepare(&state)?;
 
-    // 1. Multi-snapshot data commits with accumulated live DataFiles do not trigger O(S) historical
-    //    manifest re-reads on commit.
+    // 1. S = 100 consecutive data commits routed through `commit_table_from_loaded`:
+    //    - High-frequency flushes emit Added-only delta manifests (`existing_files_count == 0`)
+    //      with periodic bounded tail consolidation (`TAIL_MANIFEST_LIMIT = 8`), so live manifest
+    //      fan-out stays O(1).
+    //    - Tier-2b validation reads ONLY `parent` + `child` manifests (never `S_1..S_{S-2}`),
+    //      keeping `submit()` GET count strictly O(1) even at S = 100.
     let mut prev = 0u64;
     let mut snap_ids = Vec::new();
-    for seq in 1..=4u64 {
+    let mut added_only_flushes = 0usize;
+    let mut max_submit_uncached_gets = 0usize;
+    let mut s100_uncached_gets = 0usize;
+    for seq in 1..=100u64 {
         let meta = catalog.metadata()?;
         state = state.successor();
         state.lsn = seq * 100;
@@ -1149,24 +1157,130 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
         );
         state.allocate(&meta)?;
         let req = commit_request(catalog.store().as_ref(), &meta, prev, &state, "append")?;
+        let snap_val = req["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["action"] == "add-snapshot")
+            .unwrap()["snapshot"]
+            .clone();
+        let staged: Vec<String> = serde_json::from_str(
+            snap_val["summary"]["postberg.staged-manifests"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1, "seq {seq} should stage 1 manifest shard");
+        let list_bytes = catalog
+            .store()
+            .get(snap_val["manifest-list"].as_str().unwrap())?;
+        let list_entries = goose_iceberg_spec::manifest::decode_list(
+            &goose_iceberg_spec::Snapshot {
+                snapshot_id: state.id as i64,
+                parent_snapshot_id: (prev != 0).then_some(prev as i64),
+                sequence_number: state.sequence,
+                timestamp_ms: 0,
+                manifest_list: snap_val["manifest-list"].as_str().unwrap().to_owned(),
+                schema_id: Some(0),
+                first_row_id: state.first_row,
+                added_rows: Some(10),
+                summary: Default::default(),
+            },
+            &list_bytes,
+        )
+        .unwrap();
+        let new_header = list_entries
+            .iter()
+            .find(|m| m.manifest_path == staged[0])
+            .expect("staged manifest header");
+        if new_header.existing_files_count == 0 && new_header.deleted_files_count == 0 {
+            added_only_flushes += 1;
+        }
+        if seq == 100 {
+            assert_eq!(
+                new_header.existing_files_count, 0,
+                "S=100 flush must emit an Added-only delta manifest"
+            );
+            assert_eq!(new_header.added_files_count, 1);
+        }
 
         counting.clear_logs();
         catalog.submit(&req)?;
-        let uncached = counting.get_uncached_paths.lock().unwrap().clone();
-        assert!(
-            uncached.iter().all(|p| p.ends_with(".metadata.json")),
-            "data flush submit() must not re-read historical manifests, got: {uncached:?}"
+        assert_eq!(
+            counting.get_with_etag_paths.lock().unwrap().len(),
+            1,
+            "seq {seq} submit() must load the table pointer once via commit_table_from_loaded"
         );
+        let uncached = counting.get_uncached_paths.lock().unwrap().clone();
+        max_submit_uncached_gets = max_submit_uncached_gets.max(uncached.len());
+        if seq == 100 {
+            s100_uncached_gets = uncached.len();
+        }
         prev = state.id;
         snap_ids.push(state.id);
     }
+    assert!(
+        added_only_flushes >= 85,
+        "expected >= 85/100 flushes to emit Added-only manifests (existing_files_count == 0), got {added_only_flushes}"
+    );
+    assert!(
+        max_submit_uncached_gets <= 14,
+        "every commit in S=1..=100 must remain O(1) (<= 14 uncached GETs), got max={max_submit_uncached_gets}"
+    );
+    assert!(
+        s100_uncached_gets <= 10,
+        "S=100 incremental commit must stay O(1) (<= 10 uncached GETs, never O(S)), got {s100_uncached_gets}"
+    );
 
-    // 2. ADD COLUMN b (schema 1) -> DROP COLUMN b; ADD COLUMN c (schema 2) -> DROP COLUMN c (reuses
-    //    schema 0 in stage()) commits cleanly without permanent schema-ID rejection.
+    // 1b. Pure Puffin DV delete commit at S=101 hits Tier-2a (`O(ΔM)`): zero data manifest GETs!
+    let meta = catalog.metadata()?;
+    state = state.successor();
+    state.lsn = 10_100;
+    let target_path = state.files.get(&1).unwrap().path.clone();
+    let dv_path = format!("{}/data/dv-101.puffin", catalog.table_location());
+    let mut masks = std::collections::BTreeMap::new();
+    masks.insert(target_path, [0u64].into_iter().collect());
+    let puffin = postberg_iceberg::write_puffin(&masks)?;
+    let blob = postberg_iceberg::puffin_blobs(&puffin)?.remove(0);
+    catalog.store().put(&dv_path, puffin.clone())?;
+    let prior_f1 = state.files.get(&1).unwrap().clone();
+    state.removed = vec![prior_f1];
+    state.files.get_mut(&1).unwrap().delete = Some(postberg_iceberg::DeleteFile {
+        path: dv_path,
+        size: puffin.len() as u64,
+        offset: blob.offset,
+        length: blob.length,
+        count: 1,
+        snapshot: state.id,
+        sequence: state.sequence,
+        file_sequence_number: Some(state.sequence),
+    });
+    state.allocate(&meta)?;
+    let dv_req = commit_request(catalog.store().as_ref(), &meta, prev, &state, "overwrite")?;
+    counting.clear_logs();
+    catalog.submit(&dv_req)?;
+    let dv_uncached = counting.get_uncached_paths.lock().unwrap().clone();
+    assert!(
+        dv_uncached.iter().all(|p| !p.contains("-data")),
+        "Tier-2a pure delete commit at S=101 must not read data manifests, got: {dv_uncached:?}"
+    );
+    assert!(
+        dv_uncached.len() <= 5,
+        "Tier-2a pure delete commit must stay O(ΔM) (<= 5 uncached GETs), got {dv_uncached:?}"
+    );
+    state.removed.clear();
+    prev = state.id;
+    snap_ids.push(state.id);
+
+    // 2. ADD COLUMN b (schema 1) -> DROP COLUMN b; ADD COLUMN c (schema 2) -> DROP COLUMN c must
+    //    keep `schema-id` and `last-column-id` strictly monotonic (NEVER reusing schema 0 or
+    //    regressing `last-column-id`, even if caller supplies a stale lower `last_column`).
     let schemas = [
         (
             1u32,
             3i32,
+            1i64,
+            3i64,
             json!({
                 "type": "struct",
                 "schema-id": 1,
@@ -1181,6 +1295,8 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
         (
             2u32,
             4i32,
+            2i64,
+            4i64,
             json!({
                 "type": "struct",
                 "schema-id": 2,
@@ -1194,7 +1310,9 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
         ),
         (
             3u32,
-            4i32,
+            2i32, // deliberately stale lower last_column: stage() must clamp monotonically to 4
+            3i64, // must allocate strictly monotonic schema-id 3 (NOT reuse 0!)
+            4i64,
             json!({
                 "type": "struct",
                 "schema-id": 0,
@@ -1206,10 +1324,12 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
             }),
         ),
     ];
-    for (idx, (epoch, last_col, schema)) in schemas.into_iter().enumerate() {
+    for (idx, (epoch, last_col, expected_schema_id, expected_last_col, schema)) in
+        schemas.into_iter().enumerate()
+    {
         let meta = catalog.metadata()?;
         state = state.successor();
-        state.lsn = 500 + (idx as u64 + 1) * 100;
+        state.lsn = 20_000 + (idx as u64 + 1) * 100;
         state.epoch = epoch;
         state.last_column = last_col;
         state.schema = schema;
@@ -1231,10 +1351,45 @@ fn s3_cas_commit_o1_expire_no_manifest_reread_and_drop_column_schema_reuse() -> 
         );
         state.allocate(&meta)?;
         catalog.commit(prev, &state, "append")?;
+        let updated = catalog.metadata()?;
+        assert_eq!(updated["current-schema-id"], expected_schema_id);
+        assert_eq!(updated["last-column-id"], expected_last_col);
+        state.last_column = expected_last_col as i32;
         prev = state.id;
         snap_ids.push(state.id);
     }
-    assert_eq!(catalog.metadata()?["current-schema-id"], 0);
+
+    // Subsequent non-DDL append after DROP COLUMN resumes Tier-2 O(1) commit validation.
+    let meta = catalog.metadata()?;
+    state = state.successor();
+    state.lsn = 20_400;
+    let file_id = state.next_file;
+    state.next_file += 1;
+    state.files.insert(
+        file_id,
+        DataFile {
+            path: format!("{}/data/post-ddl.parquet", catalog.table_location()),
+            count: 5,
+            size: 32,
+            first_row: None,
+            snapshot: state.id,
+            sequence: state.sequence,
+            file_sequence_number: Some(state.sequence),
+            lsn: state.lsn,
+            delete: None,
+        },
+    );
+    state.allocate(&meta)?;
+    let post_ddl_req = commit_request(catalog.store().as_ref(), &meta, prev, &state, "append")?;
+    counting.clear_logs();
+    catalog.submit(&post_ddl_req)?;
+    let post_ddl_gets = counting.get_uncached_paths.lock().unwrap().len();
+    assert!(
+        post_ddl_gets <= 14,
+        "post-DDL commit must resume Tier-2 O(1) validation, got {post_ddl_gets} uncached GETs"
+    );
+    assert_eq!(catalog.metadata()?["current-schema-id"], 3);
+    snap_ids.push(state.id);
 
     // 3. Expire older snapshots via commit_table_from_loaded: single pointer GET, zero manifest
     //    reads, and CAS precondition race maps to CatalogRejection with orphan cleanup.
