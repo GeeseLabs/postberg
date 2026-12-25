@@ -3158,13 +3158,13 @@ mod tests {
             pk_attnums,
         };
 
-        let persisted_ba = make_rel(vec![2, 1]);
-        let live_ba = make_rel(vec![2, 1]);
-        validate_resumed_backfill_relation(&persisted_ba, &live_ba).unwrap();
+        let persisted_rev = make_rel(vec![2, 1]);
+        let live_rev = make_rel(vec![2, 1]);
+        validate_resumed_backfill_relation(&persisted_rev, &live_rev).unwrap();
 
         // PK reordered from (b, a) -> (a, b) during interrupted backfill must fail closed.
-        let live_ab = make_rel(vec![1, 2]);
-        let err_reorder = validate_resumed_backfill_relation(&persisted_ba, &live_ab)
+        let live_fwd = make_rel(vec![1, 2]);
+        let err_reorder = validate_resumed_backfill_relation(&persisted_rev, &live_fwd)
             .expect_err("PK reorder during resumed backfill must fail closed");
         assert!(
             err_reorder.to_string().contains("primary key"),
@@ -3174,7 +3174,7 @@ mod tests {
         // Pre-PR#20 legacy relation (`pk_attnums = []`, decoded in attnum order [a, b]) resumed
         // against a live reverse-attnum PK (b, a) must fail closed.
         let legacy_empty = make_rel(vec![]);
-        let err_legacy = validate_resumed_backfill_relation(&legacy_empty, &live_ba)
+        let err_legacy = validate_resumed_backfill_relation(&legacy_empty, &live_rev)
             .expect_err("legacy empty pk_attnums resumed against reverse PK must fail closed");
         assert!(
             err_legacy.to_string().contains("primary key"),
