@@ -856,11 +856,194 @@ fn backfill_relation_compatible(expected: &Relation, wire: &Relation) -> bool {
         })
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StreamedBackfillRecord {
+    subxid: u32,
+    rel_id: u32,
+    change: BackfillChange,
+}
+
+fn approx_backfill_change_bytes(change: &BackfillChange) -> usize {
+    let val_bytes = |v: &PgValue| -> usize {
+        match v {
+            PgValue::Text(s) => s.len() + 24,
+            PgValue::Bytes(b) => b.len() + 24,
+            _ => 24,
+        }
+    };
+    let row_bytes = |row: &[PgValue]| -> usize { row.iter().map(val_bytes).sum::<usize>() + 32 };
+    match change {
+        BackfillChange::Insert(vals) => row_bytes(vals),
+        BackfillChange::Update {
+            old_pk,
+            before,
+            after,
+        } => old_pk.0.len() + before.as_deref().map_or(0, row_bytes) + row_bytes(after) + 32,
+        BackfillChange::Delete(pk) => pk.0.len() + 32,
+        BackfillChange::Truncate | BackfillChange::SchemaBarrier { .. } => 32,
+    }
+}
+
 struct StreamedBackfillTx {
-    /// `(subxid, rel_id, change)` tuples received for this streamed top-level transaction.
-    changes: Vec<(u32, u32, BackfillChange)>,
+    /// In-memory `(subxid, rel_id, change)` records before spool threshold is crossed.
+    ram: Vec<(u32, u32, BackfillChange)>,
+    ram_bytes: usize,
+    spilled: Option<std::io::BufWriter<tempfile::NamedTempFile>>,
     aborted_subs: BTreeSet<u32>,
+}
+
+impl StreamedBackfillTx {
+    fn new() -> Self {
+        Self {
+            ram: Vec::new(),
+            ram_bytes: 0,
+            spilled: None,
+            aborted_subs: BTreeSet::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        dir: &std::path::Path,
+        threshold: usize,
+        subxid: u32,
+        rel_id: u32,
+        change: BackfillChange,
+    ) -> Result<()> {
+        if self.aborted_subs.contains(&subxid) {
+            return Ok(());
+        }
+        let est = approx_backfill_change_bytes(&change);
+        if self.spilled.is_none() && self.ram_bytes.saturating_add(est) >= threshold {
+            let file = tempfile::NamedTempFile::new_in(dir).map_err(failure)?;
+            let mut writer = std::io::BufWriter::new(file);
+            for (s, r, c) in std::mem::take(&mut self.ram) {
+                if self.aborted_subs.contains(&s) {
+                    continue;
+                }
+                let rec = StreamedBackfillRecord {
+                    subxid: s,
+                    rel_id: r,
+                    change: c,
+                };
+                serde_json::to_writer(&mut writer, &rec).map_err(failure)?;
+                std::io::Write::write_all(&mut writer, b"\n").map_err(failure)?;
+            }
+            self.ram_bytes = 0;
+            self.spilled = Some(writer);
+        }
+        if let Some(writer) = &mut self.spilled {
+            let rec = StreamedBackfillRecord {
+                subxid,
+                rel_id,
+                change,
+            };
+            serde_json::to_writer(&mut *writer, &rec).map_err(failure)?;
+            std::io::Write::write_all(writer, b"\n").map_err(failure)?;
+        } else {
+            self.ram_bytes = self.ram_bytes.saturating_add(est);
+            self.ram.push((subxid, rel_id, change));
+        }
+        Ok(())
+    }
+
+    fn abort_subxid(&mut self, subxid: u32) {
+        self.aborted_subs.insert(subxid);
+        if self.spilled.is_none() {
+            self.ram.retain(|(s, _, _)| *s != subxid);
+            self.ram_bytes = self
+                .ram
+                .iter()
+                .map(|(_, _, c)| approx_backfill_change_bytes(c))
+                .sum();
+        }
+    }
+
+    fn hold_into_attempt(
+        mut self,
+        target_rel_id: u32,
+        end: u64,
+        attempt: &mut Attempt,
+    ) -> Result<()> {
+        if let Some(mut writer) = self.spilled.take() {
+            std::io::Write::flush(&mut writer).map_err(failure)?;
+            let file = writer.into_inner().map_err(failure)?;
+            let reader = std::io::BufReader::new(file.reopen().map_err(failure)?);
+            let aborted = self.aborted_subs;
+            let iter = serde_json::Deserializer::from_reader(reader)
+                .into_iter::<StreamedBackfillRecord>()
+                .filter_map(move |res| match res {
+                    Ok(rec) if rec.rel_id == target_rel_id && !aborted.contains(&rec.subxid) => {
+                        Some(Ok(rec.change))
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                });
+            let _ = attempt
+                .hold_stream(Lsn(end), iter, |e| {
+                    exn::Exn::new(e).raise(postberg_engine::EngineError::new(
+                        "failed reading spooled streamed backfill transaction",
+                    ))
+                })
+                .map_err(from_exn)?;
+        } else {
+            let aborted = self.aborted_subs;
+            let iter = self
+                .ram
+                .into_iter()
+                .filter(move |(sub, oid, _)| *oid == target_rel_id && !aborted.contains(sub))
+                .map(|(_, _, c)| Ok::<BackfillChange, std::convert::Infallible>(c));
+            let _ = attempt
+                .hold_stream(Lsn(end), iter, |never| match never {})
+                .map_err(from_exn)?;
+        }
+        Ok(())
+    }
+}
+
+struct StreamedBackfillPool {
+    dir: std::path::PathBuf,
+    threshold: usize,
+    txs: BTreeMap<u32, StreamedBackfillTx>,
+}
+
+impl StreamedBackfillPool {
+    fn new(dir: std::path::PathBuf, threshold: usize) -> Self {
+        Self {
+            dir,
+            threshold: threshold.max(1),
+            txs: BTreeMap::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        top_xid: u32,
+        subxid: u32,
+        rel_id: u32,
+        change: BackfillChange,
+    ) -> Result<()> {
+        let tx = self
+            .txs
+            .entry(top_xid)
+            .or_insert_with(StreamedBackfillTx::new);
+        tx.push(&self.dir, self.threshold, subxid, rel_id, change)
+    }
+
+    fn abort(&mut self, xid: u32, subxid: u32) {
+        if subxid == 0 || subxid == xid {
+            self.txs.remove(&xid);
+        } else {
+            self.txs
+                .entry(xid)
+                .or_insert_with(StreamedBackfillTx::new)
+                .abort_subxid(subxid);
+        }
+    }
+
+    fn remove(&mut self, xid: u32) -> Option<StreamedBackfillTx> {
+        self.txs.remove(&xid)
+    }
 }
 
 #[expect(
@@ -873,7 +1056,7 @@ fn apply_backfill_wal_frame(
     tables: &BTreeMap<u32, BackfillTableCodec>,
     attempt_start_lsn: u64,
     attempt: &mut Attempt,
-    streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
+    streamed_xids: &mut StreamedBackfillPool,
     current_changes: &mut Vec<BackfillChange>,
     active_stream_xid: &mut Option<u32>,
 ) -> Result<()> {
@@ -881,17 +1064,16 @@ fn apply_backfill_wal_frame(
                        change: BackfillChange,
                        subxid: Option<u32>,
                        active_stream_xid: Option<u32>,
-                       streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
-                       current_changes: &mut Vec<BackfillChange>| {
+                       streamed_xids: &mut StreamedBackfillPool,
+                       current_changes: &mut Vec<BackfillChange>|
+     -> Result<()> {
         if let Some(top_xid) = active_stream_xid {
             let sub = subxid.unwrap_or(top_xid);
-            let tx = streamed_xids.entry(top_xid).or_default();
-            if !tx.aborted_subs.contains(&sub) {
-                tx.changes.push((sub, oid, change));
-            }
+            streamed_xids.push(top_xid, sub, oid, change)?;
         } else if oid == target_rel_id {
             current_changes.push(change);
         }
+        Ok(())
     };
 
     match frame.event {
@@ -909,7 +1091,7 @@ fn apply_backfill_wal_frame(
                     *active_stream_xid,
                     streamed_xids,
                     current_changes,
-                );
+                )?;
             }
         }
         Event::Begin { .. } => {
@@ -922,15 +1104,9 @@ fn apply_backfill_wal_frame(
             *active_stream_xid = None;
         }
         Event::StreamAbort { xid, subxid } => {
-            if subxid == 0 || subxid == xid {
-                streamed_xids.remove(&xid);
-                if *active_stream_xid == Some(xid) {
-                    *active_stream_xid = None;
-                }
-            } else {
-                let tx = streamed_xids.entry(xid).or_default();
-                tx.aborted_subs.insert(subxid);
-                tx.changes.retain(|(s, _, _)| *s != subxid);
+            streamed_xids.abort(xid, subxid);
+            if (subxid == 0 || subxid == xid) && *active_stream_xid == Some(xid) {
+                *active_stream_xid = None;
             }
         }
         Event::Insert { rel: oid, new } => {
@@ -944,7 +1120,7 @@ fn apply_backfill_wal_frame(
                     *active_stream_xid,
                     streamed_xids,
                     current_changes,
-                );
+                )?;
             }
         }
         Event::Update {
@@ -988,7 +1164,7 @@ fn apply_backfill_wal_frame(
                     *active_stream_xid,
                     streamed_xids,
                     current_changes,
-                );
+                )?;
             }
         }
         Event::Delete { rel: oid, old, .. } => {
@@ -1003,7 +1179,7 @@ fn apply_backfill_wal_frame(
                     *active_stream_xid,
                     streamed_xids,
                     current_changes,
-                );
+                )?;
             }
         }
         Event::Truncate { relations, .. } => {
@@ -1017,7 +1193,7 @@ fn apply_backfill_wal_frame(
                         *active_stream_xid,
                         streamed_xids,
                         current_changes,
-                    );
+                    )?;
                 }
             }
         }
@@ -1033,21 +1209,10 @@ fn apply_backfill_wal_frame(
             }
         }
         Event::StreamCommit { xid, end, .. } => {
-            if let Some(tx) = streamed_xids.remove(&xid) {
-                let changes: Vec<BackfillChange> = tx
-                    .changes
-                    .into_iter()
-                    .filter(|(sub, oid, _)| *oid == target_rel_id && !tx.aborted_subs.contains(sub))
-                    .map(|(_, _, c)| c)
-                    .collect();
-                if !changes.is_empty() && end > attempt_start_lsn {
-                    attempt
-                        .hold(&BackfillTransaction {
-                            end_lsn: Lsn(end),
-                            changes,
-                        })
-                        .map_err(from_exn)?;
-                }
+            if let Some(tx) = streamed_xids.remove(xid)
+                && end > attempt_start_lsn
+            {
+                tx.hold_into_attempt(target_rel_id, end, attempt)?;
             }
         }
         _ => {}
@@ -1072,7 +1237,7 @@ async fn drain_wal_through_high(
     high_marker: &WatermarkMarker,
     durable_ack: u64,
     attempt: &mut Attempt,
-    streamed_xids: &mut BTreeMap<u32, StreamedBackfillTx>,
+    streamed_xids: &mut StreamedBackfillPool,
 ) -> Result<()> {
     let mut current_changes: Vec<BackfillChange> = Vec::new();
     let mut active_stream_xid: Option<u32> = None;
@@ -1350,7 +1515,8 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             },
         );
     }
-    let mut streamed_xids: BTreeMap<u32, StreamedBackfillTx> = BTreeMap::new();
+    let mut streamed_xids =
+        StreamedBackfillPool::new(canonical_spool.clone(), config.spool_threshold());
 
     for (table, info, rel, mut coordinator, initial_table_cp) in prepared {
         let pk_positions = tables_by_rel
@@ -1442,25 +1608,61 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
             let select_sql = build_cursor_literal_sql(&chunk_spec, cursor_values.as_deref())?;
 
             let copy_limit = chunk_max_bytes.saturating_add(64 << 20);
-            let pg_rows = rt.block_on(async {
+            let wire_limit = config.wire_limit() as usize;
+            let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
+            let mut collector =
+                ChunkRowCollector::new(chunk_max_rows, chunk_max_bytes).map_err(from_exn)?;
+            let (collected, outcome) = rt.block_on(async {
                 client
                     .batch_execute("BEGIN READ ONLY")
                     .await
                     .map_err(failure)?;
-                let sql_result = async {
+                let sql_result: Result<()> = async {
                     client
                         .batch_execute(&query_meta.setup_sql)
                         .await
                         .map_err(failure)?;
-                    postberg_pg::copy_query_binary(&client, &rel, &select_sql, copy_limit)
-                        .await
-                        .map_err(from_exn)
+                    let mut callback_err: Option<exn::Exn<CliError>> = None;
+                    let stream_res = postberg_pg::copy_query_binary_stream(
+                        &client,
+                        &rel,
+                        &select_sql,
+                        wire_limit,
+                        copy_limit,
+                        |vals, row_wire| {
+                            let pk_vals: Vec<PgValue> =
+                                pk_positions.iter().map(|&p| vals[p].clone()).collect();
+                            let encoded_pk = match encode_pk_v1(&info.pk_specs, &pk_vals) {
+                                Ok(pk) => pk,
+                                Err(err) => {
+                                    callback_err = Some(from_exn(err));
+                                    return Ok(false);
+                                }
+                            };
+                            let row_bytes = row_wire
+                                .saturating_add(encoded_pk.len())
+                                .saturating_add(overhead);
+                            match collector.push(encoded_pk, vals, row_bytes) {
+                                Ok(keep) => Ok(keep),
+                                Err(err) => {
+                                    callback_err = Some(from_exn(err));
+                                    Ok(false)
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(from_exn);
+                    if let Some(err) = callback_err {
+                        return Err(err);
+                    }
+                    stream_res
                 }
                 .await;
                 match sql_result {
-                    Ok(rows) => {
+                    Ok(()) => {
                         client.batch_execute("COMMIT").await.map_err(failure)?;
-                        Ok(rows)
+                        collector.finish().map_err(from_exn)
                     }
                     Err(err) => {
                         let _ = client.batch_execute("ROLLBACK").await;
@@ -1468,21 +1670,6 @@ pub fn run_backfill(config: Config, chunk_max_rows: usize, chunk_max_bytes: usiz
                     }
                 }
             })?;
-
-            let mut collector =
-                ChunkRowCollector::new(chunk_max_rows, chunk_max_bytes).map_err(from_exn)?;
-            for vals in pg_rows {
-                let pk_vals: Vec<PgValue> = pk_positions.iter().map(|&p| vals[p].clone()).collect();
-                let encoded_pk = encode_pk_v1(&info.pk_specs, &pk_vals).map_err(from_exn)?;
-                let row_bytes = encoded_pk.len() + vals.len() * 32;
-                if !collector
-                    .push(encoded_pk, vals, row_bytes)
-                    .map_err(from_exn)?
-                {
-                    break;
-                }
-            }
-            let (collected, outcome) = collector.finish().map_err(from_exn)?;
             total_rows += collected.len();
             ensure!(
                 attempt.signal(
@@ -1927,6 +2114,15 @@ mod tests {
         let mut expanded = test_slot(&[("seed_t0", 1), ("bf_live", 2)]);
         let added = cp.onboard_tables(&obs, &mut expanded).map_err(from_exn)?;
         assert_eq!(added, vec!["bf_live"]);
+        // Crash right after `onboard_tables` at non-zero watermark (BEFORE
+        // `open_initial_backfill_with_spool` runs) MUST STILL pass `verify_slot`!
+        assert!(
+            Checkpoint::verify_slot(&*store, Some(&obs), &mut expanded).map_err(from_exn)?,
+            "checkpoint must pass verify_slot immediately after non-zero watermark onboard_tables"
+        );
+        let placeholder = cp.table("2:1").expect("atomic onboarding placeholder");
+        assert!(placeholder.is_initial_building());
+        assert_eq!(placeholder.required_lsn(), 100);
 
         // 3. Open `bf_live` with an empty `table_uuid` (just like `Config::binding`) via
         // `open_initial_backfill_with_spool`; it must prepare the catalog, populate the real
@@ -2728,7 +2924,7 @@ mod tests {
         ));
         assert!(att2.signal(&id2, Signal::High(Lsn(80))));
 
-        let mut streamed_xids = BTreeMap::new();
+        let mut streamed_xids = StreamedBackfillPool::new(spool.clone(), 1 << 20);
         let mut current = Vec::new();
         let mut active = None;
         let frames_a = vec![
@@ -3082,7 +3278,7 @@ mod tests {
         let mut mutated_rel = rel.clone();
         mutated_rel.columns[1].oid = 700; // float4
 
-        let mut streamed_xids = BTreeMap::new();
+        let mut streamed_xids = StreamedBackfillPool::new(dir.path().to_path_buf(), 1 << 20);
         let mut current = Vec::new();
         let mut active = None;
         for frame in [
@@ -3179,5 +3375,212 @@ mod tests {
             err_legacy.to_string().contains("primary key"),
             "{err_legacy}"
         );
+    }
+
+    #[test]
+    fn streamed_backfill_tx_spills_within_ram_cap_and_replays_aborted_subxacts() -> Result<()> {
+        use postberg_pg::Datum;
+        use postberg_pg::Frame;
+
+        let dir = tempfile::tempdir().map_err(failure)?;
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).map_err(failure)?;
+
+        let rel = Relation {
+            id: 10,
+            namespace: "public".into(),
+            name: "events".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    id: 2,
+                    name: "payload".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: BTreeMap::new(),
+            relfilenode: None,
+            pk_attnums: vec![1],
+        };
+        let pk_specs = vec![PkColumnSpec {
+            name: "id".into(),
+            ty: PkColumnType::Int4,
+        }];
+        let pk_positions = vec![0usize];
+        let encode = |row: &[PgValue]| -> postberg_engine::Result<EncodedPkKey> {
+            Ok(EncodedPkKey(
+                encode_pk_v1(&pk_specs, std::slice::from_ref(&row[0])).map_err(to_engine)?,
+            ))
+        };
+        let tables = BTreeMap::from([(
+            10u32,
+            BackfillTableCodec {
+                rel,
+                pk_specs: pk_specs.clone(),
+                pk_positions: pk_positions.clone(),
+            },
+        )]);
+
+        let mut bf = Backfill::recover(
+            DurableCursor(PartialCoverageDescriptor {
+                committed_pk: None,
+                committed_cut_lsn: Lsn(10),
+                mandatory_future_scan_obligation: true,
+                reset_generation: 0,
+                membership_epoch: 1,
+                complete: false,
+            }),
+            BTreeMap::new(),
+        )
+        .map_err(from_exn)?;
+        let mut att = Attempt::register("10:1".into(), 1, 0, bf.working.clone(), &spool, 1 << 20)
+            .map_err(from_exn)?;
+        let aid = att.id.clone();
+        assert!(att.signal(&aid, Signal::Low(Lsn(20))));
+        assert!(att.signal(
+            &aid,
+            Signal::Page {
+                rows: vec![vec![PgValue::I32(1), PgValue::Text("seed".into())]],
+                eof: true,
+            }
+        ));
+        assert!(att.signal(&aid, Signal::High(Lsn(100))));
+
+        // Tiny 2 KiB spool threshold forces spilling well before the 400 streamed rows finish.
+        let mut pool = StreamedBackfillPool::new(spool.clone(), 2048);
+        let mut current = Vec::new();
+        let mut active = None;
+        let payload = "x".repeat(256);
+
+        apply_backfill_wal_frame(
+            Frame {
+                xid: None,
+                event: Event::StreamStart {
+                    xid: 900,
+                    first: true,
+                },
+            },
+            10,
+            &tables,
+            10,
+            &mut att,
+            &mut pool,
+            &mut current,
+            &mut active,
+        )?;
+        for i in 2..=301i32 {
+            let sub = if i % 5 == 0 { 901 } else { 900 };
+            apply_backfill_wal_frame(
+                Frame {
+                    xid: Some(sub),
+                    event: Event::Insert {
+                        rel: 10,
+                        new: vec![
+                            Datum::Text(i.to_string()),
+                            Datum::Text(format!("{payload}-{i}")),
+                        ],
+                    },
+                },
+                10,
+                &tables,
+                10,
+                &mut att,
+                &mut pool,
+                &mut current,
+                &mut active,
+            )?;
+        }
+        apply_backfill_wal_frame(
+            Frame {
+                xid: None,
+                event: Event::StreamStop,
+            },
+            10,
+            &tables,
+            10,
+            &mut att,
+            &mut pool,
+            &mut current,
+            &mut active,
+        )?;
+        let tx_state = pool.txs.get(&900).expect("streamed tx must be tracked");
+        assert!(
+            tx_state.spilled.is_some(),
+            "large streamed transaction must spill to disk"
+        );
+        assert_eq!(
+            tx_state.ram_bytes, 0,
+            "spilled streamed transaction must retain 0 RAM records"
+        );
+
+        // Abort subtransaction 901 AFTER spilling, then commit top-level xid 900.
+        apply_backfill_wal_frame(
+            Frame {
+                xid: None,
+                event: Event::StreamAbort {
+                    xid: 900,
+                    subxid: 901,
+                },
+            },
+            10,
+            &tables,
+            10,
+            &mut att,
+            &mut pool,
+            &mut current,
+            &mut active,
+        )?;
+        apply_backfill_wal_frame(
+            Frame {
+                xid: None,
+                event: Event::StreamCommit {
+                    xid: 900,
+                    lsn: 80,
+                    end: 80,
+                    time: 0,
+                },
+            },
+            10,
+            &tables,
+            10,
+            &mut att,
+            &mut pool,
+            &mut current,
+            &mut active,
+        )?;
+        assert!(pool.txs.is_empty());
+
+        let delta = bf.install_delta(att, &encode).map_err(from_exn)?;
+        // Expected: seed row (id=1) + 240 committed rows from 2..=301 (excluding 60 multiples of
+        // 5).
+        assert_eq!(delta.upserts.len(), 241);
+        for i in 2..=301i32 {
+            let k = EncodedPkKey(encode_pk_v1(&pk_specs, &[PgValue::I32(i)]).map_err(from_exn)?);
+            if i % 5 == 0 {
+                assert!(
+                    !delta.upserts.contains_key(&k),
+                    "aborted subxid 901 row id={i} must be excluded after spill replay"
+                );
+            } else {
+                assert!(
+                    delta.upserts.contains_key(&k),
+                    "committed row id={i} must survive spill replay"
+                );
+            }
+        }
+        Ok(())
     }
 }

@@ -222,6 +222,8 @@ type RelationResolver = Box<
 
 type PartitionLeavesRefresher = Box<dyn Fn(&[u32]) -> Result<BTreeMap<u32, Vec<u32>>> + Send>;
 
+type TablesRetiredHook = Box<dyn Fn(&[String]) + Send>;
+
 pub struct ReplicationLoop {
     verify: Box<dyn Fn() -> Result<()> + Send>,
     resolve_relation: RelationResolver,
@@ -274,6 +276,7 @@ pub struct ReplicationLoop {
     last_disk_used_bytes: u64,
     last_disk_limit_bytes: u64,
     reload_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    on_tables_retired: Option<TablesRetiredHook>,
     removed_tables: std::collections::BTreeSet<String>,
     pending_added_tables: std::collections::BTreeSet<String>,
 }
@@ -352,78 +355,31 @@ impl std::fmt::Display for PgTransportDisconnect {
 impl std::error::Error for PgTransportDisconnect {}
 
 /// Classify a PostgreSQL replication stream or heartbeat error and attach
-/// [`PgTransportDisconnect`] when it is a transient transport/shutdown error
-/// (including `ErrorKind::UnexpectedEof`, broken pipe, connection reset, and
-/// PostgreSQL shutdown SQLSTATEs). Non-PG errors (catalog/storage/publication)
-/// never pass through this function.
+/// [`PgTransportDisconnect`] solely from typed transport/protocol metadata:
+/// underlying transient [`std::io::ErrorKind`], PostgreSQL `SQLSTATE` codes
+/// (`57P01`/`57P02`/`57P03`/`08000`/`08003`/`08006`), or typed
+/// [`postberg_pg::PgDisconnectKind`]. Non-PG errors never pass through here.
 pub(crate) fn classify_pg_transport(err: exn::Exn<postberg_pg::PgError>) -> exn::Exn<CliError> {
     let summary = err.to_string();
+    let mut is_transient = false;
+    let mut stack = vec![err.frame()];
+    while let Some(frame) = stack.pop() {
+        if let Some(io_err) = frame.error().downcast_ref::<std::io::Error>()
+            && postberg_pg::is_transient_io_error_kind(io_err.kind())
+        {
+            is_transient = true;
+            break;
+        }
+        if let Some(pg_err) = frame.error().downcast_ref::<postberg_pg::PgError>()
+            && pg_err.is_transient_disconnect()
+        {
+            is_transient = true;
+            break;
+        }
+        stack.extend(frame.children());
+    }
     let cli = from_exn(err);
-    let is_io_disconnect = crate::error::find_error::<std::io::Error>(&cli).is_some_and(|io| {
-        matches!(
-            io.kind(),
-            std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::TimedOut
-        )
-    });
-    let msg = format!("{cli:?}").to_ascii_lowercase();
-    let fatal = [
-        "authentication failed",
-        "password authentication",
-        "permission denied",
-        "primary key required",
-        "wire frame",
-        "invalid slot",
-        "slot disappeared",
-        "slot regressed",
-        "slot incarnation changed",
-        "source lineage or membership changed",
-        "incompatible or active replication slot",
-        "checkpoint regressed",
-        "mode b attribute or publication identity changed",
-        "requires resnapshot",
-        "primary key change",
-        "incompatible type change",
-        "volatile or table-rewriting default",
-        "source contract or publication identity changed",
-        "publication or table identity changed",
-        "missing pgoutput replication slot",
-        "unsupported postgresql version",
-    ];
-    let is_pg_disconnect_msg = !fatal.iter().any(|needle| msg.contains(needle))
-        && [
-            "unexpected end of file",
-            "unexpected eof",
-            "connection reset",
-            "broken pipe",
-            "connection closed",
-            "connection refused",
-            "connection aborted",
-            "server closed the connection",
-            "database system is shutting down",
-            "database system is starting up",
-            "admin shutdown",
-            "adminshutdown",
-            "crashshutdown",
-            "cannotconnectnow",
-            "terminating connection",
-            "57p01",
-            "57p02",
-            "57p03",
-            "08006",
-            "08003",
-            "heartbeat stopped",
-            "heartbeat disconnected",
-            "heartbeat write timed out",
-            "replication heartbeat failed",
-        ]
-        .iter()
-        .any(|needle| msg.contains(needle));
-    if is_io_disconnect || is_pg_disconnect_msg {
+    if is_transient {
         cli.raise(PgTransportDisconnect(summary))
             .raise(CliError::new("PostgreSQL transport disconnected"))
     } else {
@@ -816,9 +772,25 @@ impl ReplicationLoop {
             last_disk_used_bytes: 0,
             last_disk_limit_bytes: spool_limits.max_bytes,
             reload_rx: None,
+            on_tables_retired: None,
             removed_tables: std::collections::BTreeSet::new(),
             pending_added_tables: std::collections::BTreeSet::new(),
         })
+    }
+
+    pub fn with_on_tables_retired(mut self, cb: impl Fn(&[String]) + Send + 'static) -> Self {
+        self.on_tables_retired = Some(Box::new(cb));
+        self
+    }
+
+    pub fn active_table_names(&self) -> Vec<String> {
+        self.tables
+            .iter()
+            .filter_map(|t| {
+                let name = &t.coordinator.relation().name;
+                (!self.removed_tables.contains(name)).then(|| name.clone())
+            })
+            .collect()
     }
 
     pub fn with_shutdown(mut self, shutdown: Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -905,12 +877,27 @@ impl ReplicationLoop {
             for name in &plan.to_remove {
                 for table in &mut self.tables {
                     if table.coordinator.relation().name == *name {
+                        table.shutdown_worker();
+                    }
+                }
+            }
+            // Atomically persist retirement into Checkpoint (`SlotRecord` + `View.tables`)
+            // before dropping live routes so reconnects and crash-restarts see the reduced
+            // table membership without resurrecting removed tables.
+            self.checkpoint
+                .retire_tables(&plan.to_remove)
+                .map_err(from_exn)?;
+            for name in &plan.to_remove {
+                for table in &mut self.tables {
+                    if table.coordinator.relation().name == *name {
                         let oid = table.coordinator.relation().id;
                         self.routes.remove(&oid);
-                        table.shutdown_worker();
                         self.removed_tables.insert(name.clone());
                     }
                 }
+            }
+            if let Some(cb) = &self.on_tables_retired {
+                cb(&plan.to_remove);
             }
         }
 
@@ -1240,6 +1227,9 @@ impl ReplicationLoop {
         let mut participants = std::collections::BTreeMap::new();
         for t in &self.tables {
             let c = &t.coordinator;
+            if self.removed_tables.contains(&c.relation().name) {
+                continue;
+            }
             participants.insert(c.binding_id(), c.published_batch_id());
             self.sequencer.complete(c.relation().id, end);
         }
@@ -1288,7 +1278,10 @@ impl ReplicationLoop {
         let now = Instant::now();
         let mut eligible = vec![];
         for (i, table) in self.tables.iter().enumerate() {
-            if table.worker.is_some()
+            if self
+                .removed_tables
+                .contains(&table.coordinator.relation().name)
+                || table.worker.is_some()
                 || table.dirty_at.is_some()
                 || !table.coordinator.can_compact()
                 || table.automatic_base == Some(table.coordinator.state().id)
@@ -5959,17 +5952,22 @@ mod tests {
     #[test]
     fn pg_restart_sql_marker_verify_wal_poll_and_heartbeat_classify_correctly() -> Result<()> {
         // Exact PG16 restart error chain from `cert.marker()` (`postberg.idle` on closed SQL conn).
-        let marker_closed = exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
-            postberg_pg::PgError::new("failed to emit postberg.idle logical message"),
-        );
+        let marker_closed = exn::Exn::new(
+            postberg_pg::PgError::new("connection closed")
+                .with_disconnect(postberg_pg::PgDisconnectKind::ConnectionClosed),
+        )
+        .raise(postberg_pg::PgError::new(
+            "failed to emit postberg.idle logical message",
+        ));
         assert!(is_transient_pg_disconnect(&classify_pg_transport(
             marker_closed
         )));
 
-        // Exact PG16 restart error chain from `wal_monitor.poll()`.
-        let wal_poll_restart = exn::Exn::new(postberg_pg::PgError::new(
-            "terminating connection due to administrator command (57P01)",
-        ))
+        // Exact PG16 restart error chain from `wal_monitor.poll()` (SQLSTATE 57P01).
+        let wal_poll_restart = exn::Exn::new(
+            postberg_pg::PgError::new("terminating connection due to administrator command")
+                .with_sqlstate("57P01"),
+        )
         .raise(postberg_pg::PgError::new(
             "failed to query WAL health for slot 'pb'",
         ));
@@ -5977,27 +5975,52 @@ mod tests {
             wal_poll_restart
         )));
 
-        // Exact PG16 restart error chain from `cert.verify()`.
-        let verify_shutdown = exn::Exn::new(postberg_pg::PgError::new(
-            "the database system is shutting down",
-        ))
+        // Exact PG16 restart error chain from `cert.verify()` (SQLSTATE 57P03).
+        let verify_shutdown = exn::Exn::new(
+            postberg_pg::PgError::new("the database system is shutting down")
+                .with_sqlstate("57P03"),
+        )
         .raise(postberg_pg::PgError::new("failed to query source contract"));
         assert!(is_transient_pg_disconnect(&classify_pg_transport(
             verify_shutdown
         )));
 
-        // Heartbeat wake disconnect.
-        let hb_disc = exn::Exn::new(postberg_pg::PgError::new("heartbeat disconnected"));
+        // Wire ErrorResponse (`b'E'`) carrying SQLSTATE 57P02 (`crash_shutdown`).
+        let wire_crash = exn::Exn::new(postberg_pg::PgError::from_wire_error_response(
+            b"SFATAL\0C57P02\0Mterminating connection because of crash of another server process\0\0",
+        ));
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(
+            wire_crash
+        )));
+
+        // Heartbeat wake disconnect & write timeout.
+        let hb_disc = exn::Exn::new(
+            postberg_pg::PgError::new("heartbeat disconnected")
+                .with_disconnect(postberg_pg::PgDisconnectKind::HeartbeatDisconnected),
+        );
         assert!(is_transient_pg_disconnect(&classify_pg_transport(hb_disc)));
 
-        // Fatal errors on the same call sites MUST NOT classify as transient PG disconnects.
+        let hb_timeout = exn::Exn::new(
+            postberg_pg::PgError::new("heartbeat write timed out")
+                .with_disconnect(postberg_pg::PgDisconnectKind::HeartbeatTimeout),
+        );
+        assert!(is_transient_pg_disconnect(&classify_pg_transport(
+            hb_timeout
+        )));
+
+        // Fatal errors on the same call sites MUST NOT classify as transient PG disconnects,
+        // even if an untyped message happens to contain transport-like words!
         for fatal_err in [
-            exn::Exn::new(postberg_pg::PgError::new(
-                "permission denied for function pg_logical_emit_message",
-            ))
+            exn::Exn::new(
+                postberg_pg::PgError::new("permission denied for function pg_logical_emit_message")
+                    .with_sqlstate("42501"),
+            )
             .raise(postberg_pg::PgError::new(
                 "failed to emit postberg.idle logical message",
             )),
+            exn::Exn::new(
+                postberg_pg::PgError::new("password authentication failed").with_sqlstate("28P01"),
+            ),
             exn::Exn::new(postberg_pg::PgError::new(
                 "Mode B attribute or publication identity changed, resnapshot required",
             )),
@@ -6006,6 +6029,9 @@ mod tests {
             )),
             exn::Exn::new(postberg_pg::PgError::new(
                 "replication heartbeat failed: checkpoint regressed from 20 to 10",
+            )),
+            exn::Exn::new(postberg_pg::PgError::new(
+                "untyped message mentioning connection closed and 57P01 without typed metadata",
             )),
         ] {
             assert!(
@@ -6054,20 +6080,26 @@ mod tests {
                 },
                 || {
                     Err(classify_pg_transport(
-                        exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
-                            postberg_pg::PgError::new(
-                                "failed to emit postberg.idle logical message",
-                            ),
-                        ),
+                        exn::Exn::new(
+                            postberg_pg::PgError::new("connection closed")
+                                .with_disconnect(postberg_pg::PgDisconnectKind::ConnectionClosed),
+                        )
+                        .raise(postberg_pg::PgError::new(
+                            "failed to emit postberg.idle logical message",
+                        )),
                     ))
                 },
                 |_| Ok(()),
                 || Ok(healthy),
                 || {
                     Err(classify_pg_transport(
-                        exn::Exn::new(postberg_pg::PgError::new("connection closed")).raise(
-                            postberg_pg::PgError::new("failed to query WAL health for slot 'slot'"),
-                        ),
+                        exn::Exn::new(
+                            postberg_pg::PgError::new("connection closed")
+                                .with_disconnect(postberg_pg::PgDisconnectKind::ConnectionClosed),
+                        )
+                        .raise(postberg_pg::PgError::new(
+                            "failed to query WAL health for slot 'slot'",
+                        )),
                     ))
                 },
                 &mut wd,
@@ -6154,6 +6186,133 @@ mod tests {
         );
         assert!(w.removed_tables.contains("beta"));
         assert!(w.pending_added_tables.contains("beta"));
+        Ok(())
+    }
+
+    #[test]
+    fn sighup_table_removal_persists_atomically_across_checkpoint_reconnect_and_restart()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(postberg_iceberg::LocalStore::new(&dir.path().join("root"))?);
+        let initial_slot = SlotIncarnation {
+            slot_name: "slot".into(),
+            creation_consistent_point_lsn: 10,
+            created_at: 0,
+            source_system_id: "pg".into(),
+            database_oid: 1,
+            plugin: "pgoutput".into(),
+            publication_name: "pub".into(),
+            publication_epoch: 1,
+            timeline_id: 1,
+            timeline_divergence_lsn: None,
+            tables: BTreeMap::from([("alpha".into(), 1), ("beta".into(), 2)]),
+            attributes: BTreeMap::from([
+                ("alpha".into(), "attr-alpha".into()),
+                ("beta".into(), "attr-beta".into()),
+            ]),
+        };
+        let cp =
+            Checkpoint::acquire_after_drain(store.clone(), &initial_slot, 1).map_err(from_exn)?;
+        let alpha = open(dir.path(), 1, "alpha", &cp)?;
+        let beta = open(dir.path(), 2, "beta", &cp)?;
+        cp.checkpoint_only(
+            10,
+            BTreeMap::from([
+                (alpha.binding_id(), alpha.published_batch_id()),
+                (beta.binding_id(), beta.published_batch_id()),
+            ]),
+        )?;
+        let config = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            allow_tmp_spool: Some(true),
+            compaction_file_threshold: Some(0),
+            ..Config::default()
+        };
+        let retired_cb_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cb_clone = retired_cb_seen.clone();
+        let mut w = ReplicationLoop::new(vec![alpha, beta], &config)?.with_on_tables_retired(
+            move |names| {
+                cb_clone.lock().unwrap().extend(names.iter().cloned());
+            },
+        );
+
+        // SIGHUP removes `beta`, leaving only `alpha`.
+        let plan = w.apply_table_reload(&["alpha".into()])?;
+        assert_eq!(plan.to_remove, vec!["beta"]);
+        assert_eq!(w.active_table_names(), vec!["alpha"]);
+        assert_eq!(*retired_cb_seen.lock().unwrap(), vec!["beta"]);
+
+        // Attempting to retire the last remaining table must fail closed.
+        assert!(cp.retire_tables(&["alpha".into()]).is_err());
+
+        // Checkpoint's SlotRecord & View.tables MUST already reflect `{alpha: 1}` atomically:
+        // stale `{alpha, beta}` fails `verify_slot`, while reduced `{alpha}` passes immediately.
+        let obs10 = postberg_pg::SlotObservation {
+            confirmed: 10,
+            restart: Some(10),
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+            safe_wal_size: None,
+        };
+        let mut stale_slot = initial_slot.clone();
+        assert!(
+            Checkpoint::verify_slot(&*store, Some(&obs10), &mut stale_slot).is_err(),
+            "stale 2-table slot must fail closed after SIGHUP retirement"
+        );
+        let mut reduced_slot = SlotIncarnation {
+            tables: BTreeMap::from([("alpha".into(), 1)]),
+            attributes: BTreeMap::from([("alpha".into(), "attr-alpha".into())]),
+            ..initial_slot.clone()
+        };
+        assert!(
+            Checkpoint::verify_slot(&*store, Some(&obs10), &mut reduced_slot).map_err(from_exn)?,
+            "reduced 1-table slot must pass verify_slot immediately after SIGHUP retirement"
+        );
+
+        // Subsequent commits to `alpha` advance the global checkpoint past LSN 30 cleanly
+        // without waiting on retired `beta`.
+        let mut tx_buf = Transactions::default();
+        let ins_alpha = b"I\0\0\0\x01N\0\x01t\0\0\0\x017";
+        for frame in [&begin()[..], &ins_alpha[..], &commit(30)] {
+            w.accept(&mut tx_buf, frame)?;
+        }
+        w.flush()?;
+        assert_eq!(w.acked_lsn(), 30);
+        assert_eq!(cp.root().checkpointed_lsn, 30);
+
+        // Simulate crash-restart / reconnect with only `alpha`: verify_slot & new epoch acquire
+        // succeed cleanly and `beta` is never resurrected.
+        drop(w);
+        drop(cp);
+        let obs30 = postberg_pg::SlotObservation {
+            confirmed: 30,
+            restart: Some(30),
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+            safe_wal_size: None,
+        };
+        let mut restart_slot = reduced_slot.clone();
+        assert!(
+            Checkpoint::verify_slot(&*store, Some(&obs30), &mut restart_slot).map_err(from_exn)?
+        );
+        let cp2 =
+            Checkpoint::acquire_after_drain(store.clone(), &restart_slot, 2).map_err(from_exn)?;
+        assert_eq!(cp2.root().checkpointed_lsn, 30);
+        assert!(
+            cp2.table("2:1").is_none(),
+            "retired beta must not resurrect"
+        );
+        let alpha2 = open(dir.path(), 1, "alpha", &cp2)?;
+        let mut w2 = ReplicationLoop::new(vec![alpha2], &config)?;
+        assert_eq!(w2.active_table_names(), vec!["alpha"]);
+        let ins_alpha2 = b"I\0\0\0\x01N\0\x01t\0\0\0\x018";
+        let mut tx_buf2 = Transactions::default();
+        for frame in [&begin()[..], &ins_alpha2[..], &commit(40)] {
+            w2.accept(&mut tx_buf2, frame)?;
+        }
+        w2.flush()?;
+        assert_eq!(w2.acked_lsn(), 40);
+        assert_eq!(cp2.root().checkpointed_lsn, 40);
         Ok(())
     }
 
