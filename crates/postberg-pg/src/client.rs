@@ -41,6 +41,214 @@ use super::*;
 /// Maximum decoded size allowed for a single row during initial binary COPY.
 pub const MAX_BOOTSTRAP_ROW_BYTES: usize = 64 << 20;
 
+const COPY_MAGIC: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+const COPY_HEADER_MIN_BYTES: usize = 19;
+
+enum CopyStep {
+    NeedMore,
+    ConsumedHeader(usize),
+    Row(PgTuple, usize),
+    Trailer(usize),
+}
+
+/// Stateful incremental decoder for PostgreSQL binary `COPY` streams.
+///
+/// Decodes rows directly from incoming wire frames without buffering the full
+/// stream, carrying over at most one incomplete header or row across arbitrary
+/// chunk boundaries while strictly enforcing `wire_limit` and `max_row_bytes`.
+pub struct CopyBinaryStreamDecoder<'a> {
+    rel: &'a Relation,
+    wire_limit: usize,
+    max_row_bytes: usize,
+    pending: Vec<u8>,
+    header_parsed: bool,
+    done: bool,
+}
+
+impl<'a> CopyBinaryStreamDecoder<'a> {
+    pub fn new(rel: &'a Relation, wire_limit: usize, max_row_bytes: usize) -> Self {
+        Self {
+            rel,
+            wire_limit,
+            max_row_bytes,
+            pending: Vec::new(),
+            header_parsed: false,
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn try_decode_next(&self, buf: &[u8]) -> Result<CopyStep> {
+        if !self.header_parsed {
+            if buf.len() < COPY_HEADER_MIN_BYTES {
+                return Ok(CopyStep::NeedMore);
+            }
+            ensure!(
+                &buf[..11] == COPY_MAGIC,
+                PgError::new("invalid COPY header")
+            );
+            let flags = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
+            ensure!(flags >> 16 == 0, PgError::new("invalid COPY header"));
+            let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]) as usize;
+            let total = COPY_HEADER_MIN_BYTES
+                .checked_add(ext_len)
+                .ok_or_raise(|| PgError::new("invalid COPY header"))?;
+            ensure!(
+                total <= self.max_row_bytes,
+                PgError::new("COPY header exceeds max row size")
+            );
+            if buf.len() < total {
+                return Ok(CopyStep::NeedMore);
+            }
+            return Ok(CopyStep::ConsumedHeader(total));
+        }
+        if buf.len() < 2 {
+            return Ok(CopyStep::NeedMore);
+        }
+        ensure!(!self.done, PgError::new("COPY trailing data"));
+        let n = u16::from_be_bytes([buf[0], buf[1]]);
+        if n == u16::MAX {
+            return Ok(CopyStep::Trailer(2));
+        }
+        ensure!(
+            n as usize == self.rel.columns.len(),
+            PgError::new("COPY schema mismatch")
+        );
+        let mut pos = 2usize;
+        for _ in 0..n {
+            if buf.len().saturating_sub(pos) < 4 {
+                return Ok(CopyStep::NeedMore);
+            }
+            let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            pos += 4;
+            if size != u32::MAX {
+                let sz = size as usize;
+                let end = pos
+                    .checked_add(sz)
+                    .ok_or_raise(|| PgError::new("COPY row exceeds 64 MiB decoded row limit"))?;
+                ensure!(
+                    end <= self.max_row_bytes,
+                    PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                );
+                if buf.len() < end {
+                    return Ok(CopyStep::NeedMore);
+                }
+                pos = end;
+            }
+        }
+        ensure!(
+            pos <= self.max_row_bytes,
+            PgError::new("COPY row exceeds 64 MiB decoded row limit")
+        );
+        let mut r = Reader(&buf[..pos]);
+        let decoded =
+            copy_row(self.rel, &mut r)?.ok_or_raise(|| PgError::new("unexpected COPY trailer"))?;
+        Ok(CopyStep::Row(decoded, pos))
+    }
+
+    fn decode_slice(
+        &mut self,
+        mut slice: &[u8],
+        on_row: &mut impl FnMut(PgTuple, usize) -> Result<bool>,
+    ) -> Result<(usize, bool)> {
+        let start_len = slice.len();
+        while !slice.is_empty() {
+            if self.done {
+                bail!(PgError::new("COPY trailing data"));
+            }
+            match self.try_decode_next(slice)? {
+                CopyStep::NeedMore => break,
+                CopyStep::ConsumedHeader(used) => {
+                    self.header_parsed = true;
+                    slice = &slice[used..];
+                }
+                CopyStep::Trailer(used) => {
+                    self.done = true;
+                    slice = &slice[used..];
+                }
+                CopyStep::Row(row, used) => {
+                    slice = &slice[used..];
+                    if !on_row(row, used)? {
+                        return Ok((start_len - slice.len(), false));
+                    }
+                }
+            }
+        }
+        Ok((start_len - slice.len(), true))
+    }
+
+    /// Feed one wire `CopyData` frame and invoke `on_row(row, row_wire_bytes)` for
+    /// each complete row. Returning `Ok(false)` from `on_row` stops decoding early.
+    pub fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        mut on_row: impl FnMut(PgTuple, usize) -> Result<bool>,
+    ) -> Result<bool> {
+        ensure!(
+            chunk.len() + 4 <= self.wire_limit,
+            PgError::new("COPY exceeds max_wire_frame_bytes")
+        );
+        if chunk.is_empty() {
+            return Ok(true);
+        }
+        let mut rest = chunk;
+        let mut step = 64 * 1024usize;
+        while !self.pending.is_empty() && !rest.is_empty() {
+            let take = rest.len().min(step);
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            let mut pending_buf = std::mem::take(&mut self.pending);
+            let (used, keep_going) = self.decode_slice(&pending_buf, &mut on_row)?;
+            if used == 0 {
+                ensure!(
+                    pending_buf.len() <= self.max_row_bytes,
+                    PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                );
+                self.pending = pending_buf;
+                step = step.saturating_mul(2).min(self.max_row_bytes);
+            } else if used < pending_buf.len() {
+                pending_buf.drain(..used);
+                ensure!(
+                    pending_buf.len() <= self.max_row_bytes,
+                    PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                );
+                self.pending = pending_buf;
+                step = 64 * 1024;
+            }
+            if !keep_going {
+                return Ok(false);
+            }
+        }
+        if !rest.is_empty() {
+            let (used, keep_going) = self.decode_slice(rest, &mut on_row)?;
+            if !keep_going {
+                return Ok(false);
+            }
+            if used < rest.len() {
+                let tail = &rest[used..];
+                ensure!(
+                    tail.len() <= self.max_row_bytes,
+                    PgError::new("COPY row exceeds 64 MiB decoded row limit")
+                );
+                self.pending.extend_from_slice(tail);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Verify the stream reached the binary COPY trailer with no truncated bytes left over.
+    pub fn finish(self) -> Result<()> {
+        ensure!(
+            self.done && self.pending.is_empty(),
+            PgError::new("truncated COPY")
+        );
+        Ok(())
+    }
+}
+
 /// Incrementally decode PostgreSQL binary `COPY` chunks from an iterator of
 /// wire frames into bounded row batches, enforcing the per-row decoded size
 /// limit and wire frame limit on every chunk.
@@ -55,48 +263,27 @@ pub fn decode_copy_binary_chunks<'a>(
     let overhead = rel.columns.len() * std::mem::size_of::<PgValue>() + 64;
     let mut rows = Vec::new();
     let mut chunk_bytes = 0usize;
-    let mut header = true;
-    let mut done = false;
+    let mut decoder = CopyBinaryStreamDecoder::new(rel, wire_limit, MAX_BOOTSTRAP_ROW_BYTES);
     for chunk in chunks {
-        ensure!(
-            chunk.len() + 4 <= wire_limit,
-            PgError::new("COPY exceeds max_wire_frame_bytes")
-        );
-        let mut r = Reader(chunk);
-        if header {
-            copy_header(&mut r)?;
-            header = false;
-        }
-        while !r.0.is_empty() {
-            ensure!(!done, PgError::new("COPY trailing data"));
-            let before_len = r.0.len();
-            match copy_row(rel, &mut r)? {
-                Some(decoded) => {
-                    let row_wire = before_len.saturating_sub(r.0.len());
-                    ensure!(
-                        row_wire <= MAX_BOOTSTRAP_ROW_BYTES,
-                        PgError::new("COPY row exceeds 64 MiB decoded row limit")
-                    );
-                    let rb = row_wire.saturating_add(overhead);
-                    if !rows.is_empty()
-                        && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
-                            || rows.len() >= chunk_max_rows)
-                    {
-                        on_chunk(std::mem::take(&mut rows), false)?;
-                        chunk_bytes = 0;
-                    }
-                    chunk_bytes = chunk_bytes.saturating_add(rb);
-                    rows.push(decoded);
-                    if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
-                        on_chunk(std::mem::take(&mut rows), false)?;
-                        chunk_bytes = 0;
-                    }
-                }
-                None => done = true,
+        decoder.push_chunk(chunk, |decoded, row_wire| {
+            let rb = row_wire.saturating_add(overhead);
+            if !rows.is_empty()
+                && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
+                    || rows.len() >= chunk_max_rows)
+            {
+                on_chunk(std::mem::take(&mut rows), false)?;
+                chunk_bytes = 0;
             }
-        }
+            chunk_bytes = chunk_bytes.saturating_add(rb);
+            rows.push(decoded);
+            if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
+                on_chunk(std::mem::take(&mut rows), false)?;
+                chunk_bytes = 0;
+            }
+            Ok(true)
+        })?;
     }
-    ensure!(done, PgError::new("truncated COPY"));
+    decoder.finish()?;
     on_chunk(rows, true)?;
     Ok(())
 }
@@ -143,16 +330,42 @@ impl Source {
                 self.tls_config()?,
             ))
             .await
-            .or_raise(|| {
-                PgError::new(format!(
-                    "failed to connect SQL client to {}:{}/{}",
-                    self.host, self.port, self.database
-                ))
+            .map_err(|e| {
+                raise_tokio_postgres(
+                    e,
+                    format!(
+                        "failed to connect SQL client to {}:{}/{}",
+                        self.host, self.port, self.database
+                    ),
+                )
             })?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
         Ok(client)
+    }
+
+    /// Return a cloned [`Source`] retaining only the specified active table names.
+    pub fn retain_tables(&self, active: &[String]) -> Self {
+        let mut next = self.clone();
+        if next.tables.is_some() {
+            next.tables = Some(active.to_vec());
+        } else if active.len() == 1 {
+            next.table = Some(active[0].clone());
+        } else {
+            next.table = None;
+            next.tables = Some(active.to_vec());
+        }
+        next
+    }
+
+    /// Return a cloned [`Source`] with the given retired table names removed.
+    pub fn without_tables(&self, retired: &[String]) -> Self {
+        let mut next = self.clone();
+        if let Some(tables) = &mut next.tables {
+            tables.retain(|name| !retired.iter().any(|r| r == name));
+        }
+        next
     }
 
     /// Return the configured tables in snapshot order. Each needs a distinct destination.
@@ -390,7 +603,7 @@ type Attributes = std::collections::BTreeMap<String, String>;
 pub struct Certification {
     pub(crate) client: tokio_postgres::Client,
     pub(crate) source: Source,
-    attributes: Attributes,
+    contract: std::sync::Mutex<(Source, Attributes)>,
 }
 impl Certification {
     pub fn sql_client(&self) -> &tokio_postgres::Client {
@@ -399,8 +612,24 @@ impl Certification {
     pub fn source(&self) -> &Source {
         &self.source
     }
+    /// Remove retired tables from this certification handle so subsequent contract
+    /// verification checks only active replicated tables.
+    pub fn retire_tables(&self, retired: &[String]) {
+        if retired.is_empty() {
+            return;
+        }
+        let mut guard = self.contract.lock().unwrap();
+        guard.0 = guard.0.without_tables(retired);
+        for name in retired {
+            guard.1.remove(name);
+        }
+    }
     pub async fn verify(&self) -> Result<()> {
-        verify_contract_mode(&self.client, &self.source, Some(&self.attributes), true).await
+        let (source, attributes) = {
+            let guard = self.contract.lock().unwrap();
+            (guard.0.clone(), guard.1.clone())
+        };
+        verify_contract_mode(&self.client, &source, Some(&attributes), true).await
     }
     /// Fetch authoritative `pg_attribute` (`attnum`, type, PK membership,
     /// `atthasmissing` / `attmissingval`) and `pg_relation_filenode` metadata
@@ -458,11 +687,14 @@ impl Certification {
                 &[&self.source.namespace, &table_name],
             )
             .await
-            .or_raise(|| {
-                PgError::new(format!(
-                    "failed to query catalog columns for \"{}\".\"{table_name}\"",
-                    self.source.namespace
-                ))
+            .map_err(|e| {
+                raise_tokio_postgres(
+                    e,
+                    format!(
+                        "failed to query catalog columns for \"{}\".\"{table_name}\"",
+                        self.source.namespace
+                    ),
+                )
             })?;
         let first = rows.first().ok_or_raise(|| {
             PgError::new(format!(
@@ -533,11 +765,14 @@ impl Certification {
                     &[&relid],
                 )
                 .await
-                .or_raise(|| {
-                    PgError::new(format!(
-                        "failed to query leaf partition defaults for \"{}\".\"{table_name}\"",
-                        self.source.namespace
-                    ))
+                .map_err(|e| {
+                    raise_tokio_postgres(
+                        e,
+                        format!(
+                            "failed to query leaf partition defaults for \"{}\".\"{table_name}\"",
+                            self.source.namespace
+                        ),
+                    )
                 })?;
             let entries: Vec<(String, bool, Option<String>)> = leaf_rows
                 .into_iter()
@@ -576,7 +811,7 @@ impl Certification {
                 &[&root_oids],
             )
             .await
-            .or_raise(|| PgError::new("failed to refresh partition leaf OIDs"))?;
+            .map_err(|e| raise_tokio_postgres(e, "failed to refresh partition leaf OIDs"))?;
         for row in rows {
             let parent: u32 = row.get(0);
             let child: u32 = row.get(1);
@@ -594,7 +829,7 @@ impl Certification {
                 &[&token],
             )
             .await
-            .or_raise(|| PgError::new("failed to emit postberg.idle logical message"))?;
+            .map_err(|e| raise_tokio_postgres(e, "failed to emit postberg.idle logical message"))?;
         Ok((parse_lsn(row.get(0))?, token.into_bytes()))
     }
 }
@@ -1148,13 +1383,13 @@ async fn contract(
           FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) cols
         WHERE p.pubname=$1
         ORDER BY c.relname::text COLLATE \"C\"",params).await
-        .or_raise(|| PgError::new("failed to query source publication contract"))?;
+        .map_err(|e| raise_tokio_postgres(e, "failed to query source publication contract"))?;
     pin_mut!(rows);
     let mut selected = names.iter();
     while let Some(row) = rows
         .try_next()
         .await
-        .or_raise(|| PgError::new("failed to stream source publication contract rows"))?
+        .map_err(|e| raise_tokio_postgres(e, "failed to stream source publication contract rows"))?
     {
         let name: &str = row
             .try_get(0)
@@ -1433,11 +1668,14 @@ impl Replication {
                 s.tls_config()?,
             ))
             .await
-            .or_raise(|| {
-                PgError::new(format!(
-                    "failed to connect SQL session to {}:{}/{}",
-                    s.host, s.port, s.database
-                ))
+            .map_err(|e| {
+                raise_tokio_postgres(
+                    e,
+                    format!(
+                        "failed to connect SQL session to {}:{}/{}",
+                        s.host, s.port, s.database
+                    ),
+                )
             })?;
         Ok((client, tokio::spawn(connection).abort_handle()))
     }
@@ -1569,7 +1807,7 @@ impl Replication {
         let cert = Certification {
             source: self.source.clone(),
             client: self.sql(password).await?,
-            attributes,
+            contract: std::sync::Mutex::new((self.source.clone(), attributes)),
         };
         cert.verify().await?;
         Ok(cert)
@@ -1880,47 +2118,29 @@ impl Replication {
         } else {
             format!("COPY {table} TO STDOUT (FORMAT binary)")
         };
-        let stream = client
-            .copy_out(&copy_sql)
-            .await
-            .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
+        let stream = client.copy_out(&copy_sql).await.map_err(|e| {
+            raise_tokio_postgres(e, format!("failed to start binary COPY for {table}"))
+        })?;
         pin_mut!(stream);
         let mut rows = Vec::new();
-        let mut header = true;
-        let mut done = false;
-        // COPY OUT returns one CopyData per row, with header/trailer bytes
-        // attached to the first/last message or in their own message.
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .or_raise(|| PgError::new(format!("failed reading binary COPY stream for {table}")))?
-        {
-            ensure!(
-                chunk.len() + 4 <= self.reader.limit as usize,
-                PgError::new("COPY exceeds max_wire_frame_bytes")
-            );
+        let mut decoder =
+            CopyBinaryStreamDecoder::new(&rel, self.reader.limit as usize, MAX_BOOTSTRAP_ROW_BYTES);
+        // COPY OUT returns CopyData frames; decode incrementally across any chunk split.
+        while let Some(chunk) = stream.try_next().await.map_err(|e| {
+            raise_tokio_postgres(e, format!("failed reading binary COPY stream for {table}"))
+        })? {
             *budget = budget
                 .checked_sub(chunk.len())
                 .ok_or_raise(|| PgError::new("initial COPY exceeds 128 MiB admission limit"))?;
-            let mut r = Reader(&chunk);
-            if header {
-                copy_header(&mut r)?;
-                header = false;
-            }
-            while !r.0.is_empty() {
-                ensure!(!done, PgError::new("COPY trailing data"));
-                match copy_row(&rel, &mut r)? {
-                    Some(row) => {
-                        *budget = budget.checked_sub(overhead).ok_or_raise(|| {
-                            PgError::new("initial COPY exceeds 128 MiB admission limit")
-                        })?;
-                        rows.push(row);
-                    }
-                    None => done = true,
-                }
-            }
+            decoder.push_chunk(&chunk, |row, _row_wire| {
+                *budget = budget
+                    .checked_sub(overhead)
+                    .ok_or_raise(|| PgError::new("initial COPY exceeds 128 MiB admission limit"))?;
+                rows.push(row);
+                Ok(true)
+            })?;
         }
-        ensure!(done, PgError::new("truncated COPY"));
+        decoder.finish()?;
         Ok((rel, rows))
     }
 
@@ -2122,25 +2342,18 @@ impl Replication {
         } else {
             format!("COPY {table} TO STDOUT (FORMAT binary)")
         };
-        let stream = client
-            .copy_out(&copy_sql)
-            .await
-            .or_raise(|| PgError::new(format!("failed to start binary COPY for {table}")))?;
+        let stream = client.copy_out(&copy_sql).await.map_err(|e| {
+            raise_tokio_postgres(e, format!("failed to start binary COPY for {table}"))
+        })?;
         pin_mut!(stream);
 
         let mut rows = Vec::new();
         let mut chunk_bytes = 0usize;
-        let mut header = true;
-        let mut done = false;
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .or_raise(|| PgError::new(format!("failed reading binary COPY stream for {table}")))?
-        {
-            ensure!(
-                chunk.len() + 4 <= self.reader.limit as usize,
-                PgError::new("COPY exceeds max_wire_frame_bytes")
-            );
+        let mut decoder =
+            CopyBinaryStreamDecoder::new(&rel, self.reader.limit as usize, MAX_BOOTSTRAP_ROW_BYTES);
+        while let Some(chunk) = stream.try_next().await.map_err(|e| {
+            raise_tokio_postgres(e, format!("failed reading binary COPY stream for {table}"))
+        })? {
             let _jumbo_scratch = if chunk.len() > chunk_max_bytes {
                 Some(reserve(
                     chunk
@@ -2151,41 +2364,25 @@ impl Replication {
             } else {
                 None
             };
-            let mut r = Reader(&chunk);
-            if header {
-                copy_header(&mut r)?;
-                header = false;
-            }
-            while !r.0.is_empty() {
-                ensure!(!done, PgError::new("COPY trailing data"));
-                let before_len = r.0.len();
-                match copy_row(&rel, &mut r)? {
-                    Some(decoded) => {
-                        let row_wire = before_len.saturating_sub(r.0.len());
-                        ensure!(
-                            row_wire <= MAX_BOOTSTRAP_ROW_BYTES,
-                            PgError::new("COPY row exceeds 64 MiB decoded row limit")
-                        );
-                        let rb = row_wire.saturating_add(overhead);
-                        if !rows.is_empty()
-                            && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
-                                || rows.len() >= chunk_max_rows)
-                        {
-                            on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
-                            chunk_bytes = 0;
-                        }
-                        chunk_bytes = chunk_bytes.saturating_add(rb);
-                        rows.push(decoded);
-                        if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
-                            on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
-                            chunk_bytes = 0;
-                        }
-                    }
-                    None => done = true,
+            decoder.push_chunk(&chunk, |decoded, row_wire| {
+                let rb = row_wire.saturating_add(overhead);
+                if !rows.is_empty()
+                    && (chunk_bytes.saturating_add(rb) > chunk_max_bytes
+                        || rows.len() >= chunk_max_rows)
+                {
+                    on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
+                    chunk_bytes = 0;
                 }
-            }
+                chunk_bytes = chunk_bytes.saturating_add(rb);
+                rows.push(decoded);
+                if chunk_bytes >= chunk_max_bytes || rows.len() >= chunk_max_rows {
+                    on_chunk(table_idx, lsn, &rel, std::mem::take(&mut rows), false)?;
+                    chunk_bytes = 0;
+                }
+                Ok(true)
+            })?;
         }
-        ensure!(done, PgError::new("truncated COPY"));
+        decoder.finish()?;
         on_chunk(table_idx, lsn, &rel, rows, true)?;
         Ok(())
     }
@@ -2324,7 +2521,11 @@ impl PayloadReader {
                 .read(&mut b[filled..])
                 .await
                 .or_raise(|| PgError::new("failed reading PostgreSQL backend frame body"))?;
-            ensure!(n > 0, PgError::new("unexpected EOF in backend frame"));
+            ensure!(
+                n > 0,
+                PgError::new("unexpected EOF in backend frame")
+                    .with_disconnect(PgDisconnectKind::UnexpectedEof)
+            );
             filled += n;
             // XLogData has a 25-byte envelope. Wait for the pgoutput tag
             // (and Message flags) so notices, keepalives and unrelated
@@ -2339,13 +2540,9 @@ impl PayloadReader {
                 counted = filled;
             }
         }
-        ensure!(
-            tag != b'E',
-            PgError::new(format!(
-                "PostgreSQL: {}",
-                String::from_utf8_lossy(&b).replace('\0', " ")
-            ))
-        );
+        if tag == b'E' {
+            bail!(PgError::from_wire_error_response(&b));
+        }
         Ok((tag, b))
     }
 
@@ -2419,38 +2616,77 @@ pub fn copy_binary(rel: &Relation, data: &[u8]) -> Result<Vec<PgTuple>> {
     Ok(rows)
 }
 
-/// Execute `COPY (<select_sql>) TO STDOUT (FORMAT binary)` and decode every column
-/// through the canonical binary [`Column::value`] codec (`copy_binary`), enforcing
-/// `max_bytes` on the wire stream so all PostgreSQL types (`DATE`, `TIMESTAMP`,
-/// `TIMESTAMPTZ`, `UUID`, `NUMERIC`, `JSON`, `JSONB`, etc.) share one binary decoder.
+/// Execute `COPY (<select_sql>) TO STDOUT (FORMAT binary)` and stream every decoded row
+/// directly to `on_row(row, row_wire_bytes)` through the canonical [`CopyBinaryStreamDecoder`]
+/// without buffering the entire wire stream or decoded result set in memory.
+///
+/// Returning `Ok(false)` from `on_row` stops decoding and drains remaining wire frames
+/// without allocating or retaining rows so the SQL connection stays synchronized.
+pub async fn copy_query_binary_stream<F>(
+    client: &tokio_postgres::Client,
+    rel: &Relation,
+    select_sql: &str,
+    wire_limit: usize,
+    max_bytes: usize,
+    mut on_row: F,
+) -> Result<()>
+where
+    F: FnMut(PgTuple, usize) -> Result<bool>,
+{
+    let trimmed = select_sql.trim().trim_end_matches(';');
+    let copy_sql = format!("COPY ({trimmed}) TO STDOUT (FORMAT binary)");
+    let stream = client.copy_out(&copy_sql).await.map_err(|e| {
+        raise_tokio_postgres(e, "failed to start binary COPY for backfill chunk query")
+    })?;
+    pin_mut!(stream);
+    let mut decoder = CopyBinaryStreamDecoder::new(rel, wire_limit, MAX_BOOTSTRAP_ROW_BYTES);
+    let mut wire_bytes = 0usize;
+    let mut stopped = false;
+    while let Some(chunk) = stream.try_next().await.map_err(|e| {
+        raise_tokio_postgres(e, "failed reading binary COPY stream for backfill chunk")
+    })? {
+        if stopped {
+            continue;
+        }
+        wire_bytes = wire_bytes.saturating_add(chunk.len());
+        ensure!(
+            wire_bytes <= max_bytes,
+            PgError::new(format!(
+                "backfill binary COPY chunk exceeded {max_bytes} byte cap"
+            ))
+        );
+        if !decoder.push_chunk(&chunk, &mut on_row)? {
+            stopped = true;
+        }
+    }
+    if !stopped {
+        decoder.finish()?;
+    }
+    Ok(())
+}
+
+/// Execute `COPY (<select_sql>) TO STDOUT (FORMAT binary)` and collect all rows through
+/// [`copy_query_binary_stream`], enforcing `max_bytes` on the wire stream.
 pub async fn copy_query_binary(
     client: &tokio_postgres::Client,
     rel: &Relation,
     select_sql: &str,
     max_bytes: usize,
 ) -> Result<Vec<PgTuple>> {
-    let trimmed = select_sql.trim().trim_end_matches(';');
-    let copy_sql = format!("COPY ({trimmed}) TO STDOUT (FORMAT binary)");
-    let stream = client
-        .copy_out(&copy_sql)
-        .await
-        .or_raise(|| PgError::new("failed to start binary COPY for backfill chunk query"))?;
-    pin_mut!(stream);
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream
-        .try_next()
-        .await
-        .or_raise(|| PgError::new("failed reading binary COPY stream for backfill chunk"))?
-    {
-        ensure!(
-            buf.len().saturating_add(chunk.len()) <= max_bytes,
-            PgError::new(format!(
-                "backfill binary COPY chunk exceeded {max_bytes} byte cap"
-            ))
-        );
-        buf.extend_from_slice(&chunk);
-    }
-    copy_binary(rel, &buf)
+    let mut rows = Vec::new();
+    copy_query_binary_stream(
+        client,
+        rel,
+        select_sql,
+        DEFAULT_MAX_WIRE_FRAME_BYTES as usize,
+        max_bytes,
+        |row, _| {
+            rows.push(row);
+            Ok(true)
+        },
+    )
+    .await?;
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -2541,6 +2777,122 @@ mod tests {
             "expected bounded streaming chunks, got chunks={chunks_seen} max_chunk_rows={max_chunk_rows}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn copy_binary_stream_decoder_handles_arbitrary_splits_early_stop_and_caps() -> Result<()> {
+        let rel = Relation {
+            id: 1,
+            namespace: "public".into(),
+            name: "split_test".into(),
+            identity: b'd',
+            columns: vec![
+                Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 1,
+                    initial_default: None,
+                },
+                Column {
+                    id: 2,
+                    name: "val".into(),
+                    oid: 25,
+                    typmod: -1,
+                    key: false,
+                    attnum: 2,
+                    initial_default: None,
+                },
+            ],
+            attnum_field_ids: std::collections::BTreeMap::new(),
+            relfilenode: None,
+            pk_attnums: Vec::new(),
+        };
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+        wire.extend_from_slice(&0u32.to_be_bytes());
+        wire.extend_from_slice(&0u32.to_be_bytes());
+        for i in 0..25i32 {
+            let text = format!("row-payload-{i:04}");
+            wire.extend_from_slice(&2i16.to_be_bytes());
+            wire.extend_from_slice(&4i32.to_be_bytes());
+            wire.extend_from_slice(&i.to_be_bytes());
+            wire.extend_from_slice(&(text.len() as i32).to_be_bytes());
+            wire.extend_from_slice(text.as_bytes());
+        }
+        wire.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let expected = copy_binary(&rel, &wire)?;
+        // Feed through pathological tiny chunk sizes (1, 3, 7, 13 bytes) splitting header,
+        // field lengths, values, and trailer arbitrarily.
+        for chunk_sz in [1usize, 3, 7, 13, 64] {
+            let mut dec =
+                CopyBinaryStreamDecoder::new(&rel, DEFAULT_MAX_WIRE_FRAME_BYTES as usize, 4096);
+            let mut got = Vec::new();
+            for piece in wire.chunks(chunk_sz) {
+                assert!(dec.push_chunk(piece, |row, _| {
+                    got.push(row);
+                    Ok(true)
+                })?);
+            }
+            dec.finish()?;
+            assert_eq!(got, expected, "mismatch for chunk_sz={chunk_sz}");
+        }
+
+        // Early stop after 5 rows must stop decoding without buffering the rest of the stream.
+        let mut dec =
+            CopyBinaryStreamDecoder::new(&rel, DEFAULT_MAX_WIRE_FRAME_BYTES as usize, 4096);
+        let mut got = Vec::new();
+        for piece in wire.chunks(11) {
+            let keep = dec.push_chunk(piece, |row, _| {
+                got.push(row);
+                Ok(got.len() < 5)
+            })?;
+            if !keep {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 5);
+        assert_eq!(got, expected[..5]);
+
+        // Oversize single row must fail closed before accumulating past `max_row_bytes`.
+        let mut tight =
+            CopyBinaryStreamDecoder::new(&rel, DEFAULT_MAX_WIRE_FRAME_BYTES as usize, 20);
+        assert!(tight.push_chunk(&wire, |_, _| Ok(true)).is_err());
+
+        // Truncated stream (missing trailer) fails in `finish()`.
+        let mut trunc =
+            CopyBinaryStreamDecoder::new(&rel, DEFAULT_MAX_WIRE_FRAME_BYTES as usize, 4096);
+        trunc.push_chunk(&wire[..wire.len() - 2], |_, _| Ok(true))?;
+        assert!(trunc.finish().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wire_error_response_extracts_typed_sqlstate() {
+        let admin_shutdown =
+            b"SFATAL\0C57P01\0Mterminating connection due to administrator command\0\0";
+        let err = PgError::from_wire_error_response(admin_shutdown);
+        assert_eq!(err.sqlstate(), Some("57P01"));
+        assert!(err.is_transient_disconnect());
+
+        let crash_shutdown = b"SFATAL\0C57P02\0Mthe database system is in recovery mode\0\0";
+        let err = PgError::from_wire_error_response(crash_shutdown);
+        assert_eq!(err.sqlstate(), Some("57P02"));
+        assert!(err.is_transient_disconnect());
+
+        let perm_denied = b"SERROR\0C42501\0Mpermission denied for table items\0\0";
+        let err = PgError::from_wire_error_response(perm_denied);
+        assert_eq!(err.sqlstate(), Some("42501"));
+        assert!(!err.is_transient_disconnect());
+
+        let auth_failed =
+            b"SFATAL\0C28P01\0Mpassword authentication failed for user \"postberg\"\0\0";
+        let err = PgError::from_wire_error_response(auth_failed);
+        assert_eq!(err.sqlstate(), Some("28P01"));
+        assert!(!err.is_transient_disconnect());
     }
 
     #[test]

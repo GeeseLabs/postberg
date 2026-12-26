@@ -30,8 +30,57 @@ use tokio::time::timeout;
 use tokio::time::timeout_at;
 
 use crate::Feedback;
+use crate::PgDisconnectKind;
 use crate::PgError;
 use crate::Result;
+use crate::is_transient_io_error_kind;
+
+#[derive(Debug, Clone)]
+struct HeartbeatFailure {
+    message: String,
+    sqlstate: Option<String>,
+    disconnect: Option<PgDisconnectKind>,
+}
+
+impl HeartbeatFailure {
+    fn from_exn(err: &exn::Exn<PgError>) -> Self {
+        let mut sqlstate = None;
+        let mut disconnect = None;
+        let mut stack = vec![err.frame()];
+        while let Some(frame) = stack.pop() {
+            if let Some(pg) = frame.error().downcast_ref::<PgError>() {
+                if sqlstate.is_none() {
+                    sqlstate = pg.sqlstate().map(str::to_owned);
+                }
+                if disconnect.is_none() {
+                    disconnect = pg.disconnect_kind();
+                }
+            } else if let Some(io_err) = frame.error().downcast_ref::<std::io::Error>()
+                && disconnect.is_none()
+                && is_transient_io_error_kind(io_err.kind())
+            {
+                disconnect = Some(PgDisconnectKind::Io(io_err.kind()));
+            }
+            stack.extend(frame.children());
+        }
+        Self {
+            message: format!("replication heartbeat failed: {err}"),
+            sqlstate,
+            disconnect,
+        }
+    }
+
+    fn to_pg_error(&self) -> PgError {
+        let mut pg = PgError::new(self.message.clone());
+        if let Some(code) = &self.sqlstate {
+            pg = pg.with_sqlstate(code.clone());
+        }
+        if let Some(kind) = self.disconnect {
+            pg = pg.with_disconnect(kind);
+        }
+        pg
+    }
+}
 
 /// Call only after a successful, fenced checkpoint CAS. Repeating the same
 /// checkpoint is harmless. A backwards transition must stop replication.
@@ -97,13 +146,16 @@ impl HeartbeatWriter {
                         );
                         timeout(self.write_timeout, feedback.acknowledge(lsn))
                             .await
-                            .or_raise(|| PgError::new("heartbeat write timed out"))??;
+                            .or_raise(|| {
+                                PgError::new("heartbeat write timed out")
+                                    .with_disconnect(PgDisconnectKind::HeartbeatTimeout)
+                            })??;
                         Ok(())
                     }
                     .await;
                     if let Err(e) = result {
                         // A partial frame cannot be retried. Drop this connection.
-                        let _ = report.set(format!("replication heartbeat failed: {e:?}"));
+                        let _ = report.set(HeartbeatFailure::from_exn(&e));
                         return;
                     }
                     last = lsn;
@@ -124,15 +176,18 @@ impl HeartbeatWriter {
 pub struct HeartbeatHandle {
     wake: mpsc::Sender<oneshot::Sender<()>>,
     task: JoinHandle<()>,
-    failure: Arc<OnceLock<String>>,
+    failure: Arc<OnceLock<HeartbeatFailure>>,
 }
 
 impl HeartbeatHandle {
     pub fn check(&self) -> Result<()> {
         if let Some(error) = self.failure.get() {
-            bail!(PgError::new(error.clone()));
+            bail!(error.to_pg_error());
         }
-        ensure!(!self.task.is_finished(), PgError::new("heartbeat stopped"));
+        ensure!(
+            !self.task.is_finished(),
+            PgError::new("heartbeat stopped").with_disconnect(PgDisconnectKind::HeartbeatStopped)
+        );
         Ok(())
     }
 
@@ -141,7 +196,10 @@ impl HeartbeatHandle {
         let (reply, done) = oneshot::channel();
         if self.wake.send(reply).await.is_err() || done.await.is_err() {
             self.check()?;
-            bail!(PgError::new("heartbeat disconnected"));
+            bail!(
+                PgError::new("heartbeat disconnected")
+                    .with_disconnect(PgDisconnectKind::HeartbeatDisconnected)
+            );
         }
         Ok(())
     }

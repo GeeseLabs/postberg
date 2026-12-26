@@ -90,12 +90,8 @@ jobs:
         run: cargo +1.98.0 check --locked --workspace --all-targets
 
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
+    name: Test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -104,8 +100,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check release oracle counterexamples
-        if: runner.os == 'Linux'
         run: python3 -B tests/e2e/test_tpcch.py
+
+      - name: Run workspace tests
+        run: |
+          cargo +stable test --locked --workspace --all-targets
+          cargo +stable test --locked --workspace --doc
+
+  test-macos:
+    name: Test (macos-15)
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
         run: |
@@ -153,7 +164,7 @@ jobs:
     name: required
     runs-on: ubuntu-24.04
     if: always()
-    needs: [check, test, huge-transactions, e2e-pg-tls]
+    needs: [check, test, test-macos, huge-transactions, e2e-pg-tls]
     steps:
       - name: Check required jobs
         run: |
@@ -161,5 +172,9 @@ jobs:
              [ "${{ needs.test.result }}" != "success" ] || \
              [ "${{ needs.huge-transactions.result }}" != "success" ] || \
              [ "${{ needs.e2e-pg-tls.result }}" != "success" ]; then
+            exit 1
+          fi
+          if [ "${{ needs.test-macos.result }}" != "success" ] && \
+             [ "${{ needs.test-macos.result }}" != "skipped" ]; then
             exit 1
           fi

@@ -1150,17 +1150,9 @@ impl View {
         Ok(())
     }
 
-    fn validate_frontier(&self, slot: &SlotIncarnation, confirmed: u64) -> Result<()> {
+    fn validate_table_frontier(&self, slot: &SlotIncarnation) -> Result<()> {
         let frontier = self.root.checkpointed_lsn;
         let creation = slot.creation_consistent_point_lsn;
-        ensure!(
-            confirmed >= creation,
-            EngineError::new("slot regressed before creation point")
-        );
-        ensure!(
-            confirmed <= frontier.max(creation),
-            EngineError::new("slot advanced beyond checkpoint")
-        );
         let has_ready_or_initial_building = |oid: u32| {
             self.tables.values().any(|t| {
                 t.binding.source_relation_incarnation.table_oid == oid
@@ -1192,6 +1184,20 @@ impl View {
             EngineError::new("invalid per-table checkpoint frontier")
         );
         Ok(())
+    }
+
+    fn validate_frontier(&self, slot: &SlotIncarnation, confirmed: u64) -> Result<()> {
+        let frontier = self.root.checkpointed_lsn;
+        let creation = slot.creation_consistent_point_lsn;
+        ensure!(
+            confirmed >= creation,
+            EngineError::new("slot regressed before creation point")
+        );
+        ensure!(
+            confirmed <= frontier.max(creation),
+            EngineError::new("slot advanced beyond checkpoint")
+        );
+        self.validate_table_frontier(slot)
     }
 
     fn read(store: &dyn Store) -> Result<Option<Self>> {
@@ -1371,11 +1377,11 @@ impl Checkpoint {
                 ))
             );
         }
-        let added: Vec<String> = expanded
+        let added: Vec<(String, u32)> = expanded
             .tables
-            .keys()
-            .filter(|name| !saved.tables.contains_key(*name))
-            .cloned()
+            .iter()
+            .filter(|(name, _)| !saved.tables.contains_key(*name))
+            .map(|(name, &oid)| (name.clone(), oid))
             .collect();
         expanded.created_at = saved.created_at;
         expanded.creation_consistent_point_lsn = saved.creation_consistent_point_lsn;
@@ -1385,6 +1391,8 @@ impl Checkpoint {
         let new_hash = SlotRecord::save(&*self.store, expanded)?;
         let expected_old_hash = self.root().slot_incarnation_sha256;
         let obs_clone = obs;
+        let expanded_header = expanded.header();
+        let added_for_cas = added.clone();
         self.change(move |v, retry| {
             if retry && v.root.slot_incarnation_sha256 == new_hash {
                 return Ok(());
@@ -1398,10 +1406,132 @@ impl Checkpoint {
                 EngineError::new("cannot onboard new tables while intents are pending")
             );
             v.validate_frontier(&saved, obs_clone)?;
+            let start = v
+                .root
+                .checkpointed_lsn
+                .max(expanded_header.creation_consistent_point_lsn);
+            for (name, oid) in &added_for_cas {
+                let binding = Binding {
+                    source_relation_incarnation: SourceRelationIncarnation {
+                        source_system_id: expanded_header.source_system_id.clone(),
+                        database_oid: expanded_header.database_oid,
+                        table_oid: *oid,
+                        topology_generation: 1,
+                    },
+                    membership_epoch: expanded_header.publication_epoch,
+                    destination_catalog_id: name.clone(),
+                    table_uuid: String::new(),
+                    target_ref: "main".into(),
+                    destination_generation: 1,
+                    activation_id: "initial".into(),
+                };
+                let key = binding.key();
+                if let Some(existing) = v.tables.get(&key) {
+                    ensure!(
+                        matches!(existing.generation, Some(Generation::Retired { .. }))
+                            && !v.generation_leased(&key),
+                        EngineError::new(format!(
+                            "table {name} (oid {oid}) still has an active or leased checkpoint generation"
+                        ))
+                    );
+                }
+                let mut b = TableCheckpoint::empty(binding);
+                b.covered_through_lsn = start;
+                b.generation = Some(Generation::Building {
+                    primary: String::new(),
+                });
+                b.partial_coverage = Some(PartialCoverage {
+                    committed_pk: None,
+                    committed_cut_lsn: start,
+                    mandatory_future_scan_obligation: true,
+                    reset_generation: 0,
+                    membership_epoch: expanded_header.publication_epoch,
+                    complete: false,
+                });
+                v.tables.insert(key, b);
+            }
             v.root.slot_incarnation_sha256 = new_hash;
+            v.validate_frontier(&expanded_header, obs_clone)?;
             Ok(())
         })?;
-        Ok(added)
+        Ok(added.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// Atomically persist table retirement (e.g. `SIGHUP` table removal) into both
+    /// the checkpoint's `SlotRecord` and `View.tables` inside a single fenced CAS so
+    /// subsequent checkpoints, reconnects, and crash-restarts see the reduced
+    /// membership consistently without resurrecting retired tables.
+    pub fn retire_tables(&self, table_names: &[String]) -> Result<Vec<String>> {
+        if table_names.is_empty() {
+            return Ok(vec![]);
+        }
+        let (expected_old_hash, saved) = {
+            let v = self.view.lock().unwrap();
+            let hash = v.root.slot_incarnation_sha256;
+            let saved = SlotRecord::load(&*self.store, &hash, None)?;
+            (hash, saved)
+        };
+        let mut retired = Vec::new();
+        let mut retired_oids = std::collections::BTreeSet::new();
+        let mut reduced = saved.clone();
+        for name in table_names {
+            if let Some(oid) = reduced.tables.remove(name) {
+                reduced.attributes.remove(name);
+                retired.push(name.clone());
+                retired_oids.insert(oid);
+            }
+        }
+        if retired.is_empty() {
+            return Ok(vec![]);
+        }
+        ensure!(
+            !reduced.tables.is_empty(),
+            EngineError::new("cannot retire the last remaining table from a replication slot")
+        );
+        let new_hash = SlotRecord::save(&*self.store, &reduced)?;
+        let reduced_header = reduced.header();
+        self.change(move |v, retry| {
+            if retry && v.root.slot_incarnation_sha256 == new_hash {
+                return Ok(());
+            }
+            ensure!(
+                v.root.slot_incarnation_sha256 == expected_old_hash,
+                EngineError::new("slot incarnation changed concurrently")
+            );
+            ensure!(
+                v.intents.is_empty(),
+                EngineError::new("cannot retire tables while intents are pending")
+            );
+            let matching_keys: Vec<String> = v
+                .tables
+                .iter()
+                .filter(|(_, t)| {
+                    retired_oids.contains(&t.binding.source_relation_incarnation.table_oid)
+                        && t.participates()
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in &matching_keys {
+                ensure!(
+                    !v.busy(key),
+                    EngineError::new("cannot retire table with active intent")
+                );
+            }
+            for key in matching_keys {
+                if v.generation_leased(&key) {
+                    let through = v.root.coverage(&v.tables[&key]);
+                    v.tables.get_mut(&key).unwrap().generation =
+                        Some(Generation::Retired { through });
+                } else {
+                    v.tables.remove(&key);
+                    v.retire(&format!("generation-{key}"));
+                }
+            }
+            v.root.slot_incarnation_sha256 = new_hash;
+            v.validate_table_frontier(&reduced_header)?;
+            Ok(())
+        })?;
+        Ok(retired)
     }
 
     pub fn verify_slot(

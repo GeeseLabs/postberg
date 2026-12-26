@@ -133,7 +133,7 @@ impl WalMonitor {
         let version: i32 = client
             .query_one("SELECT current_setting('server_version_num')::int", &[])
             .await
-            .or_raise(|| PgError::new("failed to query server_version_num"))?
+            .map_err(|e| crate::raise_tokio_postgres(e, "failed to query server_version_num"))?
             .try_get(0)
             .or_raise(|| PgError::new("failed to decode server_version_num"))?;
         ensure!(
@@ -154,7 +154,12 @@ impl WalMonitor {
                 &[&slot],
             )
             .await
-            .or_raise(|| PgError::new(format!("failed to query WAL health for slot '{slot}'")))?
+            .map_err(|e| {
+                crate::raise_tokio_postgres(
+                    e,
+                    format!("failed to query WAL health for slot '{slot}'"),
+                )
+            })?
             .ok_or_raise(|| PgError::new("missing pgoutput replication slot"))?;
         let now = Instant::now();
         let sample = WalSample {
