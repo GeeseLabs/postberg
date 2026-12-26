@@ -997,6 +997,7 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
         let resolver_handle = rt.handle().clone();
         let leaves_cert = certification.clone();
         let leaves_handle = rt.handle().clone();
+        let retire_cert = certification.clone();
         let mut lp = replication::ReplicationLoop::certified(coords, &config, move || {
             let current = verifier.lock().unwrap().clone();
             handle
@@ -1017,6 +1018,9 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                 .map_err(replication::classify_pg_transport)?;
             postberg_pg::resolve_wire_relation(wire, current, &cat, (tx_xid != 0).then_some(tx_xid))
                 .map_err(from_exn)
+        })
+        .with_on_tables_retired(move |retired| {
+            retire_cert.lock().unwrap().retire_tables(retired);
         })
         .with_shutdown(shutdown.clone())
         .with_metrics(registry.clone())
@@ -1052,22 +1056,29 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                 // double-charge `max_wire_frame_bytes` and never replay into stale
                 // pending transactions.
                 let saved_rx = replication.take_reload_rx();
+                let active_names = replication.active_table_names();
+                let active_source = source.retain_tables(&active_names);
                 drop(replication);
                 let _ = std::mem::take(&mut source_credits);
                 let (mut reconnected, new_lineage) = rt.block_on(connect_source(
-                    source,
+                    &active_source,
                     &password,
                     config.wire_limit(),
                     &mut source_credits,
                 ))?;
                 partition_leaves = new_lineage.partition_leaves.clone();
-                let (mut new_slot, new_obs) = live_slot(source, new_lineage)?;
+                let (mut new_slot, new_obs) = live_slot(&active_source, new_lineage)?;
                 let _ = Checkpoint::verify_slot(&*store, new_obs.as_ref(), &mut new_slot)
                     .map_err(from_exn)?;
-                let fresh_coords = (0..names.len())
-                    .map(|i| {
-                        let binding = config.binding(&new_slot, &names[i])?;
-                        open(i, binding, None)
+                let fresh_coords = active_names
+                    .iter()
+                    .map(|name| {
+                        let orig_i = names
+                            .iter()
+                            .position(|n| n == name)
+                            .ok_or_raise(|| CliError::new("missing active table index"))?;
+                        let binding = config.binding(&new_slot, name)?;
+                        open(orig_i, binding, None)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 replication = build_loop(fresh_coords, saved_rx, partition_leaves.clone())?;
@@ -1086,6 +1097,8 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                 // before reconnecting so memory stays within ceiling and replay
                 // starts cleanly from durable checkpoint state.
                 let saved_rx = replication.take_reload_rx();
+                let active_names = replication.active_table_names();
+                let active_source = source.retain_tables(&active_names);
                 drop(replication);
                 let _ = std::mem::take(&mut source_credits);
 
@@ -1097,7 +1110,7 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                     }
                     source_credits = Credits::default();
                     let conn_res = rt.block_on(connect_source(
-                        source,
+                        &active_source,
                         &password,
                         config.wire_limit(),
                         &mut source_credits,
@@ -1109,7 +1122,8 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                             // checkpoint OUTSIDE Tokio; fail closed immediately on any
                             // slot recreation or frontier mismatch (do not retry).
                             let verify_res = (|| -> Result<SlotIncarnation> {
-                                let (mut new_slot, new_obs) = live_slot(source, new_lineage)?;
+                                let (mut new_slot, new_obs) =
+                                    live_slot(&active_source, new_lineage)?;
                                 let _ = Checkpoint::verify_slot(
                                     &*store,
                                     new_obs.as_ref(),
@@ -1125,8 +1139,13 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                                     break;
                                 }
                             };
+                            let active_attrs = slot_attributes
+                                .iter()
+                                .filter(|(k, _)| active_names.iter().any(|n| n == *k))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
                             let cert_res = rt
-                                .block_on(next_pg.certification(&password, slot_attributes.clone()))
+                                .block_on(next_pg.certification(&password, active_attrs))
                                 .map_err(from_exn);
                             match cert_res {
                                 Ok(next_cert) => {
@@ -1175,10 +1194,15 @@ fn run(config: Config, version: u8, config_path: Option<ConfigPath>) -> Result<(
                     Some((next_pg, next_cert, verified_slot, new_leaves)) => {
                         partition_leaves = new_leaves;
                         *certification.lock().unwrap() = Arc::new(next_cert);
-                        let fresh_coords = (0..names.len())
-                            .map(|i| {
-                                let binding = config.binding(&verified_slot, &names[i])?;
-                                open(i, binding, None)
+                        let fresh_coords = active_names
+                            .iter()
+                            .map(|name| {
+                                let orig_i = names
+                                    .iter()
+                                    .position(|n| n == name)
+                                    .ok_or_raise(|| CliError::new("missing active table index"))?;
+                                let binding = config.binding(&verified_slot, name)?;
+                                open(orig_i, binding, None)
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let live_cert = certification.lock().unwrap().clone();

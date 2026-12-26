@@ -230,6 +230,23 @@ impl Checkpoint {
         let key_out = key.clone();
         self.change(move |v, _| {
             if let Some(existing) = v.tables.get(&key) {
+                if existing.is_initial_building()
+                    && existing.last_snapshot_id == 0
+                    && existing.binding.table_uuid.is_empty()
+                    && existing.binding.source_relation_incarnation
+                        == binding.source_relation_incarnation
+                    && existing.binding.destination_generation == binding.destination_generation
+                    && existing.binding.target_ref == binding.target_ref
+                {
+                    let t = v.tables.get_mut(&key).unwrap();
+                    t.binding = binding.clone();
+                    t.covered_through_lsn = t.covered_through_lsn.max(start);
+                    if let Some(p) = t.partial_coverage.as_mut() {
+                        p.committed_cut_lsn = p.committed_cut_lsn.max(start);
+                        p.membership_epoch = binding.membership_epoch;
+                    }
+                    return Ok(());
+                }
                 ensure!(
                     existing.binding == binding,
                     EngineError::new("table binding changed")

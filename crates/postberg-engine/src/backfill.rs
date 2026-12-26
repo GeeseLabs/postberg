@@ -452,6 +452,52 @@ impl Attempt {
         self.last = tx.end_lsn;
         Ok(())
     }
+
+    /// Hold a potentially large transaction by streaming its changes into bounded
+    /// `Transaction` batches sharing the same `end_lsn`, keeping peak memory `O(batch)`
+    /// during both staging and `install_delta` replay while preserving strict LSN ordering.
+    pub fn hold_stream<E>(
+        &mut self,
+        end_lsn: Lsn,
+        changes: impl IntoIterator<Item = std::result::Result<Change, E>>,
+        mut map_err: impl FnMut(E) -> exn::Exn<EngineError>,
+    ) -> Result<bool> {
+        const MAX_CHANGES_PER_RECORD: usize = 256;
+        ensure!(
+            end_lsn > self.last,
+            EngineError::new("out-of-order transaction")
+        );
+        let mut writer = BufWriter::new(self.wal.as_file_mut());
+        let mut batch = Vec::with_capacity(MAX_CHANGES_PER_RECORD);
+        let mut wrote_any = false;
+        for item in changes {
+            let change = item.map_err(&mut map_err)?;
+            batch.push(change);
+            if batch.len() >= MAX_CHANGES_PER_RECORD {
+                let record = Transaction {
+                    end_lsn,
+                    changes: std::mem::take(&mut batch),
+                };
+                serde_json::to_writer(&mut writer, &record).map_err(failure)?;
+                writer.write_all(b"\n").map_err(failure)?;
+                wrote_any = true;
+            }
+        }
+        if !batch.is_empty() {
+            let record = Transaction {
+                end_lsn,
+                changes: batch,
+            };
+            serde_json::to_writer(&mut writer, &record).map_err(failure)?;
+            writer.write_all(b"\n").map_err(failure)?;
+            wrote_any = true;
+        }
+        if wrote_any {
+            writer.flush().map_err(failure)?;
+            self.last = end_lsn;
+        }
+        Ok(wrote_any)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
