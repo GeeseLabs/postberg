@@ -18,6 +18,7 @@ mod heartbeat;
 mod protocol;
 mod tls;
 mod values;
+pub mod variant;
 mod wal_monitor;
 
 pub use backfill_pg::*;

@@ -27,13 +27,20 @@ use bytes::Bytes;
 use exn::OptionExt;
 use exn::ResultExt;
 use exn::ensure;
+use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::Compression;
+use parquet::basic::LogicalType;
+use parquet::basic::VariantType;
 use parquet::basic::ZstdLevel;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::ChunkReader;
+use parquet::schema::types::ColumnPath;
+use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::Type as ParquetType;
 pub use roaring::RoaringTreemap as Roaring64Bitmap;
 use serde::Deserialize;
 use serde::Serialize;
@@ -436,6 +443,72 @@ pub fn read_puffin(bytes: &[u8]) -> Result<Vectors> {
     Ok(out)
 }
 
+fn annotated_parquet_schema(arrow_schema: &Schema) -> Result<Option<SchemaDescriptor>> {
+    let has_extensions = arrow_schema.fields().iter().any(|field| {
+        matches!(
+            field
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("arrow.uuid" | "parquet.variant")
+        )
+    });
+    if !has_extensions {
+        return Ok(None);
+    }
+    let converted = ArrowSchemaConverter::new()
+        .convert(arrow_schema)
+        .or_raise(|| IcebergError::new("Parquet schema conversion failed"))?;
+    let root = converted.root_schema();
+    let mut fields = Vec::with_capacity(root.get_fields().len());
+    for (pq_field, arrow_field) in root.get_fields().iter().zip(arrow_schema.fields()) {
+        let ext = arrow_field
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str);
+        let updated = match ext {
+            Some("arrow.uuid") if pq_field.is_primitive() => {
+                let info = pq_field.get_basic_info();
+                Arc::new(
+                    ParquetType::primitive_type_builder(
+                        pq_field.name(),
+                        pq_field.get_physical_type(),
+                    )
+                    .with_length(16)
+                    .with_repetition(info.repetition())
+                    .with_logical_type(Some(LogicalType::Uuid))
+                    .with_id(info.has_id().then(|| info.id()))
+                    .build()
+                    .or_raise(|| IcebergError::new("Parquet UUID schema annotation failed"))?,
+                )
+            }
+            Some("parquet.variant") if pq_field.is_group() => {
+                let info = pq_field.get_basic_info();
+                Arc::new(
+                    ParquetType::group_type_builder(pq_field.name())
+                        .with_repetition(info.repetition())
+                        .with_logical_type(Some(LogicalType::Variant(VariantType {
+                            specification_version: Some(1),
+                        })))
+                        .with_id(info.has_id().then(|| info.id()))
+                        .with_fields(pq_field.get_fields().to_vec())
+                        .build()
+                        .or_raise(|| {
+                            IcebergError::new("Parquet Variant schema annotation failed")
+                        })?,
+                )
+            }
+            _ => Arc::clone(pq_field),
+        };
+        fields.push(updated);
+    }
+    let root = ParquetType::group_type_builder(root.name())
+        .with_fields(fields)
+        .build()
+        .or_raise(|| IcebergError::new("Parquet root schema build failed"))?;
+    Ok(Some(SchemaDescriptor::new(Arc::new(root))))
+}
+
 fn parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut props = WriterProperties::builder().set_compression(Compression::ZSTD(
         ZstdLevel::try_new(1).or_raise(|| IcebergError::new("Parquet operation failed"))?,
@@ -445,15 +518,32 @@ fn parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
     // exceeding the 128 MiB recovery limit even with compressed data.
     if batch.get_array_memory_size() >= 256 << 10 {
         for field in batch.schema().fields() {
-            if matches!(field.data_type(), DataType::Binary | DataType::Utf8) {
-                props = props.set_column_statistics_enabled(
-                    field.name().as_str().into(),
-                    EnabledStatistics::None,
-                );
+            match field.data_type() {
+                DataType::Binary | DataType::Utf8 => {
+                    props = props.set_column_statistics_enabled(
+                        field.name().as_str().into(),
+                        EnabledStatistics::None,
+                    );
+                }
+                DataType::Struct(children) => {
+                    for child in children {
+                        if matches!(child.data_type(), DataType::Binary | DataType::Utf8) {
+                            props = props.set_column_statistics_enabled(
+                                ColumnPath::new(vec![field.name().clone(), child.name().clone()]),
+                                EnabledStatistics::None,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props.build()))
+    let mut options = ArrowWriterOptions::new().with_properties(props.build());
+    if let Some(parquet_schema) = annotated_parquet_schema(batch.schema().as_ref())? {
+        options = options.with_parquet_schema(parquet_schema);
+    }
+    let mut writer = ArrowWriter::try_new_with_options(Vec::new(), batch.schema(), options)
         .or_raise(|| IcebergError::new("Parquet operation failed"))?;
     writer
         .write(batch)

@@ -112,11 +112,13 @@ impl Sink<'_> {
             return Ok(());
         }
         let keys = &b.keys[r.clone()];
+        let variant_fields = variant_field_ids(&self.plan.base.schema);
         let bytes = encode_data(
             &self.plan.rel,
             &b.rows[r.clone()],
             keys,
             (self.plan.base.version == 3).then_some(&b.lineage[r.clone()]),
+            &variant_fields,
         )?;
         if bytes.len() as u64 > self.limit {
             if r.len() <= 1 {

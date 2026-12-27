@@ -133,6 +133,15 @@ impl Store for MemoryStore {
         self.objects.lock().unwrap().remove(path);
         Ok(())
     }
+    fn delete_if_match(&self, path: &str, etag: &str) -> Result<()> {
+        let mut objects = self.objects.lock().unwrap();
+        ensure!(
+            objects.get(path).map(|b| tag(b)).as_deref() == Some(etag),
+            crate::error::failure(PreconditionConflict)
+        );
+        objects.remove(path);
+        Ok(())
+    }
 }
 
 /// Match whole URI components without normalizing object keys.
@@ -183,6 +192,10 @@ pub trait Store: Send + Sync {
         Ok(())
     }
     fn delete(&self, path: &str) -> Result<()>;
+    /// Atomically delete `path` only if its current ETag matches `etag`.
+    fn delete_if_match(&self, _path: &str, _etag: &str) -> Result<()> {
+        exn::bail!(IcebergError::new("conditional delete not supported"))
+    }
     fn point(
         &self,
         path: &str,
@@ -489,6 +502,23 @@ impl Store for LocalStore {
             result => Ok(result.or_raise(|| IcebergError::new("Iceberg I/O failed"))?),
         }
     }
+    fn delete_if_match(&self, path: &str, etag: &str) -> Result<()> {
+        let _guard = self.lock(path)?;
+        let p = self.path(path)?;
+        let current = match fs::read(p) {
+            Ok(bytes) => tag(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(crate::error::failure(PreconditionConflict));
+            }
+            Err(e) => return Err(crate::error::failure(e)),
+        };
+        ensure!(current == etag, crate::error::failure(PreconditionConflict));
+        fs::remove_file(p).or_raise(|| IcebergError::new("Iceberg I/O failed"))?;
+        sync_parent(p)
+            .or_raise(|| DurabilityFailure)
+            .or_raise(|| IcebergError::new(DurabilityFailure.to_string()))?;
+        Ok(())
+    }
     fn point(
         &self,
         path: &str,
@@ -503,6 +533,20 @@ impl Store for LocalStore {
         )
     }
 }
+/// S3 request addressing style for custom or AWS S3 endpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S3UrlStyle {
+    /// Virtual-host style for AWS regional endpoints; path style for custom endpoints.
+    #[default]
+    Auto,
+    /// Always use path-style addressing (`<endpoint>/<bucket>/<key>`).
+    Path,
+    /// Always use virtual-host-style addressing (`<scheme>://<bucket>.<host>/<key>`).
+    #[serde(alias = "virtual-host", alias = "vhost")]
+    VirtualHost,
+}
+
 pub struct S3Session {
     pub endpoint: Option<String>,
     pub region: String,
@@ -510,20 +554,39 @@ pub struct S3Session {
 }
 
 impl S3Session {
-    fn url(&self, bucket: &str, key: &str) -> String {
+    pub fn url_with_style(&self, bucket: &str, key: &str, style: S3UrlStyle) -> String {
         let regional = format!("https://s3.{}.amazonaws.com", self.region);
         let endpoint = self
             .endpoint
             .as_deref()
             .unwrap_or_default()
             .trim_end_matches('/');
-        let base = if endpoint.is_empty()
-            || endpoint == "https://s3.amazonaws.com"
-            || endpoint == regional
-        {
-            format!("https://{bucket}.s3.{}.amazonaws.com", self.region)
-        } else {
-            format!("{endpoint}/{bucket}")
+        let is_aws_default =
+            endpoint.is_empty() || endpoint == "https://s3.amazonaws.com" || endpoint == regional;
+        let base = match style {
+            S3UrlStyle::Auto => {
+                if is_aws_default {
+                    format!("https://{bucket}.s3.{}.amazonaws.com", self.region)
+                } else {
+                    format!("{endpoint}/{bucket}")
+                }
+            }
+            S3UrlStyle::Path => {
+                if endpoint.is_empty() {
+                    format!("https://s3.{}.amazonaws.com/{bucket}", self.region)
+                } else {
+                    format!("{endpoint}/{bucket}")
+                }
+            }
+            S3UrlStyle::VirtualHost => {
+                if is_aws_default {
+                    format!("https://{bucket}.s3.{}.amazonaws.com", self.region)
+                } else if let Some((scheme, rest)) = endpoint.split_once("://") {
+                    format!("{scheme}://{bucket}.{rest}")
+                } else {
+                    format!("https://{bucket}.{endpoint}")
+                }
+            }
         };
         let key = key
             .split('/')
@@ -532,6 +595,26 @@ impl S3Session {
             .join("/");
         format!("{base}/{key}")
     }
+}
+
+pub(crate) fn parse_s3_scheme_and_bucket(uri: &str) -> Result<(&'static str, &str)> {
+    let trimmed = uri.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("s3://") {
+        ("s3://", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("s3a://") {
+        ("s3a://", rest)
+    } else {
+        exn::bail!(IcebergError::new("expected s3:// or s3a://"));
+    };
+    let bucket = rest.split('/').next().unwrap_or_default();
+    ensure!(
+        !bucket.is_empty()
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+        IcebergError::new("invalid S3 bucket")
+    );
+    Ok((scheme, bucket))
 }
 
 // Only clones of a store may share hits: independent sessions can use
@@ -593,12 +676,14 @@ impl Drop for DeleteNamespace {
 #[derive(Clone)]
 pub struct S3Store {
     vectors: Arc<DeleteNamespace>,
+    scheme: &'static str,
     bucket: String,
     session: Arc<Mutex<Arc<S3Session>>>,
     refresh: Arc<dyn Fn() -> Result<S3Session> + Send + Sync>,
     client: Client,
     aimd: Arc<S3AimdLimiter>,
     default_pool: PermitPool,
+    url_style: S3UrlStyle,
     refresh_uses_aimd: bool,
     root: String,
 }
@@ -667,22 +752,11 @@ impl S3Store {
         session: S3Session,
         refresh: impl Fn() -> Result<S3Session> + Send + Sync + 'static,
     ) -> Result<Self> {
-        let root = location.trim_end_matches('/').to_string();
-        let name = root
-            .strip_prefix("s3://")
-            .ok_or_raise(|| IcebergError::new("expected s3://"))?
-            .split('/')
-            .next()
-            .unwrap();
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
-            IcebergError::new("invalid S3 bucket")
-        );
+        let root = location.trim().trim_end_matches('/').to_string();
+        let (scheme, name) = parse_s3_scheme_and_bucket(&root)?;
         Ok(Self {
             vectors: Arc::new(DeleteNamespace::new()),
+            scheme,
             bucket: name.into(),
             session: Arc::new(Mutex::new(Arc::new(session))),
             refresh: Arc::new(refresh),
@@ -692,9 +766,16 @@ impl S3Store {
                 .or_raise(|| IcebergError::new("Iceberg HTTP request failed"))?,
             aimd: Arc::new(S3AimdLimiter::default()),
             default_pool: PermitPool::DataPut,
+            url_style: S3UrlStyle::Auto,
             refresh_uses_aimd: false,
             root,
         })
+    }
+
+    /// Override the S3 URL addressing style (`Auto`, `Path`, or `VirtualHost`).
+    pub fn with_url_style(mut self, url_style: S3UrlStyle) -> Self {
+        self.url_style = url_style;
+        self
     }
 
     /// Attach a shared [`S3AimdLimiter`] to this store.
@@ -795,7 +876,10 @@ impl S3Store {
         if method == Method::PUT {
             self.vectors.remove(path);
         }
-        let key = &path[6 + self.bucket.len()..];
+        let bucket_prefix = format!("{}{}/", self.scheme, self.bucket);
+        let key = path
+            .strip_prefix(&bucket_prefix)
+            .ok_or_raise(|| IcebergError::new("outside table"))?;
         let deadline = self.aimd.deadline();
         let mut session = self.session(None, deadline)?;
         let mut auth_refreshed = false;
@@ -811,7 +895,11 @@ impl S3Store {
                     detail: format!("S3 {method} {path}"),
                 }));
             }
-            let mut url = session.url(&self.bucket, if query.is_some() { "" } else { key });
+            let mut url = session.url_with_style(
+                &self.bucket,
+                if query.is_some() { "" } else { key },
+                self.url_style,
+            );
             if let Some(q) = query {
                 url.push('?');
                 url.push_str(q);
@@ -924,18 +1012,22 @@ impl S3Store {
                 continue;
             }
             if matches!(code, 409 | 412)
-                && method == Method::PUT
+                && matches!(method, Method::PUT | Method::DELETE)
                 && matches!(header, Some(("if-match" | "if-none-match", _)))
             {
                 permit.release();
                 return Err(crate::error::failure(PreconditionConflict));
             }
-            if code == 404 && method == Method::PUT && matches!(header, Some(("if-match", _))) {
+            if code == 404
+                && matches!(method, Method::PUT | Method::DELETE)
+                && matches!(header, Some(("if-match", _)))
+            {
                 let body = read_bounded(response, 64 << 10).unwrap_or_default();
                 permit.release();
-                if body
-                    .windows(b"<Code>NoSuchKey</Code>".len())
-                    .any(|w| w == b"<Code>NoSuchKey</Code>")
+                if body.is_empty()
+                    || body
+                        .windows(b"<Code>NoSuchKey</Code>".len())
+                        .any(|w| w == b"<Code>NoSuchKey</Code>")
                 {
                     return Err(crate::error::failure(PreconditionConflict));
                 }
@@ -950,7 +1042,7 @@ impl S3Store {
             };
             if code == expected
                 || (code == 404 && method == Method::GET && query.is_none())
-                || (matches!(code, 200 | 404) && method == Method::DELETE)
+                || (method == Method::DELETE && (code == 200 || (code == 404 && header.is_none())))
             {
                 permit.record_success();
                 return Ok(response);
@@ -1119,6 +1211,20 @@ impl Store for S3Store {
         self.vectors.remove(path);
         Ok(())
     }
+    fn delete_if_match(&self, path: &str, expected: &str) -> Result<()> {
+        strong_tag(expected)?;
+        self.request(
+            Method::DELETE,
+            path,
+            None,
+            Some(("if-match", expected)),
+            None,
+            PermitPool::Control,
+            RequestSemantics::UnknownOutcome,
+        )?;
+        self.vectors.remove(path);
+        Ok(())
+    }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let mut out = vec![];
         let mut bytes = 0usize;
@@ -1150,7 +1256,7 @@ impl Store for S3Store {
             #[serde(rename = "Key")]
             key: String,
         }
-        let base = format!("s3://{}/", self.bucket);
+        let base = format!("{}{}/", self.scheme, self.bucket);
         let key = prefix
             .strip_prefix(&base)
             .ok_or_raise(|| IcebergError::new("wrong S3 bucket"))?;
@@ -1368,13 +1474,26 @@ fn s3_addresses() {
         },
     };
     assert_eq!(
-        session.url("bucket", "data/a +%.parquet"),
+        session.url_with_style("bucket", "data/a +%.parquet", S3UrlStyle::Auto),
         "https://bucket.s3.us-east-1.amazonaws.com/data/a%20%2B%25.parquet"
     );
     session.endpoint = Some("http://localhost:9000/".into());
     assert_eq!(
-        session.url("bucket", "data/a"),
+        session.url_with_style("bucket", "data/a", S3UrlStyle::Auto),
         "http://localhost:9000/bucket/data/a"
+    );
+    assert_eq!(
+        session.url_with_style("bucket", "data/a", S3UrlStyle::VirtualHost),
+        "http://bucket.localhost:9000/data/a"
+    );
+    session.endpoint = None;
+    assert_eq!(
+        session.url_with_style("bucket", "data/a", S3UrlStyle::Path),
+        "https://s3.us-east-1.amazonaws.com/bucket/data/a"
+    );
+    assert_eq!(
+        parse_s3_scheme_and_bucket("s3a://my-bucket/warehouse").unwrap(),
+        ("s3a://", "my-bucket")
     );
 }
 

@@ -78,6 +78,11 @@ pub struct StatusReport {
     pub s3_control_in_flight: usize,
     pub wal_lag_bytes: u64,
     pub wal_tte_seconds: Option<u64>,
+    pub gc_runs: u64,
+    pub gc_expired_snapshots: u64,
+    pub gc_deleted_objects: u64,
+    pub gc_deleted_metadata_files: u64,
+    pub gc_errors: u64,
     pub tables: BTreeMap<String, TableStatus>,
 }
 
@@ -104,13 +109,18 @@ impl fmt::Display for StatusReport {
         )?;
         writeln!(
             f,
-            "S3 permits data={}/{} control={}/{} WAL lag_bytes={} tte_seconds={}",
+            "S3 permits data={}/{} control={}/{} WAL lag_bytes={} tte_seconds={} GC runs={} expired={} deleted_objects={} deleted_metadata={} errors={}",
             self.s3_data_in_flight,
             self.s3_data_limit,
             self.s3_control_in_flight,
             self.s3_control_limit,
             self.wal_lag_bytes,
-            optional(self.wal_tte_seconds)
+            optional(self.wal_tte_seconds),
+            self.gc_runs,
+            self.gc_expired_snapshots,
+            self.gc_deleted_objects,
+            self.gc_deleted_metadata_files,
+            self.gc_errors
         )?;
         for (name, t) in &self.tables {
             writeln!(
@@ -157,6 +167,18 @@ impl StatusReport {
             ("wal_lag_bytes", self.wal_lag_bytes),
         ] {
             writeln!(out, "# TYPE postberg_{key} gauge\npostberg_{key} {value}")?;
+        }
+        for (key, value) in [
+            ("gc_runs_total", self.gc_runs),
+            ("gc_expired_snapshots_total", self.gc_expired_snapshots),
+            ("gc_deleted_objects_total", self.gc_deleted_objects),
+            (
+                "gc_deleted_metadata_files_total",
+                self.gc_deleted_metadata_files,
+            ),
+            ("gc_errors_total", self.gc_errors),
+        ] {
+            writeln!(out, "# TYPE postberg_{key} counter\npostberg_{key} {value}")?;
         }
         if let Some(tte) = self.wal_tte_seconds {
             writeln!(

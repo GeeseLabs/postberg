@@ -882,7 +882,13 @@ fn masks_can_move_between_two_surviving_files() -> Result<()> {
 }
 
 fn owner() -> Retention {
-    Retention::postberg(Exclusion::VerifiedCutover, true)
+    Retention::Postberg {
+        exclusion: Exclusion::VerifiedCutover,
+        list_delete_granted: true,
+        min_snapshots_to_keep: Some(1),
+        max_snapshot_age_hours: None,
+        max_snapshot_age_ms: None,
+    }
 }
 
 #[test]

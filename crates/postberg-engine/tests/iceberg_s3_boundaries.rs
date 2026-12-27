@@ -208,7 +208,13 @@ fn s3_cas_temporal_and_bytea_primary_keys_round_trip() -> TestResult<()> {
 #[test]
 fn s3_cas_gc_sweeps_retired_v_versioned_uuid_metadata_files() -> TestResult<()> {
     let dir = tempfile::tempdir()?;
-    let policy = Retention::postberg(Exclusion::VerifiedCutover, true);
+    let policy = Retention::Postberg {
+        exclusion: Exclusion::VerifiedCutover,
+        list_delete_granted: true,
+        min_snapshots_to_keep: Some(1),
+        max_snapshot_age_hours: None,
+        max_snapshot_age_ms: None,
+    };
     let cat = open_local_s3_cas(dir.path(), "public", "events", Some(policy))?;
     let protected = Arc::new(MemoryStore::default());
     let cp = Checkpoint::acquire_after_drain(protected, &slot(), 1)?;

@@ -230,6 +230,18 @@ impl CasObjectStore for StoreCasAdapter {
         self.0.delete(path).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> anyhow::Result<ConditionalWrite> {
+        match self.0.delete_if_match(path, expected_etag) {
+            Ok(()) => Ok(ConditionalWrite::Written {
+                etag: String::new(),
+            }),
+            Err(err) if find_error::<PreconditionConflict>(&err).is_some() => {
+                Ok(ConditionalWrite::PreconditionFailed)
+            }
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
+    }
+
     fn delete_many(&self, keys: &[String]) -> std::result::Result<(), S3CasError> {
         if keys.is_empty() {
             return Ok(());
@@ -306,8 +318,8 @@ impl S3CasCatalog {
     pub fn with_aimd(config: &S3CasConfig, aimd: Arc<S3AimdLimiter>) -> Result<Self> {
         let warehouse = config.warehouse.trim().trim_end_matches('/');
         ensure!(
-            warehouse.starts_with("s3://"),
-            IcebergError::new("iceberg-s3 warehouse must be an s3:// URI")
+            warehouse.starts_with("s3://") || warehouse.starts_with("s3a://"),
+            IcebergError::new("iceberg-s3 warehouse must be an s3:// or s3a:// URI")
         );
         let warehouse_store = Arc::new(
             S3Store::from_options(
@@ -362,11 +374,39 @@ impl S3CasCatalog {
                 "invalid iceberg-s3 warehouse: {e}"
             )))
         })?;
-        let table_location = catalog.default_table_location(&ident).map_err(|e| {
-            exn::Exn::new(IcebergError::new(format!(
-                "failed to compute table location: {e}"
-            )))
-        })?;
+        let table_location = match catalog.load_table(&ident) {
+            Ok(loaded) => {
+                let meta: Value = serde_json::from_slice(&loaded.raw_metadata)
+                    .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?;
+                meta["location"]
+                    .as_str()
+                    .map(|s| s.trim_end_matches('/').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        exn::Exn::new(IcebergError::new(format!(
+                            "missing location in iceberg-s3 table metadata for {ident}"
+                        )))
+                    })?
+            }
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) =>
+            {
+                format!(
+                    "{}/{}/{}",
+                    catalog.warehouse(),
+                    encoded_namespace_path(namespace)?,
+                    encode_segment(table)
+                )
+            }
+            Err(err) => {
+                bail!(IcebergError::new(format!(
+                    "failed to inspect iceberg-s3 table {ident}: {err}"
+                )));
+            }
+        };
         let handle = catalog
             .table_handle(ident.clone(), &table_location)
             .map_err(|e| {
@@ -614,6 +654,19 @@ impl IcebergCatalog for S3CasCatalog {
     }
 }
 
+fn encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Validate and percent-encode a dot-separated `iceberg-s3` namespace into its
 /// relative catalog path matching [`goose_iceberg_catalog::S3CasCatalog`].
 pub fn encoded_namespace_path(raw: &str) -> Result<String> {
@@ -621,18 +674,7 @@ pub fn encoded_namespace_path(raw: &str) -> Result<String> {
     Ok(ns
         .levels()
         .iter()
-        .map(|seg| {
-            let mut out = String::with_capacity(seg.len());
-            for b in seg.bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
-                    out.push(b as char);
-                } else {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut out, "%{b:02X}");
-                }
-            }
-            out
-        })
+        .map(|seg| encode_segment(seg))
         .collect::<Vec<_>>()
         .join("/"))
 }

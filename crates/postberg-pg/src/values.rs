@@ -11,11 +11,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::builder::BinaryBuilder;
+use arrow_array::builder::NullBufferBuilder;
 use arrow_array::*;
 use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::TimeUnit;
 use exn::OptionExt;
@@ -233,6 +238,16 @@ impl PgValue {
     /// Encode this value using Apache Iceberg v3 JSON single-value serialization
     /// for `initial-default` / `write-default` schema fields.
     pub fn to_iceberg_default_json(&self, col: &Column) -> Result<Option<serde_json::Value>> {
+        self.to_iceberg_default_json_for_version(col, 3)
+    }
+
+    /// Encode this value using Apache Iceberg JSON single-value serialization for the given
+    /// Iceberg format version (`2` or `3`).
+    pub fn to_iceberg_default_json_for_version(
+        &self,
+        col: &Column,
+        iceberg_version: u8,
+    ) -> Result<Option<serde_json::Value>> {
         use serde_json::json;
         Ok(match self {
             V::Null => None,
@@ -264,7 +279,16 @@ impl PgValue {
                 let (_, scale) = decimal_spec(col.typmod)?;
                 Some(json!(format_decimal(*v, scale)))
             }
-            V::Text(s) => Some(json!(s)),
+            V::Text(s) => {
+                if col.is_json() && iceberg_version >= 3 {
+                    bail!(PgError::new(format!(
+                        "non-null default value is not supported for Iceberg v3 variant column '{}'; use NULL default or resnapshot",
+                        col.name
+                    )));
+                } else {
+                    Some(json!(s))
+                }
+            }
             V::Bytes(b) => Some(json!(hex::encode(b))),
             V::Date(days) => {
                 let date = UNIX_EPOCH_DATE
@@ -285,7 +309,7 @@ impl PgValue {
                     Some(json!(dt.to_string()))
                 }
             }
-            V::Uuid(b) => Some(json!(hex::encode(b))),
+            V::Uuid(b) => Some(json!(Uuid::from_bytes(*b).hyphenated().to_string())),
             V::Unchanged => bail!(PgError::new(format!(
                 "unresolved TOAST cannot be a default for {}",
                 col.name
@@ -345,6 +369,11 @@ fn numeric(b: &[u8], scale: i8) -> Result<i128> {
     Ok(if sign == 0 { n } else { -n })
 }
 impl Column {
+    /// Whether this PostgreSQL column is `json` (OID 114) or `jsonb` (OID 3802).
+    pub fn is_json(&self) -> bool {
+        matches!(self.oid, 114 | 3802)
+    }
+
     pub fn data_type(&self) -> Result<DataType> {
         Ok(match self.oid {
             16 => DataType::Boolean,
@@ -373,6 +402,12 @@ impl Column {
         })
     }
     pub fn iceberg_type(&self) -> Result<String> {
+        self.iceberg_type_for_version(2)
+    }
+    pub fn iceberg_type_for_version(&self, iceberg_version: u8) -> Result<String> {
+        if self.is_json() && iceberg_version >= 3 {
+            return Ok("variant".into());
+        }
         Ok(match self.data_type()? {
             DataType::Boolean => "boolean",
             DataType::Int16 | DataType::Int32 => "int",
@@ -384,6 +419,7 @@ impl Column {
             DataType::Timestamp(_, Some(_)) => "timestamptz",
             DataType::Timestamp(_, None) => "timestamp",
             DataType::Decimal128(p, s) => return Ok(format!("decimal({p}, {s})")),
+            DataType::FixedSizeBinary(16) if self.oid == 2950 => "uuid",
             DataType::FixedSizeBinary(_) => "fixed[16]",
             _ => "string",
         }
@@ -529,6 +565,25 @@ impl Relation {
             .collect()
     }
     pub fn batch(&self, rows: &[PgTuple]) -> Result<RecordBatch> {
+        self.batch_for_version(rows, 2)
+    }
+    pub fn batch_for_version(&self, rows: &[PgTuple], iceberg_version: u8) -> Result<RecordBatch> {
+        let variant_fields: BTreeSet<i32> = if iceberg_version >= 3 {
+            self.columns
+                .iter()
+                .filter(|c| c.is_json())
+                .map(|c| c.id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.batch_with_variant_fields(rows, &variant_fields)
+    }
+    pub fn batch_with_variant_fields(
+        &self,
+        rows: &[PgTuple],
+        variant_field_ids: &BTreeSet<i32>,
+    ) -> Result<RecordBatch> {
         ensure!(
             rows.iter().all(|r| r.len() == self.columns.len()),
             PgError::new("row width mismatch")
@@ -536,13 +591,63 @@ impl Relation {
         let mut fields = vec![];
         let mut arrays: Vec<ArrayRef> = vec![];
         for (i, c) in self.columns.iter().enumerate() {
+            if c.is_json() && variant_field_ids.contains(&c.id) {
+                let struct_fields = Fields::from(vec![
+                    Field::new("metadata", DataType::Binary, false),
+                    Field::new("value", DataType::Binary, false),
+                ]);
+                let field = Field::new(&c.name, DataType::Struct(struct_fields.clone()), !c.key)
+                    .with_metadata(HashMap::from([
+                        ("PARQUET:field_id".to_string(), c.id.to_string()),
+                        (
+                            "ARROW:extension:name".to_string(),
+                            crate::variant::VARIANT_EXTENSION_NAME.to_string(),
+                        ),
+                    ]));
+                let mut meta_builder = BinaryBuilder::with_capacity(rows.len(), rows.len() * 16);
+                let mut val_builder = BinaryBuilder::with_capacity(rows.len(), rows.len() * 32);
+                let mut nulls = NullBufferBuilder::new(rows.len());
+                for r in rows {
+                    match &r[i] {
+                        V::Null => {
+                            meta_builder.append_value(crate::variant::EMPTY_VARIANT_METADATA);
+                            val_builder.append_value(crate::variant::NULL_VARIANT_VALUE);
+                            nulls.append_null();
+                        }
+                        V::Text(text) => {
+                            let (meta, val) = crate::variant::encode_json_str(text)?;
+                            meta_builder.append_value(&meta);
+                            val_builder.append_value(&val);
+                            nulls.append_non_null();
+                        }
+                        _ => bail!(PgError::new(format!(
+                            "wrong type or unresolved TOAST for {}",
+                            c.name
+                        ))),
+                    }
+                }
+                let arr = StructArray::try_new(
+                    struct_fields,
+                    vec![
+                        Arc::new(meta_builder.finish()) as ArrayRef,
+                        Arc::new(val_builder.finish()) as ArrayRef,
+                    ],
+                    nulls.finish(),
+                )
+                .or_raise(|| PgError::new("failed to build Parquet Variant Arrow array"))?;
+                fields.push(field);
+                arrays.push(Arc::new(arr));
+                continue;
+            }
             let dt = c.data_type()?;
-            fields.push(Field::new(&c.name, dt.clone(), !c.key).with_metadata(
-                std::collections::HashMap::from([(
-                    "PARQUET:field_id".to_string(),
-                    c.id.to_string(),
-                )]),
-            ));
+            let mut metadata = HashMap::from([("PARQUET:field_id".to_string(), c.id.to_string())]);
+            if c.oid == 2950 {
+                metadata.insert(
+                    "ARROW:extension:name".to_string(),
+                    crate::variant::UUID_EXTENSION_NAME.to_string(),
+                );
+            }
+            fields.push(Field::new(&c.name, dt.clone(), !c.key).with_metadata(metadata));
             macro_rules! vals {
                 ($tag:ident) => {
                     rows.iter()
@@ -704,6 +809,28 @@ impl Relation {
                         <[u8; 16]>::try_from(get!(FixedSizeBinaryArray))
                             .or_raise(|| PgError::new("invalid stored uuid length"))?,
                     ),
+                    DataType::Struct(_) if c.is_json() => {
+                        let struct_arr = a
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or_raise(|| PgError::new("variant column type mismatch"))?;
+                        let meta = struct_arr
+                            .column_by_name("metadata")
+                            .and_then(|col| col.as_any().downcast_ref::<BinaryArray>())
+                            .ok_or_raise(|| PgError::new("missing variant metadata column"))?;
+                        let val = struct_arr
+                            .column_by_name("value")
+                            .and_then(|col| col.as_any().downcast_ref::<BinaryArray>())
+                            .ok_or_raise(|| PgError::new("missing variant value column"))?;
+                        ensure!(
+                            !meta.is_null(n) && !val.is_null(n),
+                            PgError::new("null metadata or value inside non-null variant row")
+                        );
+                        V::Text(crate::variant::decode_to_json_string(
+                            meta.value(n),
+                            val.value(n),
+                        )?)
+                    }
                     other => bail!(PgError::new(format!("unsupported stored type {other}"))),
                 })
             })

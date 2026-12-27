@@ -636,6 +636,7 @@ fn long_history_expires_in_parent_cas_and_survives_cold_recovery() -> Result<()>
     for n in 1..=4000 {
         ancestor["snapshot-id"] = json!(n);
         ancestor["sequence-number"] = json!(n);
+        ancestor["timestamp-ms"] = json!(n);
         if n > 1 {
             ancestor["parent-snapshot-id"] = json!(n - 1);
         }
@@ -666,9 +667,19 @@ fn long_history_expires_in_parent_cas_and_survives_cold_recovery() -> Result<()>
     }
     let meta = cat.metadata()?;
     let snaps = meta["snapshots"].as_array().unwrap();
-    assert!(snaps.len() < 10 && snaps.iter().any(|s| s["snapshot-id"] == parent));
+    // Default retention keeps the 128-snapshot incremental window + tagged anchor + 4 new commits
+    // while shrinking the 4000-snapshot (>8 MiB) metadata well below HEADROOM.
+    assert!(
+        snaps.len() >= 128 && snaps.len() < 140 && snaps.iter().any(|s| s["snapshot-id"] == parent),
+        "unexpected retained snapshot count {}",
+        snaps.len()
+    );
     assert!(snaps.iter().any(|s| s["snapshot-id"] == 1));
-    assert_eq!(meta["snapshot-log"].as_array().unwrap().len(), 6);
+    assert!(serde_json::to_vec(&meta)?.len() < (4 << 20));
+    assert_eq!(
+        meta["snapshot-log"].as_array().unwrap().len(),
+        snaps.len() - 1
+    );
     let cold = LocalFsCatalog::new(dir.path())?;
     assert_eq!(cold.load()?.unwrap().id, state.id);
     assert_eq!(

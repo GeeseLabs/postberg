@@ -33,6 +33,25 @@ const SWEEP_SLAB: usize = 64 << 10;
 const ALLOCATION_CACHE_LIMIT: usize = 4096;
 const PRUNE_BATCH_LIMIT: usize = 256;
 
+fn is_deferrable_online_expire_conflict(err: &exn::Exn<EngineError>) -> bool {
+    if crate::find_error::<postberg_iceberg::CatalogRejection>(err).is_some() {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("cannot expire snapshots while an intent is pending")
+        || msg.contains("snapshot pinned during expiration selection")
+}
+
+fn is_uncertain_delete_error(err: &exn::Exn<postberg_iceberg::IcebergError>) -> bool {
+    matches!(
+        postberg_iceberg::find_error::<postberg_iceberg::AimdError>(err),
+        Some(
+            postberg_iceberg::AimdError::UnknownOutcome { .. }
+                | postberg_iceberg::AimdError::DeadlineExceeded { .. }
+        )
+    )
+}
+
 /// Summary of work performed by a table garbage collection pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
@@ -1131,6 +1150,464 @@ impl Checkpoint {
             deleted_objects,
             deleted_metadata_files,
         })
+    }
+
+    /// Run a non-blocking, lease-aware online GC pass suitable for periodic execution
+    /// inside `postberg run`:
+    ///
+    /// 1. Acquires a durable GC fence (`gc_epoch += 1`, `sweeping = Some(token)`).
+    /// 2. Best-effort expires unreferenced old snapshots; definitive concurrent conflicts
+    ///    (in-flight publication intent, newly pinned snapshot, or catalog CAS rejection from a
+    ///    concurrent flush) defer expiration cleanly to the next cycle without failing CDC or
+    ///    leaving an active sweep fence behind.
+    /// 3. Sweeps unreferenced Postberg data/Puffin/manifest objects and strictly older retired
+    ///    `*.metadata.json` files while releasing `self.writer` before every physical
+    ///    `store.delete` call so CDC publication never stalls on object deletes.
+    /// 4. Honors `cancel` between deletes so graceful shutdown finishes synchronously and clears
+    ///    `root.sweeping` with zero in-flight DELETE requests.
+    pub fn gc_table_online(
+        &self,
+        b: &Binding,
+        cat: &dyn IcebergCatalog,
+        policy: Retention,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<GcReport> {
+        use std::sync::atomic::Ordering;
+
+        policy.authorize_sweep().map_err(from_exn)?;
+        if let Some(configured) = cat.retention() {
+            configured.authorize_sweep().map_err(from_exn)?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(GcReport::default());
+        }
+        let initial = self.epoch(true)?;
+        let mut expired_snapshots = Vec::new();
+        if !cancel.load(Ordering::Acquire) {
+            match self.expire_snapshots_fenced(&initial, b, cat, policy) {
+                Ok(ids) => expired_snapshots = ids,
+                Err(err)
+                    if !self.uncertain.load(Ordering::Acquire)
+                        && is_deferrable_online_expire_conflict(&err) => {}
+                Err(err) => {
+                    if !self.uncertain.load(Ordering::Acquire) {
+                        let _ = self.release_sweep_fence(&initial, false);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let uncertain_delete = std::sync::atomic::AtomicBool::new(false);
+        let deleted_objects = if cancel.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            match self.collect_nonblocking(
+                &initial,
+                b,
+                cat,
+                SWEEP_INVENTORY_LIMIT,
+                cancel,
+                &uncertain_delete,
+            ) {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    if !self.uncertain.load(Ordering::Acquire)
+                        && !uncertain_delete.load(Ordering::Acquire)
+                    {
+                        let _ = self.release_sweep_fence(&initial, false);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        let deleted_metadata_files = if cancel.load(Ordering::Acquire) {
+            0
+        } else {
+            match self.sweep_metadata_nonblocking(
+                &initial,
+                b,
+                cat,
+                SWEEP_INVENTORY_LIMIT,
+                cancel,
+                &uncertain_delete,
+            ) {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    if !self.uncertain.load(Ordering::Acquire)
+                        && !uncertain_delete.load(Ordering::Acquire)
+                    {
+                        let _ = self.release_sweep_fence(&initial, false);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        self.release_sweep_fence(&initial, true)?;
+        Ok(GcReport {
+            expired_snapshots,
+            deleted_objects,
+            deleted_metadata_files,
+        })
+    }
+
+    fn collect_nonblocking(
+        &self,
+        initial: &CheckpointRoot,
+        b: &Binding,
+        cat: &dyn IcebergCatalog,
+        inventory_budget: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        uncertain_delete: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<String>> {
+        use std::sync::atomic::Ordering;
+
+        let mut budget = SweepBudget::new(inventory_budget);
+        let mut marks = Marks::default();
+        let (leases, _): (Manifest<Lease>, _) =
+            load_map(&*self.store, "leases", &initial.lease_manifest_sha256)?;
+        let (tables, _): (Manifest<TableCheckpoint>, _) =
+            load_map(&*self.store, "tables", &initial.table_manifest_sha256)?;
+        let (intents, _): (Manifest<Hash>, _) =
+            load_map(&*self.store, "intents", &initial.intent_manifest_sha256)?;
+        let table = tables
+            .get(&b.key())
+            .ok_or_raise(|| EngineError::new("missing GC binding"))?;
+        ensure!(
+            table.binding == *b,
+            EngineError::new("wrong sweep destination")
+        );
+        if table.last_snapshot_id != 0 {
+            marks.readers.insert(table.last_snapshot_id);
+        }
+        for l in leases
+            .values()
+            .filter(|l| l.binding.table_uuid == b.table_uuid)
+        {
+            marks.lease(l, &mut budget)?;
+        }
+        for (id, hash) in intents {
+            let p: Prepared = checked(
+                &*self.store,
+                &self.intent_path(&id),
+                "prepared",
+                &hash,
+                &mut Credits::default(),
+            )?;
+            ensure!(
+                leases.contains_key(&id),
+                EngineError::new("intent without staging protection")
+            );
+            for uri in p.staged_object_uris {
+                marks.insert_exact(uri, &mut budget)?;
+            }
+        }
+        let meta = cat.metadata().map_err(from_exn)?;
+        if meta.is_null() {
+            return Ok(vec![]);
+        }
+        ensure!(
+            meta["table-uuid"] == b.table_uuid,
+            EngineError::new("wrong catalog UUID")
+        );
+        let store = cat.store();
+        marks.catalog(&*store, &meta, &mut budget)?;
+        let mut candidates = vec![];
+        let mut allocation_cache: BTreeMap<String, bool> = BTreeMap::new();
+        for (folder, extensions) in [
+            ("data", &["parquet", "puffin"][..]),
+            ("metadata", &["avro"][..]),
+        ] {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(vec![]);
+            }
+            let prefix = format!("{}/{folder}/postberg/", store.root());
+            store
+                .for_each_prefix(&prefix, &mut |path| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let name = path.strip_prefix(&prefix).ok_or_raise(|| {
+                        postberg_iceberg::IcebergError::new("listing escaped prefix")
+                    })?;
+                    ensure!(
+                        owned_path(store.root(), &path),
+                        postberg_iceberg::IcebergError::new("unsafe deletion path")
+                    );
+                    let Some(token) = name.get(..36) else {
+                        return Ok(());
+                    };
+                    if !name.contains('/')
+                        && name.as_bytes().get(36) == Some(&b'-')
+                        && Uuid::parse_str(token).is_ok()
+                        && extensions
+                            .iter()
+                            .any(|ext| name.ends_with(&format!(".{ext}")))
+                        && !marks.exact.contains(&path)
+                        && !marks.prefixes.iter().any(|p| path.starts_with(p))
+                    {
+                        let owned = if let Some(&cached) = allocation_cache.get(token) {
+                            cached
+                        } else {
+                            let is_owned = self
+                                .store
+                                .get_with_etag(&self.allocation_path(token), 128)?
+                                .is_some_and(|(owner, _)| {
+                                    owner.as_ref() == b.table_uuid.as_bytes()
+                                });
+                            if allocation_cache.len() < ALLOCATION_CACHE_LIMIT {
+                                allocation_cache.insert(token.to_owned(), is_owned);
+                            }
+                            is_owned
+                        };
+                        if owned {
+                            budget
+                                .charge(path.len().saturating_add(size_of::<String>()))
+                                .map_err(to_iceberg)?;
+                            candidates.push(path);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(from_exn)?;
+        }
+        if candidates.is_empty() || cancel.load(Ordering::Acquire) {
+            return Ok(vec![]);
+        }
+
+        // Briefly synchronize against `self.writer` to capture every lease and
+        // committed snapshot up to this barrier, then release `self.writer` BEFORE
+        // issuing physical S3 DELETE requests so concurrent CDC commits never stall.
+        // Because every candidate carries a pre-barrier random UUID v4 lease token
+        // excluded from `fresh.leases` (retired leases stay retained while sweeping)
+        // and from `latest` metadata, no future commit can ever reference `to_delete`.
+        let to_delete: Vec<String> = {
+            let _writer = self.writer.lock().unwrap();
+            let fresh = View::read(&*self.store)?
+                .ok_or_raise(|| EngineError::new("lost checkpoint during sweep"))?;
+            ensure!(
+                fresh.root.sweeping == initial.sweeping
+                    && fresh.root.writer_instance_id == initial.writer_instance_id
+                    && fresh.root.gc_epoch == initial.gc_epoch,
+                EngineError::new("GC owner changed")
+            );
+            for l in fresh
+                .leases
+                .values()
+                .filter(|l| l.binding.table_uuid == b.table_uuid)
+            {
+                marks.lease(l, &mut budget)?;
+            }
+            let latest = cat.metadata().map_err(from_exn)?;
+            ensure!(
+                latest["table-uuid"] == b.table_uuid,
+                EngineError::new("destination changed")
+            );
+            if latest != meta {
+                marks.catalog(&*store, &latest, &mut budget)?;
+            }
+            ensure!(
+                marks.readers.is_subset(&marks.snapshots),
+                EngineError::new("expired reader or recovery anchor, sweep abandoned")
+            );
+            candidates
+                .into_iter()
+                .filter(|path| {
+                    !marks.exact.contains(path)
+                        && !marks.prefixes.iter().any(|p| path.starts_with(p))
+                })
+                .collect()
+        };
+
+        let mut deleted = Vec::with_capacity(to_delete.len());
+        for path in to_delete {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(err) = store.delete(&path) {
+                if is_uncertain_delete_error(&err) {
+                    uncertain_delete.store(true, Ordering::Release);
+                }
+                return Err(from_exn(err));
+            }
+            deleted.push(path);
+        }
+        Ok(deleted)
+    }
+
+    fn sweep_metadata_nonblocking(
+        &self,
+        initial: &CheckpointRoot,
+        b: &Binding,
+        cat: &dyn IcebergCatalog,
+        inventory_budget: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        uncertain_delete: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize> {
+        use std::sync::atomic::Ordering;
+
+        let store = cat.store();
+        let (meta, active_location) = cat.metadata_with_location().map_err(from_exn)?;
+        if meta.is_null() {
+            return Ok(0);
+        }
+        postberg_iceberg::validate_descriptor(&meta).map_err(from_exn)?;
+        ensure!(
+            meta["table-uuid"] == b.table_uuid,
+            EngineError::new("wrong catalog UUID")
+        );
+        let Some(active_location) = active_location else {
+            return Ok(0);
+        };
+        if !owned_path(store.root(), &active_location) {
+            return Ok(0);
+        }
+        let prefix = format!("{}/metadata/", store.root());
+        let Some(active_name) = active_location.strip_prefix(&prefix) else {
+            return Ok(0);
+        };
+        let Some((active_scheme, active_ver)) = parse_versioned_metadata_name(active_name) else {
+            return Ok(0);
+        };
+
+        let mut budget = SweepBudget::new(inventory_budget);
+        let mut retained = BTreeSet::new();
+        let record_retained = |meta: &Value,
+                               active: &str,
+                               retained: &mut BTreeSet<String>,
+                               budget: &mut SweepBudget|
+         -> Result<()> {
+            insert_live(retained, active.to_owned(), budget)?;
+            if let Some(log) = meta["metadata-log"].as_array() {
+                for entry in log {
+                    if let Some(file) = entry["metadata-file"].as_str() {
+                        insert_live(retained, file.to_owned(), budget)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        record_retained(&meta, &active_location, &mut retained, &mut budget)?;
+        let Ok(active_bytes) =
+            store.get_bounded(&active_location, postberg_iceberg::METADATA_LIMIT)
+        else {
+            return Ok(0);
+        };
+        let Ok(active_doc) = serde_json::from_slice::<Value>(&active_bytes) else {
+            return Ok(0);
+        };
+        if active_doc["table-uuid"].as_str() != Some(b.table_uuid.as_str()) {
+            return Ok(0);
+        }
+
+        let mut batch: Vec<String> = Vec::with_capacity(PRUNE_BATCH_LIMIT);
+        let mut deleted = 0usize;
+        let flush_batch = |batch: &mut Vec<String>,
+                           retained: &mut BTreeSet<String>,
+                           budget: &mut SweepBudget,
+                           deleted: &mut usize|
+         -> Result<()> {
+            if batch.is_empty() || cancel.load(Ordering::Acquire) {
+                batch.clear();
+                return Ok(());
+            }
+            let (latest_seq, latest_updated) = {
+                let _writer = self.writer.lock().unwrap();
+                let fresh = View::read(&*self.store)?
+                    .ok_or_raise(|| EngineError::new("lost checkpoint during metadata sweep"))?;
+                ensure!(
+                    fresh.root.sweeping == initial.sweeping
+                        && fresh.root.writer_instance_id == initial.writer_instance_id
+                        && fresh.root.gc_epoch == initial.gc_epoch,
+                    EngineError::new("GC owner changed")
+                );
+                let (latest, latest_location) = cat.metadata_with_location().map_err(from_exn)?;
+                ensure!(
+                    !latest.is_null() && latest["table-uuid"] == b.table_uuid,
+                    EngineError::new("destination changed")
+                );
+                let Some(latest_location) = latest_location else {
+                    batch.clear();
+                    return Ok(());
+                };
+                if !owned_path(store.root(), &latest_location) {
+                    batch.clear();
+                    return Ok(());
+                }
+                let latest_seq = latest["last-sequence-number"]
+                    .as_u64()
+                    .ok_or_raise(|| EngineError::new("missing latest sequence"))?;
+                let latest_updated = latest["last-updated-ms"]
+                    .as_u64()
+                    .ok_or_raise(|| EngineError::new("missing latest timestamp"))?;
+                record_retained(&latest, &latest_location, retained, budget)?;
+                (latest_seq, latest_updated)
+            };
+
+            // Release `self.writer` before verifying and deleting strictly older retired files.
+            for path in batch.drain(..) {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if retained.contains(&path) {
+                    continue;
+                }
+                let Ok(bytes) = store.get_bounded(&path, postberg_iceberg::METADATA_LIMIT) else {
+                    continue;
+                };
+                let Ok(cand_meta) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let is_retired_self = cand_meta["table-uuid"].as_str()
+                    == Some(b.table_uuid.as_str())
+                    && cand_meta["last-sequence-number"]
+                        .as_u64()
+                        .is_some_and(|seq| seq <= latest_seq)
+                    && cand_meta["last-updated-ms"]
+                        .as_u64()
+                        .is_some_and(|ts| ts <= latest_updated);
+                if is_retired_self {
+                    if let Err(err) = store.delete(&path) {
+                        if is_uncertain_delete_error(&err) {
+                            uncertain_delete.store(true, Ordering::Release);
+                        }
+                        return Err(from_exn(err));
+                    }
+                    *deleted += 1;
+                }
+            }
+            Ok(())
+        };
+
+        budget.charge(PRUNE_BATCH_LIMIT.saturating_mul(256))?;
+        store
+            .for_each_prefix(&prefix, &mut |path| {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let name = path.strip_prefix(&prefix).ok_or_raise(|| {
+                    postberg_iceberg::IcebergError::new("listing escaped prefix")
+                })?;
+                ensure!(
+                    owned_path(store.root(), &path),
+                    postberg_iceberg::IcebergError::new("unsafe deletion path")
+                );
+                if !name.contains('/')
+                    && !retained.contains(&path)
+                    && let Some((scheme, ver)) = parse_versioned_metadata_name(name)
+                    && scheme == active_scheme
+                    && ver < active_ver
+                {
+                    if batch.len() >= PRUNE_BATCH_LIMIT {
+                        flush_batch(&mut batch, &mut retained, &mut budget, &mut deleted)
+                            .map_err(to_iceberg)?;
+                    }
+                    batch.push(path);
+                }
+                Ok(())
+            })
+            .map_err(from_exn)?;
+        flush_batch(&mut batch, &mut retained, &mut budget, &mut deleted)?;
+        Ok(deleted)
     }
 
     /// Collect all 36-character UUID allocation tokens still present under a

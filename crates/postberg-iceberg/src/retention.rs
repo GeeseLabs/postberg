@@ -28,10 +28,36 @@ pub enum Exclusion {
     VerifiedCutover,
 }
 
+/// Default minimum number of recent snapshots retained when no explicit snapshot
+/// bounds are configured, preserving a safe downstream incremental polling window
+/// (e.g. GooseFlow) under sub-second flushes.
+pub const DEFAULT_MIN_SNAPSHOTS_TO_KEEP: u64 = 128;
+
+/// Default maximum snapshot age (15 minutes) retained when no explicit snapshot
+/// bounds are configured.
+pub const DEFAULT_MAX_SNAPSHOT_AGE_MS: u64 = 15 * 60 * 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpirePolicy {
     pub min_snapshots_to_keep: u64,
     pub max_snapshot_age_ms: u64,
+    /// When `true` (auto-default sliding window), `retain_history` dynamically
+    /// clamps the oldest unprotected snapshots if `metadata.json` approaches
+    /// `HEADROOM`, keeping as large a window as fits safely without dropping to `1`.
+    /// When `false` (explicit operator bounds), `retain_history` honors the bounds
+    /// strictly and fails closed if `metadata.json` exceeds `HEADROOM`.
+    pub dynamic_headroom_clamp: bool,
+}
+
+impl ExpirePolicy {
+    /// Default sliding-window retention policy for Postberg-owned tables.
+    pub const fn default_window() -> Self {
+        Self {
+            min_snapshots_to_keep: DEFAULT_MIN_SNAPSHOTS_TO_KEEP,
+            max_snapshot_age_ms: DEFAULT_MAX_SNAPSHOT_AGE_MS,
+            dynamic_headroom_clamp: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Debug)]
@@ -80,6 +106,12 @@ impl Retention {
                 max_snapshot_age_ms,
                 ..
             } => {
+                if min_snapshots_to_keep.is_none()
+                    && max_snapshot_age_hours.is_none()
+                    && max_snapshot_age_ms.is_none()
+                {
+                    return Some(ExpirePolicy::default_window());
+                }
                 let age_ms = max_snapshot_age_ms.unwrap_or_else(|| {
                     max_snapshot_age_hours
                         .unwrap_or(0)
@@ -88,6 +120,7 @@ impl Retention {
                 Some(ExpirePolicy {
                     min_snapshots_to_keep: min_snapshots_to_keep.unwrap_or(1).max(1),
                     max_snapshot_age_ms: age_ms,
+                    dynamic_headroom_clamp: false,
                 })
             }
             Self::Catalog { .. } => None,

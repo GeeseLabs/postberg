@@ -312,6 +312,9 @@ impl Binding {
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckpointRoot {
@@ -325,6 +328,8 @@ pub struct CheckpointRoot {
     pub gc_acquisition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweeping: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clean_shutdown: bool,
     pub checkpointed_lsn: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle_covered_through_lsn: u64,
@@ -1570,6 +1575,19 @@ impl Checkpoint {
                 .ok_or_raise(|| EngineError::new("writer epoch overflow"))
         })
     }
+
+    /// Inspect the durable checkpoint root's current `writer_epoch` and whether
+    /// the previous writer recorded a clean graceful shutdown (`clean_shutdown == true`,
+    /// zero pending intents, zero active sweeps, and zero unresolved expiration leases).
+    pub fn inspect_epoch(store: &dyn Store) -> Result<Option<(u64, bool)>> {
+        Ok(View::read(store)?.map(|v| {
+            let clean = v.root.clean_shutdown
+                && v.intents.is_empty()
+                && v.root.sweeping.is_none()
+                && !v.leases.values().any(|l| !l.expiring.is_empty());
+            (v.root.writer_epoch, clean)
+        }))
+    }
     pub fn exists(store: &dyn Store) -> Result<bool> {
         Ok(View::read(store)?.is_some())
     }
@@ -1737,6 +1755,7 @@ impl Checkpoint {
                 // the epoch unchanged until downstream requests are resolved.
                 // A crash here leaves every intent pinned for the next owner.
                 v.root.writer_instance_id = uuid();
+                v.root.clean_shutdown = false;
                 v.root.checkpoint_version += 1;
                 v.root.transition_id = uuid();
                 v.etag = store
@@ -1768,6 +1787,7 @@ impl Checkpoint {
             }
             v.root.writer_instance_id = owner;
             v.root.writer_epoch = epoch;
+            v.root.clean_shutdown = false;
             v.root.checkpoint_version += 1;
             v.root.transition_id = uuid();
             let prior = v.clone();
@@ -1800,6 +1820,7 @@ impl Checkpoint {
                     gc_epoch: 0,
                     gc_acquisition: None,
                     sweeping: None,
+                    clean_shutdown: false,
                     checkpointed_lsn: 0,
                     idle_covered_through_lsn: 0,
                     slot_incarnation_sha256: slot_hash,
@@ -1874,12 +1895,42 @@ impl Checkpoint {
     }
     /// Close admission and wait for all local POSTs. A timeout may leave an
     /// accepted request at the catalog. In that case require external drain.
+    ///
+    /// When no intents, sweeps, or pending snapshot expirations remain, records
+    /// `clean_shutdown = true` in `root.json` so a subsequent restart on remote
+    /// object storage can safely advance `writer_epoch` without manual intervention.
     pub fn drain(&self) -> Result<()> {
         *self.admission.write().unwrap() = false;
         ensure!(
             !self.uncertain.load(std::sync::atomic::Ordering::Acquire),
             EngineError::new("UNKNOWN request requires downstream drain")
         );
+        if !self
+            .durability_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let can_mark = {
+                let v = self.view.lock().unwrap();
+                !v.root.clean_shutdown
+                    && v.intents.is_empty()
+                    && v.root.sweeping.is_none()
+                    && !v.leases.values().any(|l| !l.expiring.is_empty())
+            };
+            if can_mark {
+                self.change(|v, retry| {
+                    if retry && v.root.clean_shutdown {
+                        return Ok(());
+                    }
+                    if v.intents.is_empty()
+                        && v.root.sweeping.is_none()
+                        && !v.leases.values().any(|l| !l.expiring.is_empty())
+                    {
+                        v.root.clean_shutdown = true;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         Ok(())
     }
     pub fn set_shutdown(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
@@ -2077,6 +2128,12 @@ impl Checkpoint {
             {
                 next.check_recovery(self.source_bytes)?;
             }
+            if next.root.checkpointed_lsn > old.root.checkpointed_lsn
+                || !next.intents.is_empty()
+                || next.root.sweeping.is_some()
+            {
+                next.root.clean_shutdown = false;
+            }
             next.root.checkpoint_version += 1;
             next.root.transition_id = uuid();
             self.retry_transient(|| {
@@ -2090,6 +2147,7 @@ impl Checkpoint {
                 && next.root.idle_covered_through_lsn == old.root.idle_covered_through_lsn
                 && next.root.sweeping == old.root.sweeping
                 && next.root.gc_epoch == old.root.gc_epoch
+                && next.root.clean_shutdown == old.root.clean_shutdown
             {
                 // The successor survived a superseding CAS. The readback
                 // itself is sufficient proof, even if PUT is now unavailable.
