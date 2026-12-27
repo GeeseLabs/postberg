@@ -49,7 +49,9 @@ use postberg_iceberg::IcebergCatalog;
 use postberg_iceberg::LocalFsCatalog;
 use postberg_iceberg::LocalStore;
 use postberg_iceberg::PermitPool;
+use postberg_iceberg::RestAuth;
 use postberg_iceberg::RestCatalog;
+use postberg_iceberg::RestCatalogConfig;
 use postberg_iceberg::S3AimdLimiter;
 use postberg_iceberg::S3CasCatalog;
 use postberg_iceberg::S3Store;
@@ -111,20 +113,24 @@ impl Config {
         };
         Ok(Arc::new(
             S3Store::from_aws_options(cas.endpoint.as_deref(), uri, options)?
+                .with_url_style(cas.s3_url_style)
                 .with_aimd(aimd.clone())
                 .with_default_pool(pool),
         ))
     }
     fn rest_store(&self, r: &config::Remote, uri: &str) -> postberg_iceberg::Result<S3Store> {
-        S3Store::from_aws_options(
-            Some(&r.endpoint),
+        let endpoint = (!r.endpoint.trim().is_empty()).then_some(r.endpoint.as_str());
+        let region = (!r.region.trim().is_empty()).then(|| r.region.clone());
+        Ok(S3Store::from_aws_options(
+            endpoint,
             uri,
             AwsOptions {
-                region: Some(r.region.clone()),
+                region,
                 profile: self.rest_profile.clone(),
                 credentials: self.credentials.clone(),
             },
-        )
+        )?
+        .with_url_style(r.s3_url_style))
     }
     fn destinations(&self) -> Result<Vec<Destination>> {
         let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
@@ -209,25 +215,72 @@ impl Config {
             let table = name
                 .as_ref()
                 .or(r.table.as_ref())
+                .or_else(|| self.source.as_ref().and_then(|s| s.table.as_ref()))
                 .ok_or_raise(|| CliError::new("missing remote.table"))?;
-            let location = match &name {
-                Some(name) => format!("{}/{name}", r.location.trim_end_matches('/')),
-                None => r.location.clone(),
-            };
-            let store = self
-                .rest_store(r, &location)
-                .map_err(from_exn)?
-                .with_aimd(aimd.clone());
-            Arc::new(
-                RestCatalog::new(
-                    Arc::new(store),
-                    r.tables_url.clone(),
-                    table.clone(),
-                    env::var("ICEBERG_TOKEN").ok(),
+            if let Some(uri) = &r.uri {
+                let location = (!r.location.trim().is_empty()).then(|| match &name {
+                    Some(name) => format!("{}/{name}", r.location.trim_end_matches('/')),
+                    None => r.location.clone(),
+                });
+                let aws_options = AwsOptions {
+                    region: (!r.region.trim().is_empty()).then(|| r.region.clone()),
+                    profile: self.rest_profile.clone(),
+                    credentials: self.credentials.clone(),
+                };
+                let auth = if let Some(auth) = &self.rest_auth {
+                    auth.clone()
+                } else if let Some(sigv4_region) = &r.sigv4_region {
+                    RestAuth::SigV4 {
+                        region: sigv4_region.clone(),
+                        service: r
+                            .sigv4_service
+                            .clone()
+                            .unwrap_or_else(|| "execute-api".to_owned()),
+                        options: aws_options.clone(),
+                    }
+                } else if let Some(token) = non_empty_env("ICEBERG_TOKEN") {
+                    RestAuth::Bearer(token)
+                } else {
+                    RestAuth::None
+                };
+                let rest_config = RestCatalogConfig {
+                    uri: uri.clone(),
+                    warehouse: r.warehouse.clone(),
+                    prefix: r.prefix.clone(),
+                    namespace: self.resolved_rest_namespace(),
+                    table: table.clone(),
+                    location,
+                    auth,
+                    s3_endpoint: (!r.endpoint.trim().is_empty()).then(|| r.endpoint.clone()),
+                    s3_region: (!r.region.trim().is_empty()).then(|| r.region.clone()),
+                    s3_url_style: r.s3_url_style,
+                    aws_options,
+                };
+                Arc::new(
+                    RestCatalog::from_config(rest_config, aimd.clone())
+                        .map_err(from_exn)?
+                        .governed(self.retention),
                 )
-                .with_aimd(aimd.clone())
-                .governed(self.retention),
-            )
+            } else {
+                let location = match &name {
+                    Some(name) => format!("{}/{name}", r.location.trim_end_matches('/')),
+                    None => r.location.clone(),
+                };
+                let store = self
+                    .rest_store(r, &location)
+                    .map_err(from_exn)?
+                    .with_aimd(aimd.clone());
+                Arc::new(
+                    RestCatalog::new(
+                        Arc::new(store),
+                        r.tables_url.clone(),
+                        table.clone(),
+                        non_empty_env("ICEBERG_TOKEN"),
+                    )
+                    .with_aimd(aimd.clone())
+                    .governed(self.retention),
+                )
+            }
         } else {
             Arc::new(
                 LocalFsCatalog::new(directory.join("table"))
@@ -414,10 +467,16 @@ impl Config {
                 .as_deref()
                 .ok_or_raise(|| CliError::new("missing protected checkpoint_location"))?;
             ensure!(
-                !prefix.starts_with(r.location.trim_end_matches('/'))
-                    && !r.location.starts_with(prefix.trim_end_matches('/')),
+                r.location.trim().is_empty()
+                    || (!prefix.starts_with(r.location.trim_end_matches('/'))
+                        && !r.location.starts_with(prefix.trim_end_matches('/'))),
                 CliError::new("use a separate protected checkpoint prefix")
             );
+            if let Some(path) = prefix.strip_prefix("file://") {
+                return Ok(Arc::new(
+                    LocalStore::new(Path::new(path)).map_err(from_exn)?,
+                ));
+            }
             return Ok(Arc::new(
                 self.rest_store(r, prefix)
                     .map_err(from_exn)?
@@ -495,7 +554,16 @@ impl Config {
     fn binding(&self, slot: &SlotIncarnation, name: &str) -> Result<Binding> {
         self.validate_destination()?;
         let id = if let Some(r) = &self.remote {
-            format!("{}/{}", r.tables_url, r.table.as_deref().unwrap_or(name))
+            if let Some(uri) = &r.uri {
+                format!(
+                    "{}/{}/{}",
+                    uri.trim().trim_end_matches('/'),
+                    self.resolved_rest_namespace(),
+                    r.table.as_deref().unwrap_or(name)
+                )
+            } else {
+                format!("{}/{}", r.tables_url, r.table.as_deref().unwrap_or(name))
+            }
         } else if let Some(t) = &self.s3_tables {
             format!(
                 "{}/{}/{}",
@@ -543,9 +611,31 @@ impl Config {
 
     fn checkpoint_epoch(&self, store: &dyn Store) -> Result<u64> {
         let epoch = if !self.is_remote_destination() {
-            Checkpoint::next_epoch(store).map_err(from_exn)?
-        } else {
+            if self.writer_epoch_override {
+                self.writer_epoch.unwrap_or(1)
+            } else {
+                Checkpoint::next_epoch(store).map_err(from_exn)?
+            }
+        } else if self.writer_epoch_override {
             self.writer_epoch.unwrap_or(1)
+        } else {
+            let base = self.writer_epoch.unwrap_or(1);
+            match Checkpoint::inspect_epoch(store).map_err(from_exn)? {
+                None => base,
+                Some((current, true)) => {
+                    let next = current
+                        .checked_add(1)
+                        .ok_or_raise(|| CliError::new("writer epoch overflow"))?;
+                    base.max(next)
+                }
+                Some((current, false)) if self.auto_bump_epoch == Some(true) => {
+                    let next = current
+                        .checked_add(1)
+                        .ok_or_raise(|| CliError::new("writer epoch overflow"))?;
+                    base.max(next)
+                }
+                Some((_current, false)) => base,
+            }
         };
         Checkpoint::validate_config(store, epoch, self.wire_limit()).map_err(from_exn)?;
         Ok(epoch)
@@ -1442,95 +1532,248 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn main() -> Result<()> {
-    let mut workspace = env::var_os("GOOSE_WORKSPACE").map(PathBuf::from);
-    let mut profile = env::var("GOOSE_PROFILE").ok();
-    let mut raw = env::args().skip(1);
+const CLI_USAGE: &str = "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--writer-epoch N] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N] [-V|--version]";
+
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
+    goose_iceberg_workspace::non_empty_env(key)
+}
+
+fn parse_bool_env(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!(CliError::new(format!(
+            "invalid boolean value `{raw}` for {key} (expected true/false/1/0)"
+        ))),
+    }
+}
+
+fn parse_writer_epoch(source: &str, raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        CliError::new(format!("missing value for {source}"))
+    );
+    let epoch = trimmed.parse::<u64>().or_raise(|| {
+        CliError::new(format!(
+            "invalid {source} `{trimmed}`: expected integer >= 1"
+        ))
+    })?;
+    ensure!(
+        epoch >= 1,
+        CliError::new(format!("invalid {source} `{epoch}`: must be >= 1"))
+    );
+    Ok(epoch)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Init(Vec<String>),
+    Command(ParsedCli),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCli {
+    cmd: String,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    config_path: Option<String>,
+    version: Option<u8>,
+    metrics_addr_override: Option<String>,
+    writer_epoch_override: Option<u64>,
+    auto_bump_epoch_override: Option<bool>,
+    offline: bool,
+    dry_run: bool,
+    json_output: bool,
+    chunk_max_rows: usize,
+    chunk_max_bytes: usize,
+}
+
+fn take_non_empty_value(flag: &str, val: Option<String>) -> Result<String> {
+    let raw = val.ok_or_raise(|| CliError::new(format!("missing value for {flag}")))?;
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        CliError::new(format!("{flag} must not be empty"))
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn parse_cli_args<I, S>(args: I, env_lookup: impl Fn(&str) -> Option<String>) -> Result<CliAction>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let non_empty = |key: &str| {
+        env_lookup(key).and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    };
+    let mut workspace = non_empty("GOOSE_WORKSPACE").map(PathBuf::from);
+    let mut profile = non_empty("GOOSE_PROFILE");
+    let env_writer_epoch = non_empty("POSTBERG_WRITER_EPOCH")
+        .map(|raw| parse_writer_epoch("POSTBERG_WRITER_EPOCH", &raw))
+        .transpose()?;
+    let auto_bump_epoch_override = non_empty("POSTBERG_AUTO_BUMP_EPOCH")
+        .map(|raw| parse_bool_env("POSTBERG_AUTO_BUMP_EPOCH", &raw))
+        .transpose()?;
+
+    let mut raw = args.into_iter().map(|s| s.as_ref().to_owned());
     let mut rest = Vec::new();
     while let Some(arg) = raw.next() {
         match arg.as_str() {
             "-w" | "--workspace" => {
-                workspace = Some(PathBuf::from(
-                    raw.next()
-                        .ok_or_raise(|| CliError::new("missing workspace path"))?,
-                ))
+                workspace = Some(PathBuf::from(take_non_empty_value(&arg, raw.next())?));
             }
             "--profile" => {
-                profile = Some(
-                    raw.next()
-                        .ok_or_raise(|| CliError::new("missing profile name"))?,
-                )
+                profile = Some(take_non_empty_value("--profile", raw.next())?);
             }
-            _ => rest.push(arg),
+            _ => {
+                if let Some(val) = arg
+                    .strip_prefix("--workspace=")
+                    .or_else(|| arg.strip_prefix("-w="))
+                {
+                    workspace = Some(PathBuf::from(take_non_empty_value(
+                        "--workspace",
+                        Some(val.to_owned()),
+                    )?));
+                } else if let Some(val) = arg.strip_prefix("--profile=") {
+                    profile = Some(take_non_empty_value("--profile", Some(val.to_owned()))?);
+                } else {
+                    rest.push(arg);
+                }
+            }
         }
     }
-    let mut args = rest.into_iter();
-    let cmd = args.next().unwrap_or_default();
+
+    let mut iter = rest.into_iter();
+    let cmd = iter.next().unwrap_or_default();
     if matches!(cmd.as_str(), "" | "-h" | "--help" | "help") {
-        println!(
-            "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
-        );
-        return Ok(());
+        return Ok(CliAction::Help);
+    }
+    if matches!(cmd.as_str(), "-V" | "--version") {
+        return Ok(CliAction::Version);
     }
     if cmd == "init" {
-        return init_cmd::run_init_cli(args);
+        return Ok(CliAction::Init(iter.collect()));
     }
-    let mut path = None;
+
+    let mut config_path = None;
     let mut version = None;
     let mut metrics_addr_override = None;
+    let mut writer_epoch_override = env_writer_epoch;
     let mut offline = false;
     let mut dry_run = false;
     let mut json_output = false;
     let mut chunk_max_rows = 1000usize;
     let mut chunk_max_bytes = 16usize << 20;
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "usage: postberg init|doctor|apply|run|preflight|backfill|status|compact|gc|demo [--config FILE] [-w|--workspace PATH] [--profile NAME] [--iceberg-version 2|3] [--metrics-addr ADDR|off] [--offline] [--dry-run] [--json] [--chunk-max-rows N] [--chunk-max-bytes N]"
-                );
-                return Ok(());
+
+    while let Some(flag) = iter.next() {
+        let (name, inline_val) = match flag.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k, Some(v.to_owned())),
+            _ => (flag.as_str(), None),
+        };
+        let mut next_val = |flag_name: &str| -> Result<String> {
+            match inline_val.clone() {
+                Some(v) => Ok(v),
+                None => iter
+                    .next()
+                    .ok_or_raise(|| CliError::new(format!("missing value for {flag_name}"))),
             }
+        };
+        match name {
+            "-h" | "--help" if inline_val.is_none() => return Ok(CliAction::Help),
+            "-V" | "--version" if inline_val.is_none() => return Ok(CliAction::Version),
             "--config" => {
-                path = Some(
-                    args.next()
-                        .ok_or_raise(|| CliError::new("missing config path"))?,
-                )
+                config_path = Some(take_non_empty_value(
+                    "--config",
+                    Some(next_val("--config")?),
+                )?);
             }
             "--iceberg-version" => {
-                version = Some(
-                    args.next()
-                        .ok_or_raise(|| CliError::new("missing version"))?
-                        .parse::<u8>()
-                        .map_err(failure)?,
-                )
+                let raw_val = take_non_empty_value(
+                    "--iceberg-version",
+                    Some(next_val("--iceberg-version")?),
+                )?;
+                version = Some(raw_val.parse::<u8>().map_err(failure)?);
             }
             "--metrics-addr" => {
-                metrics_addr_override = Some(
-                    args.next()
-                        .ok_or_raise(|| CliError::new("missing --metrics-addr value"))?,
-                );
+                // Empty string explicitly disables the metrics server.
+                metrics_addr_override = Some(next_val("--metrics-addr")?);
             }
-            "--offline" => offline = true,
-            "--dry-run" => dry_run = true,
-            "--json" => json_output = true,
+            "--writer-epoch" => {
+                writer_epoch_override = Some(parse_writer_epoch(
+                    "--writer-epoch",
+                    &next_val("--writer-epoch")?,
+                )?);
+            }
+            "--offline" if inline_val.is_none() => offline = true,
+            "--dry-run" if inline_val.is_none() => dry_run = true,
+            "--json" if inline_val.is_none() => json_output = true,
             "--chunk-max-rows" => {
-                chunk_max_rows = args
-                    .next()
-                    .ok_or_raise(|| CliError::new("missing --chunk-max-rows value"))?
-                    .parse::<usize>()
-                    .map_err(failure)?
+                let raw_val =
+                    take_non_empty_value("--chunk-max-rows", Some(next_val("--chunk-max-rows")?))?;
+                chunk_max_rows = raw_val.parse::<usize>().map_err(failure)?;
             }
             "--chunk-max-bytes" => {
-                chunk_max_bytes = args
-                    .next()
-                    .ok_or_raise(|| CliError::new("missing --chunk-max-bytes value"))?
-                    .parse::<usize>()
-                    .map_err(failure)?
+                let raw_val = take_non_empty_value(
+                    "--chunk-max-bytes",
+                    Some(next_val("--chunk-max-bytes")?),
+                )?;
+                chunk_max_bytes = raw_val.parse::<usize>().map_err(failure)?;
             }
             _ => bail!(CliError::new(format!("unknown argument {flag}"))),
         }
     }
+
+    Ok(CliAction::Command(ParsedCli {
+        cmd,
+        workspace,
+        profile,
+        config_path,
+        version,
+        metrics_addr_override,
+        writer_epoch_override,
+        auto_bump_epoch_override,
+        offline,
+        dry_run,
+        json_output,
+        chunk_max_rows,
+        chunk_max_bytes,
+    }))
+}
+
+fn main() -> Result<()> {
+    let parsed = match parse_cli_args(env::args().skip(1), |k| env::var(k).ok())? {
+        CliAction::Help => {
+            println!("{CLI_USAGE}");
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("postberg {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Init(init_args) => return init_cmd::run_init_cli(init_args),
+        CliAction::Command(parsed) => parsed,
+    };
+    let ParsedCli {
+        cmd,
+        workspace,
+        profile,
+        config_path: path,
+        version,
+        metrics_addr_override,
+        writer_epoch_override,
+        auto_bump_epoch_override,
+        offline,
+        dry_run,
+        json_output,
+        chunk_max_rows,
+        chunk_max_bytes,
+    } = parsed;
     if cmd == "demo" && path.is_none() {
         return demo(
             tempfile::tempdir().map_err(failure)?.path(),
@@ -1555,6 +1798,13 @@ fn main() -> Result<()> {
     }
     if let Some(raw) = metrics_addr_override.as_deref() {
         config.metrics_addr = config::parse_metrics_addr(Some(raw))?;
+    }
+    if let Some(epoch) = writer_epoch_override {
+        config.writer_epoch = Some(epoch);
+        config.writer_epoch_override = true;
+    }
+    if let Some(auto_bump) = auto_bump_epoch_override {
+        config.auto_bump_epoch = Some(auto_bump);
     }
     let version = version.unwrap_or_else(|| config.version());
     ensure!(
@@ -1771,6 +2021,9 @@ fn run_maintenance_with_checkpoint(
             .collect();
         let pruned = cp.prune_checkpoint_store(&refs).map_err(from_exn)?;
         println!("Pruned {pruned} checkpoint objects");
+    }
+    if let Some((cp, _)) = &checkpoint {
+        cp.drain().map_err(from_exn)?;
     }
     Ok(())
 }
@@ -2458,5 +2711,345 @@ fn local_state_must_be_disjoint_from_catalog_data_and_scratch() -> TestResult {
         assert!(Config::from_file(&file).is_err(), "{cp}");
     }
     assert!(!dir.path().join("lake").exists());
+    Ok(())
+}
+
+#[test]
+fn remote_checkpoint_epoch_clean_shutdown_advances_and_live_zombie_fails_closed() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("remote.toml");
+    std::fs::write(
+        &path,
+        r#"
+[scratch]
+directory = "./work"
+[destination]
+type = "iceberg"
+uri = "s3://lakehouse/raw"
+region = "us-east-1"
+[advanced]
+writer_epoch = 1
+"#,
+    )?;
+    let mut cfg = Config::from_file(&path)?;
+    assert!(cfg.is_remote_destination());
+
+    let store = Arc::new(postberg_iceberg::MemoryStore::default());
+    let slot = SlotIncarnation {
+        slot_name: "default".into(),
+        source_system_id: "sys".into(),
+        database_oid: 7,
+        creation_consistent_point_lsn: 1,
+        created_at: 1,
+        plugin: "pgoutput".into(),
+        publication_name: "pub".into(),
+        publication_epoch: 1,
+        timeline_id: 1,
+        timeline_divergence_lsn: None,
+        tables: [("items".into(), 1)].into(),
+        attributes: Default::default(),
+    };
+
+    // 1. Fresh checkpoint starts at configured epoch 1.
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 1);
+    let cp1 = Checkpoint::acquire_after_drain(store.clone(), &slot, 1)?;
+    assert_eq!(Checkpoint::inspect_epoch(&*store)?, Some((1, false)));
+
+    // 2. While writer 1 is active (or crashed uncleanly), default config does NOT auto-bump;
+    //    re-acquiring with the same epoch fails closed to prevent split-brain zombies.
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 1);
+    let zombie_err = Checkpoint::acquire_after_drain(store.clone(), &slot, 1)
+        .err()
+        .expect("zombie writer at reused epoch must fail");
+    assert!(
+        zombie_err
+            .to_string()
+            .contains("stale or reused writer epoch"),
+        "expected epoch fence error, got: {zombie_err}"
+    );
+
+    // 3. Explicit `--writer-epoch` override strictly uses the provided epoch (rejecting <=1,
+    //    allowing explicit takeover at 2).
+    cfg.writer_epoch = Some(1);
+    cfg.writer_epoch_override = true;
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 1);
+    cfg.writer_epoch = Some(2);
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 2);
+    let cp2 = Checkpoint::acquire_after_drain(store.clone(), &slot, 2)?;
+    assert_eq!(Checkpoint::inspect_epoch(&*store)?, Some((2, false)));
+
+    // 4. Clean graceful shutdown (`cp.drain()`) persists `clean_shutdown = true`; routine restarts
+    //    with unchanged `postberg.toml` (writer_epoch = 1) automatically bump 2 -> 3.
+    cp2.drain()?;
+    assert_eq!(Checkpoint::inspect_epoch(&*store)?, Some((2, true)));
+    cfg.writer_epoch = Some(1);
+    cfg.writer_epoch_override = false;
+    let next_epoch = cfg.checkpoint_epoch(&*store)?;
+    assert_eq!(next_epoch, 3);
+    // Two racing restarts both compute epoch 3; CAS lets exactly one win and fences the other!
+    let cp3 = Checkpoint::acquire_after_drain(store.clone(), &slot, next_epoch)?;
+    assert_eq!(Checkpoint::inspect_epoch(&*store)?, Some((3, false)));
+    assert!(
+        Checkpoint::acquire_after_drain(store.clone(), &slot, next_epoch).is_err(),
+        "concurrent racing restart at the same epoch must be fenced"
+    );
+
+    // 5. Opt-in `auto_bump_epoch = true` advances past an unclean shutdown (3 -> 4), while leaving
+    //    `active_sweep` / `drained_sweep` fencing intact.
+    drop(cp1);
+    drop(cp3);
+    cfg.auto_bump_epoch = Some(true);
+    assert_eq!(cfg.checkpoint_epoch(&*store)?, 4);
+    let _cp4 = Checkpoint::acquire_after_drain(store.clone(), &slot, 4)?;
+    assert_eq!(Checkpoint::inspect_epoch(&*store)?, Some((4, false)));
+    Ok(())
+}
+
+#[test]
+fn cli_parser_supports_version_equals_syntax_writer_epoch_and_filters_empty_env() -> TestResult {
+    let empty_env = |k: &str| match k {
+        "GOOSE_WORKSPACE"
+        | "GOOSE_PROFILE"
+        | "POSTBERG_WRITER_EPOCH"
+        | "POSTBERG_AUTO_BUMP_EPOCH" => Some("   ".into()),
+        _ => None,
+    };
+
+    assert_eq!(
+        parse_cli_args(["--version"], empty_env)?,
+        CliAction::Version
+    );
+    assert_eq!(parse_cli_args(["-V"], empty_env)?, CliAction::Version);
+    assert_eq!(
+        parse_cli_args(["run", "--version"], empty_env)?,
+        CliAction::Version
+    );
+
+    // Empty env vars are ignored cleanly; `--flag=value` works for global & subcommand flags.
+    let CliAction::Command(parsed) = parse_cli_args(
+        [
+            "-w=/tmp/ws/Goosefile.toml",
+            "--profile=prod",
+            "run",
+            "--config=/tmp/postberg.toml",
+            "--iceberg-version=3",
+            "--metrics-addr=",
+            "--writer-epoch=7",
+            "--chunk-max-rows=500",
+            "--chunk-max-bytes=1048576",
+        ],
+        empty_env,
+    )?
+    else {
+        panic!("expected command action");
+    };
+    assert_eq!(parsed.cmd, "run");
+    assert_eq!(
+        parsed.workspace,
+        Some(PathBuf::from("/tmp/ws/Goosefile.toml"))
+    );
+    assert_eq!(parsed.profile.as_deref(), Some("prod"));
+    assert_eq!(parsed.config_path.as_deref(), Some("/tmp/postberg.toml"));
+    assert_eq!(parsed.version, Some(3));
+    assert_eq!(parsed.metrics_addr_override.as_deref(), Some(""));
+    assert_eq!(parsed.writer_epoch_override, Some(7));
+    assert_eq!(parsed.auto_bump_epoch_override, None);
+    assert_eq!(parsed.chunk_max_rows, 500);
+    assert_eq!(parsed.chunk_max_bytes, 1_048_576);
+
+    // Env `POSTBERG_WRITER_EPOCH` & `POSTBERG_AUTO_BUMP_EPOCH`, overridden by CLI flag.
+    let populated_env = |k: &str| match k {
+        "GOOSE_WORKSPACE" => Some("/env/Goosefile.toml".into()),
+        "GOOSE_PROFILE" => Some("staging".into()),
+        "POSTBERG_WRITER_EPOCH" => Some("4".into()),
+        "POSTBERG_AUTO_BUMP_EPOCH" => Some("true".into()),
+        _ => None,
+    };
+    let CliAction::Command(from_env) = parse_cli_args(["status"], populated_env)? else {
+        panic!("expected command");
+    };
+    assert_eq!(from_env.writer_epoch_override, Some(4));
+    assert_eq!(from_env.auto_bump_epoch_override, Some(true));
+    assert_eq!(from_env.profile.as_deref(), Some("staging"));
+
+    let CliAction::Command(cli_wins) =
+        parse_cli_args(["run", "--writer-epoch", "9"], populated_env)?
+    else {
+        panic!("expected command");
+    };
+    assert_eq!(cli_wins.writer_epoch_override, Some(9));
+
+    // Negative cases: 0/invalid epoch, empty required flags, invalid bool env.
+    for bad in [
+        vec!["run", "--writer-epoch=0"],
+        vec!["run", "--writer-epoch=abc"],
+        vec!["run", "--writer-epoch="],
+        vec!["--profile=", "status"],
+        vec!["--workspace=", "status"],
+        vec!["status", "--config="],
+        vec!["status", "--offline=true"],
+    ] {
+        assert!(
+            parse_cli_args(bad.clone(), empty_env).is_err(),
+            "expected failure for {bad:?}"
+        );
+    }
+    assert!(
+        parse_cli_args(["run"], |k| {
+            (k == "POSTBERG_WRITER_EPOCH").then(|| "0".into())
+        })
+        .is_err()
+    );
+    assert!(
+        parse_cli_args(["run"], |k| {
+            (k == "POSTBERG_AUTO_BUMP_EPOCH").then(|| "maybe".into())
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_ssot_supports_includes_profiles_remove_auth_none_and_iceberg_rest() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir)?;
+    std::fs::write(ws_dir.join("rest.tok"), "bearer-from-file\n")?;
+    std::fs::write(ws_dir.join("s3.key"), "scoped-s3-secret\n")?;
+    std::fs::write(
+        ws_dir.join("base.toml"),
+        r#"
+[auth.rest_tok]
+type = "bearer"
+token = { file = "rest.tok" }
+
+[auth.scoped_minio]
+type = "s3"
+endpoint = "http://127.0.0.1:9000"
+region = "us-east-1"
+url_style = "path"
+access_key_id = { literal = "minioadmin" }
+secret_access_key = { file = "s3.key" }
+scope = "s3://warehouse/"
+
+[catalogs.rest_lake]
+type = "iceberg_rest"
+uri = "http://127.0.0.1:8181"
+warehouse = "s3a://warehouse/prod"
+prefix = "lake"
+auth = "rest_tok"
+
+[catalogs.removable]
+type = "iceberg"
+uri = "s3a://warehouse/dropme"
+auth = "scoped_minio"
+"#,
+    )?;
+    std::fs::write(
+        ws_dir.join("Goosefile.toml"),
+        r#"
+include = ["base.toml"]
+
+[auth.oauth_prod]
+type = "oauth2"
+token_url = "https://auth.example.invalid/oauth/token"
+client_id = { literal = "cid" }
+client_secret = { literal = "csec" }
+scope = "catalog"
+
+[profiles.oauth.catalogs.rest_lake]
+auth = "oauth_prod"
+
+[profiles.open.catalogs.rest_lake]
+auth = "none"
+
+[profiles.open.catalogs.removable]
+remove = true
+"#,
+    )?;
+
+    let cfg_path = dir.path().join("postberg.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[source]
+host = "127.0.0.1"
+database = "app"
+user = "postberg"
+slot = "slot1"
+publication = "pub1"
+table = "orders"
+
+[destination]
+workspace = "ws"
+catalog = "rest_lake"
+checkpoint_location = "s3://warehouse/_postberg_state/slot1"
+
+[scratch]
+directory = "./work"
+"#,
+    )?;
+
+    // Default profile: directory discovery finds ws/Goosefile.toml, resolves include,
+    // binds iceberg_rest with Bearer auth + scoped S3 path-style credentials!
+    let cfg = Config::from_file(&cfg_path)?;
+    assert_eq!(cfg.destination_kind(), config::DestinationKind::Rest);
+    let r = cfg.remote.as_ref().unwrap();
+    assert_eq!(r.uri.as_deref(), Some("http://127.0.0.1:8181"));
+    assert_eq!(r.warehouse.as_deref(), Some("s3a://warehouse/prod"));
+    assert_eq!(r.prefix.as_deref(), Some("lake"));
+    assert_eq!(r.endpoint, "http://127.0.0.1:9000");
+    assert_eq!(r.region, "us-east-1");
+    assert_eq!(r.s3_url_style, postberg_iceberg::S3UrlStyle::Path);
+    assert!(matches!(
+        cfg.rest_auth,
+        Some(RestAuth::Bearer(ref t)) if t == "bearer-from-file"
+    ));
+    assert_eq!(
+        cfg.credentials.as_ref().unwrap().secret_access_key,
+        "scoped-s3-secret"
+    );
+
+    // Profile `oauth`: switches REST auth to OAuth2 client_credentials.
+    let cfg_oauth = Config::from_file_with(&cfg_path, None, Some("oauth"))?;
+    assert!(matches!(
+        cfg_oauth.rest_auth,
+        Some(RestAuth::Oauth2 {
+            ref token_url,
+            ref client_id,
+            ref client_secret,
+            ..
+        }) if token_url.as_deref() == Some("https://auth.example.invalid/oauth/token")
+            && client_id == "cid"
+            && client_secret == "csec"
+    ));
+
+    // Profile `open`: clears auth via `auth = "none"` and removes `removable`.
+    let cfg_open = Config::from_file_with(&cfg_path, None, Some("open"))?;
+    assert!(cfg_open.rest_auth.is_none());
+
+    // Selecting `removable` under base succeeds (`s3a://` normalized to `s3://`),
+    // while under `open` profile (`remove = true`) it fails cleanly as unknown catalog!
+    let rem_path = dir.path().join("removable.toml");
+    std::fs::write(
+        &rem_path,
+        r#"
+[destination]
+workspace = "ws/Goosefile.toml"
+catalog = "removable"
+[scratch]
+directory = "./work"
+"#,
+    )?;
+    let cfg_rem = Config::from_file(&rem_path)?;
+    assert_eq!(
+        cfg_rem.iceberg_s3.as_ref().unwrap().warehouse,
+        "s3://warehouse/dropme"
+    );
+    assert_eq!(
+        cfg_rem.iceberg_s3.as_ref().unwrap().s3_url_style,
+        postberg_iceberg::S3UrlStyle::Path
+    );
+    assert!(Config::from_file_with(&rem_path, None, Some("open")).is_err());
     Ok(())
 }

@@ -459,6 +459,9 @@ impl Coordinator {
     pub fn state(&self) -> &State {
         &self.state
     }
+    pub fn catalog(&self) -> Arc<dyn IcebergCatalog> {
+        self.catalog.clone()
+    }
     pub fn relation(&self) -> &Relation {
         &self.relation
     }

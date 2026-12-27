@@ -224,6 +224,46 @@ type PartitionLeavesRefresher = Box<dyn Fn(&[u32]) -> Result<BTreeMap<u32, Vec<u
 
 type TablesRetiredHook = Box<dyn Fn(&[String]) + Send>;
 
+#[derive(Default)]
+struct GcWorkerOutcome {
+    expired_snapshots: u64,
+    deleted_objects: u64,
+    deleted_metadata_files: u64,
+    errors: u64,
+    last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct OnlineGcWorker {
+    worker: Option<JoinHandle<GcWorkerOutcome>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl OnlineGcWorker {
+    fn is_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn cancel_and_join(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OnlineGcWorker {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
 pub struct ReplicationLoop {
     verify: Box<dyn Fn() -> Result<()> + Send>,
     resolve_relation: RelationResolver,
@@ -279,6 +319,15 @@ pub struct ReplicationLoop {
     on_tables_retired: Option<TablesRetiredHook>,
     removed_tables: std::collections::BTreeSet<String>,
     pending_added_tables: std::collections::BTreeSet<String>,
+    gc_policy: Option<postberg_iceberg::Retention>,
+    gc_interval: Duration,
+    last_gc_at: Instant,
+    gc_worker: OnlineGcWorker,
+    gc_runs: u64,
+    gc_expired_snapshots: u64,
+    gc_deleted_objects: u64,
+    gc_deleted_metadata_files: u64,
+    gc_errors: u64,
 }
 
 /// Bounded exponential backoff controller for transient reconnects (PG walsender
@@ -717,6 +766,10 @@ impl ReplicationLoop {
             mem_disk.try_reserve(CreditPool::Index, 0, index_total),
             CliError::new("aggregate index budget exceeds 20% credit pool")
         );
+        let (gc_policy, gc_interval) = match config.online_gc_settings()? {
+            Some((policy, interval)) => (Some(policy), interval),
+            None => (None, Duration::ZERO),
+        };
         Ok(Self {
             verify: Box::new(verify),
             resolve_relation: Box::new(|wire, _, _| Ok(wire.clone())),
@@ -775,6 +828,15 @@ impl ReplicationLoop {
             on_tables_retired: None,
             removed_tables: std::collections::BTreeSet::new(),
             pending_added_tables: std::collections::BTreeSet::new(),
+            gc_policy,
+            gc_interval,
+            last_gc_at: Instant::now(),
+            gc_worker: OnlineGcWorker::default(),
+            gc_runs: 0,
+            gc_expired_snapshots: 0,
+            gc_deleted_objects: 0,
+            gc_deleted_metadata_files: 0,
+            gc_errors: 0,
         })
     }
 
@@ -1005,6 +1067,11 @@ impl ReplicationLoop {
             .wal_lag_bytes
             .max(self.pending_lsn.saturating_sub(self.acked_lsn()));
         let wal_tte_seconds = self.wal_tte_seconds;
+        let gc_runs = self.gc_runs;
+        let gc_expired_snapshots = self.gc_expired_snapshots;
+        let gc_deleted_objects = self.gc_deleted_objects;
+        let gc_deleted_metadata_files = self.gc_deleted_metadata_files;
+        let gc_errors = self.gc_errors;
         let removed = &self.removed_tables;
         reg.update(|status| {
             status.healthy = !self.poisoned;
@@ -1023,6 +1090,11 @@ impl ReplicationLoop {
             status.s3_control_in_flight = ctrl_snap.in_flight;
             status.wal_lag_bytes = wal_lag_bytes;
             status.wal_tte_seconds = wal_tte_seconds;
+            status.gc_runs = gc_runs;
+            status.gc_expired_snapshots = gc_expired_snapshots;
+            status.gc_deleted_objects = gc_deleted_objects;
+            status.gc_deleted_metadata_files = gc_deleted_metadata_files;
+            status.gc_errors = gc_errors;
             for name in removed {
                 status.tables.remove(name);
             }
@@ -1357,6 +1429,113 @@ impl ReplicationLoop {
         }
     }
 
+    fn cancel_gc_worker(&mut self) {
+        self.gc_worker.cancel_and_join();
+    }
+
+    fn poll_gc(&mut self) -> bool {
+        if self.gc_worker.is_finished() {
+            let _ = self.gc_worker.cancel.take();
+            let joined = self.gc_worker.worker.take().unwrap().join();
+            self.last_gc_at = Instant::now();
+            match joined {
+                Ok(outcome) => {
+                    self.gc_runs = self.gc_runs.saturating_add(1);
+                    self.gc_expired_snapshots = self
+                        .gc_expired_snapshots
+                        .saturating_add(outcome.expired_snapshots);
+                    self.gc_deleted_objects = self
+                        .gc_deleted_objects
+                        .saturating_add(outcome.deleted_objects);
+                    self.gc_deleted_metadata_files = self
+                        .gc_deleted_metadata_files
+                        .saturating_add(outcome.deleted_metadata_files);
+                    self.gc_errors = self.gc_errors.saturating_add(outcome.errors);
+                    if let Some(err) = outcome.last_error {
+                        eprintln!("online GC pass completed with transient error: {err}");
+                    }
+                }
+                Err(_) => {
+                    self.gc_errors = self.gc_errors.saturating_add(1);
+                    eprintln!("online GC worker panicked");
+                }
+            }
+            self.publish_metrics("streaming", true);
+        }
+        self.gc_worker.is_running()
+    }
+
+    fn maybe_spawn_gc(&mut self) {
+        let Some(policy) = self.gc_policy else {
+            return;
+        };
+        if self.gc_worker.is_running()
+            || self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            || self.wal_lag != WalLagLevel::Normal
+            || self.mem_disk.level() >= MemDiskLevel::Orange
+            || self.last_gc_at.elapsed() < self.gc_interval
+        {
+            return;
+        }
+        let targets: Vec<_> = self
+            .tables
+            .iter()
+            .filter(|t| !self.removed_tables.contains(&t.coordinator.relation().name))
+            .filter_map(|t| {
+                let entry = self.checkpoint.table(&t.coordinator.binding_id())?;
+                Some((entry.binding, t.coordinator.catalog()))
+            })
+            .collect();
+        if targets.is_empty() {
+            self.last_gc_at = Instant::now();
+            return;
+        }
+        let cp = self.checkpoint.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let shutdown_worker = self.shutdown.clone();
+        match std::thread::Builder::new()
+            .name("postberg-online-gc".into())
+            .spawn(move || {
+                let mut outcome = GcWorkerOutcome::default();
+                for (binding, catalog) in targets {
+                    if cancel_worker.load(std::sync::atomic::Ordering::Acquire)
+                        || shutdown_worker.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    match cp.gc_table_online(&binding, &*catalog, policy, &cancel_worker) {
+                        Ok(report) => {
+                            outcome.expired_snapshots = outcome
+                                .expired_snapshots
+                                .saturating_add(report.expired_snapshots.len() as u64);
+                            outcome.deleted_objects = outcome
+                                .deleted_objects
+                                .saturating_add(report.deleted_objects.len() as u64);
+                            outcome.deleted_metadata_files = outcome
+                                .deleted_metadata_files
+                                .saturating_add(report.deleted_metadata_files as u64);
+                        }
+                        Err(err) => {
+                            outcome.errors = outcome.errors.saturating_add(1);
+                            outcome.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                outcome
+            }) {
+            Ok(handle) => {
+                self.gc_worker.cancel = Some(cancel);
+                self.gc_worker.worker = Some(handle);
+            }
+            Err(err) => {
+                self.last_gc_at = Instant::now();
+                self.gc_errors = self.gc_errors.saturating_add(1);
+                eprintln!("failed to spawn online GC worker: {err}");
+            }
+        }
+    }
+
     fn flush(&mut self) -> Result<()> {
         ensure!(!self.poisoned, CliError::new("poisoned replay"));
         self.finish()?;
@@ -1498,6 +1677,7 @@ impl ReplicationLoop {
         loop {
             if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
                 self.publish_metrics("draining", false);
+                self.cancel_gc_worker();
                 self.cancel_compaction_workers();
                 self.flush()?;
                 if self.sequencer.feedback_lsn < self.acked_lsn() {
@@ -1514,6 +1694,7 @@ impl ReplicationLoop {
             let payload = loop {
                 if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     self.publish_metrics("draining", false);
+                    self.cancel_gc_worker();
                     self.cancel_compaction_workers();
                     self.flush()?;
                     if self.sequencer.feedback_lsn < self.acked_lsn() {
@@ -1638,6 +1819,8 @@ impl ReplicationLoop {
                         working |= table.poll()?;
                     }
                 }
+                let _ = self.poll_gc();
+                self.maybe_spawn_gc();
                 // A soft flush trigger can coalesce behind the preceding
                 // publication. Hard limits still apply at every commit.
                 let mut wait = if self.inflight.is_some()
@@ -6514,6 +6697,107 @@ mod tests {
             "destructive DDL must never trigger transient reconnect: {err}"
         );
         assert_eq!(w.acked_lsn(), 30);
+        Ok(())
+    }
+
+    #[test]
+    fn online_gc_worker_expires_sweeps_and_updates_metrics_without_blocking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp = checkpoint(dir.path())?;
+        let policy = postberg_iceberg::Retention::Postberg {
+            exclusion: postberg_iceberg::Exclusion::InceptionExclusion,
+            list_delete_granted: true,
+            min_snapshots_to_keep: Some(2),
+            max_snapshot_age_ms: None,
+            max_snapshot_age_hours: None,
+        };
+        let table_dir = dir.path().join("items");
+        let cat = Arc::new(LocalFsCatalog::new(&table_dir)?.governed(Some(policy)));
+        let mut c = Coordinator::open(
+            cat.clone(),
+            Arc::new(InMemoryPkIndex::default()),
+            Some(Relation {
+                id: 1,
+                name: "items".into(),
+                namespace: "public".into(),
+                identity: b'd',
+                columns: vec![Column {
+                    id: 1,
+                    name: "id".into(),
+                    oid: 23,
+                    typmod: -1,
+                    key: true,
+                    attnum: 0,
+                    initial_default: None,
+                }],
+                attnum_field_ids: Default::default(),
+                relfilenode: None,
+                pk_attnums: Vec::new(),
+            }),
+            "slot",
+            3,
+        )?;
+        c.bind(
+            cp.clone(),
+            Binding {
+                source_relation_incarnation: SourceRelationIncarnation {
+                    source_system_id: "pg".into(),
+                    database_oid: 1,
+                    table_oid: 1,
+                    topology_generation: 1,
+                },
+                membership_epoch: 1,
+                destination_catalog_id: "items".into(),
+                table_uuid: cat.metadata()?["table-uuid"].as_str().unwrap().into(),
+                target_ref: "main".into(),
+                destination_generation: 1,
+                activation_id: "initial".into(),
+            },
+        )?;
+        for i in 1..=5i32 {
+            c.insert(vec![PgValue::I32(i)])?;
+            c.flush(i as u64 * 10, Crash::None)?;
+        }
+        cp.checkpoint_only(50, [(c.binding_id(), c.published_batch_id())].into())?;
+
+        let metrics = crate::metrics::MetricsRegistry::default();
+        let config = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            retention: Some(policy),
+            gc_interval_ms: Some(1_000),
+            ..Default::default()
+        };
+        let mut writer = ReplicationLoop::new(vec![c], &config)?.with_metrics(metrics.clone());
+        assert!(writer.gc_policy.is_some());
+
+        // Trigger the periodic online GC worker deterministically without sleeping.
+        writer.last_gc_at = Instant::now() - Duration::from_secs(5);
+        writer.maybe_spawn_gc();
+        assert!(writer.gc_worker.is_running());
+        while writer.poll_gc() {
+            std::thread::yield_now();
+        }
+        assert_eq!(writer.gc_runs, 1);
+        assert_eq!(writer.gc_errors, 0);
+        assert!(writer.gc_expired_snapshots >= 2);
+        assert!(writer.gc_deleted_metadata_files >= 1);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.gc_runs, 1);
+        assert_eq!(snap.gc_expired_snapshots, writer.gc_expired_snapshots);
+        assert_eq!(
+            snap.gc_deleted_metadata_files,
+            writer.gc_deleted_metadata_files
+        );
+        assert!(cp.root().sweeping.is_none());
+
+        // Negative guard: online_gc = false disables background GC even when list_delete_granted.
+        let disabled_cfg = Config {
+            spool_dir: Some(dir.path().join("spool")),
+            retention: Some(policy),
+            online_gc: Some(false),
+            ..Default::default()
+        };
+        assert!(disabled_cfg.online_gc_settings()?.is_none());
         Ok(())
     }
 }

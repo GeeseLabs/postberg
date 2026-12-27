@@ -1099,6 +1099,10 @@ impl Store for CountingStore {
         self.delete_paths.lock().unwrap().push(path.to_owned());
         self.inner.delete(path)
     }
+    fn delete_if_match(&self, path: &str, etag: &str) -> postberg_iceberg::Result<()> {
+        self.delete_paths.lock().unwrap().push(path.to_owned());
+        self.inner.delete_if_match(path, etag)
+    }
 }
 
 #[test]

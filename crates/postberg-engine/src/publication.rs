@@ -520,6 +520,7 @@ pub struct Upload {
     store: Arc<dyn Store>,
     pub(crate) checkpoint: Option<(Arc<Checkpoint>, Binding)>,
     spill_index: Option<crate::SpillPool>,
+    variant_fields: std::collections::BTreeSet<i32>,
 }
 const KEY_CHUNK_MAX_KEYS: usize = 4096;
 const KEY_CHUNK_MAX_BYTES: usize = 4 << 20;
@@ -1020,6 +1021,7 @@ impl Upload {
                     keys,
                     None,
                     lease.as_deref(),
+                    &self.variant_fields,
                 )?;
                 let chunk_keys = if let Some(pool) = spill_pool {
                     let shared = match &mut shared_chunk_log {
@@ -1224,6 +1226,7 @@ impl Coordinator {
             store: self.catalog.store(),
             checkpoint: self.publication.checkpoint.clone(),
             spill_index,
+            variant_fields: variant_field_ids(&self.state.schema),
         })
     }
     pub fn publish_uploaded(&mut self, uploaded: Uploaded, crash: Crash) -> Result<()> {
@@ -1852,6 +1855,7 @@ impl BootstrapState {
             rows.push(row);
         }
         let store = coord.catalog.store();
+        let variant_fields = variant_field_ids(&self.next.schema);
         let mut file = write_data(
             &*store,
             &coord.relation,
@@ -1859,6 +1863,7 @@ impl BootstrapState {
             &keys,
             None,
             self.lease.as_deref(),
+            &variant_fields,
         )?;
         drop(rows);
         self.next.next_file = self

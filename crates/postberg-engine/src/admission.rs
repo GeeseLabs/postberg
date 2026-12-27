@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 use exn::OptionExt;
 use exn::ResultExt;
 use exn::ensure;

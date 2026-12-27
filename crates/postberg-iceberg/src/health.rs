@@ -28,16 +28,16 @@ use crate::Tier;
 pub const SMALL_DATA_FILE_BYTES: u64 = 64 << 20;
 
 /// Snapshot summary key recording the count of small live data files (`< 64 MiB`).
-pub const HEALTH_SMALL_DATA_FILES_PROP: &str = "goose.small_data_files";
+pub const HEALTH_SMALL_DATA_FILES_PROP: &str = goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
 
 /// Snapshot summary key recording the distinct count of live Puffin DV files.
-pub const HEALTH_PUFFIN_DV_FILES_PROP: &str = "goose.puffin_dv_files";
+pub const HEALTH_PUFFIN_DV_FILES_PROP: &str = goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
 
 /// Snapshot summary key recording the deleted-row ratio (`0.000000`..=`1.000000`).
-pub const HEALTH_DELETE_ROW_RATIO_PROP: &str = "goose.delete_row_ratio";
+pub const HEALTH_DELETE_ROW_RATIO_PROP: &str = goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
 
 /// Snapshot summary key recording bytes in unclustered (`L0`/`L1`) or overlapping `L2` files.
-pub const HEALTH_UNCLUSTERED_BYTES_PROP: &str = "goose.unclustered_bytes";
+pub const HEALTH_UNCLUSTERED_BYTES_PROP: &str = goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
 
 const RATIO_SCALE: u128 = 1_000_000;
 

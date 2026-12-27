@@ -27,23 +27,16 @@ use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::check_managed_write;
-use reqwest::blocking::Client;
-use reqwest::blocking::RequestBuilder;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::AimdError;
 use crate::IcebergError;
 use crate::LocalStore;
-use crate::PermitPool;
-use crate::RequestSemantics;
 use crate::Result;
-use crate::S3AimdLimiter;
 use crate::Store;
-use crate::aimd::parse_retry_after;
 use crate::manifest;
 use crate::store::atomic;
 
@@ -1140,341 +1133,6 @@ impl LocalFsCatalog {
     }
 }
 
-pub struct RestCatalog {
-    retention: Option<crate::Retention>,
-    store: Arc<dyn Store>,
-    client: Client,
-    aimd: Arc<S3AimdLimiter>,
-    base: String,
-    name: String,
-    token: Option<String>,
-}
-impl RestCatalog {
-    pub fn governed(mut self, policy: Option<crate::Retention>) -> Self {
-        self.retention = policy;
-        self
-    }
-    /// Attach a shared [`S3AimdLimiter`] to this catalog client.
-    pub fn with_aimd(mut self, aimd: Arc<S3AimdLimiter>) -> Self {
-        self.aimd = aimd;
-        self
-    }
-    pub fn aimd(&self) -> &Arc<S3AimdLimiter> {
-        &self.aimd
-    }
-    /// base is the namespace's tables collection, including any catalog prefix.
-    pub fn new(store: Arc<dyn Store>, base: String, name: String, token: Option<String>) -> Self {
-        Self {
-            store,
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("REST HTTP client"),
-            aimd: Arc::new(S3AimdLimiter::default()),
-            retention: None,
-            base: base.trim_end_matches('/').into(),
-            name,
-            token,
-        }
-    }
-    fn url(&self) -> String {
-        format!("{}/{}", self.base, self.name)
-    }
-    fn request(&self, r: RequestBuilder) -> RequestBuilder {
-        if let Some(token) = &self.token {
-            r.bearer_auth(token)
-        } else {
-            r
-        }
-    }
-    fn send_create(&self, payload: &Value) -> Result<Value> {
-        let pool = PermitPool::Control;
-        let semantics = RequestSemantics::UnknownOutcome;
-        let deadline = self.aimd.deadline();
-        let permit = self.aimd.acquire_with_deadline(pool, semantics, deadline)?;
-        let remaining = self.aimd.remaining(deadline);
-        if remaining.is_zero() {
-            permit.record_timeout();
-            return Err(crate::error::failure(AimdError::DeadlineExceeded {
-                pool,
-                semantics,
-                detail: format!("catalog POST {}", self.base),
-            }));
-        }
-        let response = match self
-            .request(
-                self.client
-                    .post(&self.base)
-                    .json(payload)
-                    .timeout(remaining),
-            )
-            .send()
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if err.is_timeout() || self.aimd.remaining(deadline).is_zero() {
-                    permit.record_timeout();
-                    return Err(crate::error::transport_failure(
-                        AimdError::DeadlineExceeded {
-                            pool,
-                            semantics,
-                            detail: format!("catalog POST {}: {err}", self.base),
-                        },
-                        err,
-                    ));
-                }
-                permit.release();
-                return Err(crate::error::transport_failure(
-                    AimdError::UnknownOutcome {
-                        pool,
-                        status: None,
-                        detail: format!("catalog POST {}: {err}", self.base),
-                    },
-                    err,
-                ));
-            }
-        };
-        let status = response.status();
-        let code = status.as_u16();
-        if S3AimdLimiter::is_throttle_status(code) {
-            let _ = permit.record_throttle(0, parse_retry_after(&response));
-            return Err(crate::error::failure(AimdError::UnknownOutcome {
-                pool,
-                status: Some(code),
-                detail: format!("catalog POST {} throttled with HTTP {code}", self.base),
-            }));
-        }
-        if code != 200 {
-            permit.release();
-            bail!(IcebergError::new(format!(
-                "catalog request failed: {status}"
-            )))
-        }
-        let result = catalog_json(response);
-        if result.is_ok() {
-            permit.record_success();
-        } else {
-            permit.release();
-        }
-        result
-    }
-    fn load_metadata(&self) -> Result<(Value, Option<String>)> {
-        let pool = PermitPool::Control;
-        let semantics = RequestSemantics::Idempotent;
-        let deadline = self.aimd.deadline();
-        let mut attempt = 0usize;
-        loop {
-            let permit = self.aimd.acquire_with_deadline(pool, semantics, deadline)?;
-            let remaining = self.aimd.remaining(deadline);
-            if remaining.is_zero() {
-                permit.record_timeout();
-                return Err(crate::error::failure(AimdError::DeadlineExceeded {
-                    pool,
-                    semantics,
-                    detail: format!("catalog GET {}", self.url()),
-                }));
-            }
-            let r = match self
-                .request(
-                    self.client
-                        .get(self.url())
-                        .header("Cache-Control", "no-cache")
-                        .timeout(remaining),
-                )
-                .send()
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if err.is_timeout() || self.aimd.remaining(deadline).is_zero() {
-                        permit.record_timeout();
-                        return Err(crate::error::transport_failure(
-                            AimdError::DeadlineExceeded {
-                                pool,
-                                semantics,
-                                detail: format!("catalog GET {}: {err}", self.url()),
-                            },
-                            err,
-                        ));
-                    }
-                    permit.release();
-                    if attempt < self.aimd.config().max_idempotent_retries {
-                        let backoff = self.aimd.backoff_duration(attempt, None);
-                        let remaining = self.aimd.remaining(deadline);
-                        if remaining.is_zero() || backoff >= remaining {
-                            self.aimd.record_timeout_counter(pool);
-                            return Err(crate::error::transport_failure(
-                                AimdError::DeadlineExceeded {
-                                    pool,
-                                    semantics,
-                                    detail: format!("catalog GET {} retry: {err}", self.url()),
-                                },
-                                err,
-                            ));
-                        }
-                        if !self.aimd.sleep_backoff(backoff) {
-                            return Err(crate::error::failure(err));
-                        }
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(crate::error::failure(err));
-                }
-            };
-            let status = r.status();
-            let code = status.as_u16();
-            if S3AimdLimiter::is_throttle_status(code) {
-                let retry_after = parse_retry_after(&r);
-                drop(r);
-                let backoff = permit.record_throttle(attempt, retry_after);
-                if attempt >= self.aimd.config().max_idempotent_retries {
-                    return Err(crate::error::failure(AimdError::Throttled {
-                        pool,
-                        semantics,
-                        status: code,
-                    }));
-                }
-                let remaining = self.aimd.remaining(deadline);
-                if remaining.is_zero() || backoff >= remaining {
-                    self.aimd.record_timeout_counter(pool);
-                    return Err(crate::error::failure(AimdError::DeadlineExceeded {
-                        pool,
-                        semantics,
-                        detail: format!("catalog GET {} backoff after HTTP {code}", self.url()),
-                    }));
-                }
-                if !self.aimd.sleep_backoff(backoff) {
-                    return Err(crate::error::failure(AimdError::Throttled {
-                        pool,
-                        semantics,
-                        status: code,
-                    }));
-                }
-                attempt += 1;
-                continue;
-            }
-            if code == 404 {
-                permit.record_success();
-                return Ok((Value::Null, None));
-            }
-            if code != 200 {
-                permit.release();
-                bail!(IcebergError::new(format!(
-                    "catalog metadata status {status}"
-                )));
-            }
-            let mut result = match catalog_json(r) {
-                Ok(v) => v,
-                Err(err) => {
-                    permit.release();
-                    return Err(err);
-                }
-            };
-            permit.record_success();
-            ensure!(
-                result["metadata"].is_object(),
-                IcebergError::new("missing table metadata")
-            );
-            let location = result["metadata-location"].as_str().map(str::to_owned);
-            return Ok((result["metadata"].take(), location));
-        }
-    }
-    fn metadata(&self) -> Result<Value> {
-        Ok(self.load_metadata()?.0)
-    }
-}
-impl IcebergCatalog for RestCatalog {
-    fn retention(&self) -> Option<crate::Retention> {
-        self.retention
-    }
-    fn store(&self) -> Arc<dyn Store> {
-        self.store.clone()
-    }
-    fn load(&self) -> Result<Option<State>> {
-        let meta = self.metadata()?;
-        self.acquire(current(&meta))?;
-        load_state(self.store.as_ref(), &meta)
-    }
-    fn historical(&self, id: u64) -> Result<Option<State>> {
-        self.acquire(id)?;
-        historical(self.store.as_ref(), &self.metadata()?, id)
-    }
-    fn metadata(&self) -> Result<Value> {
-        self.metadata()
-    }
-    fn metadata_with_location(&self) -> Result<(Value, Option<String>)> {
-        self.load_metadata()
-    }
-    fn prepare(&self, s: &State) -> Result<()> {
-        let meta = self.metadata()?;
-        if meta.is_null() {
-            self.send_create(&rest_create_table_payload(&self.name, self.store.root(), s))?;
-        } else {
-            check_postberg_ownership(&self.name, &meta)?;
-        }
-        Ok(())
-    }
-    fn submit(&self, body: &Value) -> Result<()> {
-        let pool = PermitPool::Control;
-        let semantics = RequestSemantics::UnknownOutcome;
-        let deadline = self.aimd.deadline();
-        let permit = self.aimd.acquire_with_deadline(pool, semantics, deadline)?;
-        let remaining = self.aimd.remaining(deadline);
-        if remaining.is_zero() {
-            permit.record_timeout();
-            return Err(crate::error::failure(AimdError::DeadlineExceeded {
-                pool,
-                semantics,
-                detail: format!("catalog POST {}", self.url()),
-            }));
-        }
-        let response = match self
-            .request(self.client.post(self.url()).json(body).timeout(remaining))
-            .send()
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if err.is_timeout() || self.aimd.remaining(deadline).is_zero() {
-                    permit.record_timeout();
-                    return Err(crate::error::transport_failure(
-                        AimdError::DeadlineExceeded {
-                            pool,
-                            semantics,
-                            detail: format!("catalog POST {}: {err}", self.url()),
-                        },
-                        err,
-                    ));
-                }
-                permit.release();
-                return Err(crate::error::transport_failure(
-                    AimdError::UnknownOutcome {
-                        pool,
-                        status: None,
-                        detail: format!("catalog POST {}: {err}", self.url()),
-                    },
-                    err,
-                ));
-            }
-        };
-        let status = response.status();
-        let code = status.as_u16();
-        if S3AimdLimiter::is_throttle_status(code) {
-            // Never blindly retry a catalog commit POST on 503/429 (RFC §4.5).
-            let _ = permit.record_throttle(0, parse_retry_after(&response));
-            return Err(crate::error::failure(AimdError::UnknownOutcome {
-                pool,
-                status: Some(code),
-                detail: format!("catalog commit throttled with HTTP {code}"),
-            }));
-        }
-        let result = submitted(response, body);
-        if result.is_ok() {
-            permit.record_success();
-        } else {
-            permit.release();
-        }
-        result
-    }
-}
 fn requirements(meta: &Value, expected: u64) -> Value {
     json!([
         {"type":"assert-table-uuid","uuid":meta["table-uuid"]},
@@ -1812,10 +1470,14 @@ pub fn snapshot_retention_graph(
 // same conditional commit, never delete files or move any other ref.
 fn retain_history(meta: &Value, updates: &mut Vec<Value>, state: &State) -> Result<()> {
     const HEADROOM: usize = METADATA_LIMIT / 2;
+    const TRIGGER_SIZE: usize = HEADROOM / 2;
     let mut size = serde_json::to_vec(meta)
         .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?
         .len();
-    if !state.catalog_retention && size > HEADROOM / 2 {
+    let base_updates_len = serde_json::to_vec(&updates)
+        .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?
+        .len();
+    if !state.catalog_retention && (size > TRIGGER_SIZE || size + base_updates_len > HEADROOM) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .or_raise(|| IcebergError::new("invalid system time"))?
@@ -1823,30 +1485,42 @@ fn retain_history(meta: &Value, updates: &mut Vec<Value>, state: &State) -> Resu
         let sequence = meta["last-sequence-number"]
             .as_u64()
             .ok_or_raise(|| IcebergError::new("missing sequence"))?;
-        let (graph, mut pinned) = snapshot_retention_graph(meta, now_ms)?;
-        pinned.extend(state.pinned.iter().copied());
-        let policy = state.expire_policy.unwrap_or(crate::ExpirePolicy {
-            min_snapshots_to_keep: 1,
-            max_snapshot_age_ms: 0,
-        });
+        let (graph, mut hard_pinned) = snapshot_retention_graph(meta, now_ms)?;
+        hard_pinned.extend(state.pinned.iter().copied());
+        let policy = state
+            .expire_policy
+            .unwrap_or_else(crate::ExpirePolicy::default_window);
         // This commit adds 1 new snapshot, so protect the newest `min_snapshots_to_keep - 1`
         // existing snapshots plus any snapshot younger than `max_snapshot_age_ms`.
-        let mut ordered: Vec<(u64, u64, u64)> = graph
+        let mut newest_first: Vec<(u64, u64, u64)> = graph
             .values()
             .map(|s| (s.sequence_number, s.timestamp_ms, s.id))
             .collect();
-        ordered.sort_unstable_by(|a, b| b.cmp(a));
+        newest_first.sort_unstable_by(|a, b| b.cmp(a));
         let keep_existing =
             usize::try_from(policy.min_snapshots_to_keep.saturating_sub(1)).unwrap_or(usize::MAX);
-        for (idx, &(_, ts, id)) in ordered.iter().enumerate() {
-            if idx < keep_existing
-                || (policy.max_snapshot_age_ms > 0
-                    && now_ms.saturating_sub(ts) < policy.max_snapshot_age_ms)
+        let mut count_protected = std::collections::BTreeSet::new();
+        let mut age_protected = std::collections::BTreeSet::new();
+        for (idx, &(_, ts, id)) in newest_first.iter().enumerate() {
+            if idx < keep_existing {
+                count_protected.insert(id);
+            }
+            if policy.max_snapshot_age_ms > 0
+                && now_ms.saturating_sub(ts) < policy.max_snapshot_age_ms
             {
-                pinned.insert(id);
+                age_protected.insert(id);
             }
         }
-        let mut expired = vec![];
+
+        struct Candidate {
+            seq: u64,
+            ts: u64,
+            id: u64,
+            len: usize,
+            count_protected: bool,
+            age_protected: bool,
+        }
+        let mut candidates = Vec::new();
         for snap in meta["snapshots"]
             .as_array()
             .ok_or_raise(|| IcebergError::new("missing snapshots"))?
@@ -1854,19 +1528,72 @@ fn retain_history(meta: &Value, updates: &mut Vec<Value>, state: &State) -> Resu
             let id = snap["snapshot-id"]
                 .as_u64()
                 .ok_or_raise(|| IcebergError::new("invalid snapshot ID"))?;
-            let snap_seq = graph
+            let info = graph
                 .get(&id)
-                .ok_or_raise(|| IcebergError::new("missing snapshot retention info"))?
-                .sequence_number;
-            if !pinned.contains(&id)
-                && snap_seq < sequence.saturating_sub(1)
+                .ok_or_raise(|| IcebergError::new("missing snapshot retention info"))?;
+            if !hard_pinned.contains(&id)
+                && info.sequence_number < sequence.saturating_sub(1)
                 && snap["summary"]["postberg.slot"] == state.slot
                 && snap["summary"]["postberg.manifest-list-sha256"].is_string()
             {
-                expired.push(id);
-                size -= serde_json::to_vec(snap)
+                let len = serde_json::to_vec(snap)
                     .or_raise(|| IcebergError::new("Iceberg JSON conversion failed"))?
                     .len();
+                candidates.push(Candidate {
+                    seq: info.sequence_number,
+                    ts: info.timestamp_ms,
+                    id,
+                    len,
+                    count_protected: count_protected.contains(&id),
+                    age_protected: age_protected.contains(&id),
+                });
+            }
+        }
+        // Expire oldest-first so snapshot-log drains cleanly and recent incremental
+        // polling windows (e.g. GooseFlow) survive intact.
+        candidates.sort_unstable_by_key(|c| (c.seq, c.ts, c.id));
+
+        let mut expired = Vec::new();
+        let mut deferred_age = Vec::new();
+        let mut deferred_count = Vec::new();
+        for cand in candidates {
+            if !cand.count_protected && !cand.age_protected {
+                expired.push(cand.id);
+                size = size.saturating_sub(cand.len);
+            } else if !cand.count_protected {
+                deferred_age.push(cand);
+            } else {
+                deferred_count.push(cand);
+            }
+        }
+
+        let projected = |cur_size: usize, exp_len: usize| -> usize {
+            let remove_overhead = if exp_len > 0 { 64 + exp_len * 22 } else { 0 };
+            cur_size
+                .saturating_add(base_updates_len)
+                .saturating_add(remove_overhead)
+        };
+        if policy.dynamic_headroom_clamp && projected(size, expired.len()) > TRIGGER_SIZE {
+            // Relax age-only protection oldest-first down to TRIGGER_SIZE while keeping
+            // at least `min_snapshots_to_keep` recent snapshots whenever they fit.
+            for cand in deferred_age {
+                if projected(size, expired.len()) <= TRIGGER_SIZE {
+                    break;
+                }
+                expired.push(cand.id);
+                size = size.saturating_sub(cand.len);
+            }
+            // Only if even `min_snapshots_to_keep` snapshots exceed TRIGGER_SIZE,
+            // trim the oldest count-protected snapshots (never touching head, head-1,
+            // refs, or active pins).
+            if projected(size, expired.len()) > TRIGGER_SIZE {
+                for cand in deferred_count {
+                    if projected(size, expired.len()) <= TRIGGER_SIZE {
+                        break;
+                    }
+                    expired.push(cand.id);
+                    size = size.saturating_sub(cand.len);
+                }
             }
         }
         if !expired.is_empty() {

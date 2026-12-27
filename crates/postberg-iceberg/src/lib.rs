@@ -47,6 +47,8 @@ pub use formats::*;
 pub use health::*;
 pub use store::*;
 mod raw;
+mod rest;
 mod retention;
 pub use raw::*;
+pub use rest::*;
 pub use retention::*;

@@ -40,6 +40,9 @@ use crate::error::from_exn;
 /// Default read-only HTTP metrics and health endpoint bind address.
 pub const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9108";
 
+/// Default interval between periodic online GC sweeps in `postberg run` (60 seconds).
+pub const DEFAULT_ONLINE_GC_INTERVAL_MS: u64 = 60_000;
+
 const DEFAULT_PG_PORT: u16 = 5432;
 const DEFAULT_PG_NAMESPACE: &str = "public";
 
@@ -86,6 +89,8 @@ pub struct IcebergS3 {
     pub region: Option<String>,
     pub aws_profile: Option<String>,
     pub target_ref: Option<String>,
+    #[serde(default)]
+    pub s3_url_style: postberg_iceberg::S3UrlStyle,
 }
 
 /// REST catalog + S3 object-store destination configuration.
@@ -93,11 +98,29 @@ pub struct IcebergS3 {
 #[serde(deny_unknown_fields)]
 pub struct Remote {
     pub target_ref: Option<String>,
+    #[serde(default)]
     pub tables_url: String,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub warehouse: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub table: Option<String>,
+    #[serde(default)]
     pub location: String,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub region: String,
+    #[serde(default)]
+    pub s3_url_style: postberg_iceberg::S3UrlStyle,
+    #[serde(default)]
+    pub sigv4_region: Option<String>,
+    #[serde(default)]
+    pub sigv4_service: Option<String>,
 }
 
 /// AWS S3 Tables destination configuration.
@@ -132,6 +155,7 @@ impl S3Tables {
 pub struct Config {
     pub credentials: Option<postberg_iceberg::AwsCredentials>,
     pub rest_profile: Option<String>,
+    pub rest_auth: Option<postberg_iceberg::RestAuth>,
     pub directory: PathBuf,
     pub spool_dir: Option<PathBuf>,
     pub process_credit_bytes: Option<usize>,
@@ -139,6 +163,8 @@ pub struct Config {
     pub max_wire_frame_bytes: Option<u32>,
     pub checkpoint_location: Option<String>,
     pub writer_epoch: Option<u64>,
+    pub writer_epoch_override: bool,
+    pub auto_bump_epoch: Option<bool>,
     pub drained_sweep: Option<String>,
     pub source: Option<Source>,
     pub iceberg_version: Option<u8>,
@@ -151,6 +177,8 @@ pub struct Config {
     pub compaction_memory_bytes: Option<usize>,
     pub trust_external_replacements: Option<bool>,
     pub retention: Option<Retention>,
+    pub online_gc: Option<bool>,
+    pub gc_interval_ms: Option<u64>,
     pub spool_max_bytes: Option<u64>,
     pub spool_max_xids: Option<usize>,
     pub spool_max_fds: Option<u64>,
@@ -173,6 +201,7 @@ impl Default for Config {
         Self {
             credentials: None,
             rest_profile: None,
+            rest_auth: None,
             directory: PathBuf::new(),
             spool_dir: None,
             process_credit_bytes: None,
@@ -180,6 +209,8 @@ impl Default for Config {
             max_wire_frame_bytes: None,
             checkpoint_location: None,
             writer_epoch: None,
+            writer_epoch_override: false,
+            auto_bump_epoch: None,
             drained_sweep: None,
             source: None,
             iceberg_version: None,
@@ -192,6 +223,8 @@ impl Default for Config {
             compaction_memory_bytes: None,
             trust_external_replacements: None,
             retention: None,
+            online_gc: None,
+            gc_interval_ms: None,
             spool_max_bytes: None,
             spool_max_xids: None,
             spool_max_fds: None,
@@ -296,6 +329,62 @@ impl Config {
             .to_owned()
     }
 
+    /// Resolve the effective `iceberg_rest` namespace (falling back to `source.namespace` or
+    /// `"default"`).
+    pub fn resolved_rest_namespace(&self) -> String {
+        self.remote
+            .as_ref()
+            .and_then(|r| r.namespace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.source.as_ref().map(|s| s.namespace.as_str()))
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    /// Return the effective `(Retention, interval)` for periodic non-blocking online GC in
+    /// `postberg run`, or `None` when online GC is disabled or not authorized.
+    pub fn online_gc_settings(&self) -> Result<Option<(Retention, std::time::Duration)>> {
+        if self.online_gc == Some(false) || self.gc_interval_ms == Some(0) {
+            return Ok(None);
+        }
+        let interval = std::time::Duration::from_millis(
+            self.gc_interval_ms.unwrap_or(DEFAULT_ONLINE_GC_INTERVAL_MS),
+        );
+        match self.retention {
+            Some(
+                ret @ Retention::Postberg {
+                    list_delete_granted: true,
+                    ..
+                },
+            ) => Ok(Some((ret, interval))),
+            Some(Retention::Postberg {
+                exclusion,
+                min_snapshots_to_keep,
+                max_snapshot_age_ms,
+                max_snapshot_age_hours,
+                ..
+            }) if self.online_gc == Some(true) && !self.is_remote_destination() => Ok(Some((
+                Retention::Postberg {
+                    exclusion,
+                    list_delete_granted: true,
+                    min_snapshots_to_keep,
+                    max_snapshot_age_ms,
+                    max_snapshot_age_hours,
+                },
+                interval,
+            ))),
+            None if self.online_gc == Some(true) && !self.is_remote_destination() => Ok(Some((
+                Retention::postberg(postberg_iceberg::Exclusion::InceptionExclusion, true),
+                interval,
+            ))),
+            _ if self.online_gc == Some(true) => bail!(CliError::new(
+                "online_gc = true requires destination.retention with retention_owner = \"postberg\" and list_delete_granted = true"
+            )),
+            _ => Ok(None),
+        }
+    }
+
     /// Resolve the protected checkpoint prefix for an `iceberg-s3` destination.
     ///
     /// When `checkpoint_location` is omitted, defaults to
@@ -378,6 +467,52 @@ impl Config {
                 target.as_deref().is_none_or(|v| v == "main"),
                 CliError::new("only target_ref main is supported")
             );
+        }
+        if let Some(r) = &self.remote {
+            if let Some(uri) = &r.uri {
+                ensure!(
+                    !uri.trim().is_empty(),
+                    CliError::new("destination.uri must not be empty for iceberg_rest")
+                );
+                ensure!(
+                    r.tables_url.trim().is_empty(),
+                    CliError::new(
+                        "conflicting REST destination fields: specify either `tables_url` or `uri`, not both"
+                    )
+                );
+                if let Some(ns) = r.namespace.as_deref() {
+                    let _ = postberg_iceberg::encoded_namespace_path(ns).map_err(from_exn)?;
+                }
+            } else {
+                ensure!(
+                    !r.tables_url.trim().is_empty(),
+                    CliError::new(
+                        "destination.tables_url is required for destination.kind = \"rest\""
+                    )
+                );
+                ensure!(
+                    !r.location.trim().is_empty(),
+                    CliError::new(
+                        "destination.location is required for destination.kind = \"rest\""
+                    )
+                );
+                ensure!(
+                    !r.endpoint.trim().is_empty(),
+                    CliError::new(
+                        "destination.endpoint is required for destination.kind = \"rest\""
+                    )
+                );
+                ensure!(
+                    !r.region.trim().is_empty(),
+                    CliError::new("destination.region is required for destination.kind = \"rest\"")
+                );
+                ensure!(
+                    r.warehouse.is_none() && r.prefix.is_none(),
+                    CliError::new(
+                        "destination.warehouse and destination.prefix require base REST `uri` instead of `tables_url`"
+                    )
+                );
+            }
         }
         if let Some(cas) = &self.iceberg_s3 {
             let _ = validate_uri(&cas.warehouse, "destination.warehouse")?;
@@ -561,17 +696,23 @@ struct RawDestination {
     table: Option<String>,
     // REST fields
     tables_url: Option<String>,
+    uri: Option<String>,
+    prefix: Option<String>,
     location: Option<String>,
     endpoint: Option<String>,
     region: Option<String>,
+    s3_url_style: Option<postberg_iceberg::S3UrlStyle>,
+    sigv4_region: Option<String>,
+    sigv4_service: Option<String>,
+    #[serde(skip)]
+    rest_auth: Option<postberg_iceberg::RestAuth>,
     // S3 Tables fields
     table_bucket_arn: Option<String>,
     namespace: Option<String>,
     signing_service: Option<String>,
     aws_profile: Option<String>,
     managed_compaction: Option<bool>,
-    // Serverless iceberg-s3 fields
-    #[serde(alias = "uri")]
+    // Serverless iceberg-s3 (or REST warehouse) field
     warehouse: Option<String>,
 }
 
@@ -595,7 +736,7 @@ impl RawDestination {
         match (
             self.tables_url.is_some(),
             self.table_bucket_arn.is_some(),
-            self.warehouse.is_some(),
+            self.warehouse.is_some() || self.uri.is_some(),
         ) {
             (true, false, false) => Ok(DestinationKind::Rest),
             (false, true, false) => Ok(DestinationKind::S3Tables),
@@ -657,6 +798,11 @@ impl RawDestination {
                 Self::forbid(self.table.is_some(), "table", kind)?;
                 Self::forbid(self.target_ref.is_some(), "target_ref", kind)?;
                 Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
+                Self::forbid(self.uri.is_some(), "uri", kind)?;
+                Self::forbid(self.prefix.is_some(), "prefix", kind)?;
+                Self::forbid(self.s3_url_style.is_some(), "s3_url_style", kind)?;
+                Self::forbid(self.sigv4_region.is_some(), "sigv4_region", kind)?;
+                Self::forbid(self.sigv4_service.is_some(), "sigv4_service", kind)?;
                 Ok(DestinationParts {
                     directory: self.directory,
                     iceberg_version,
@@ -676,7 +822,6 @@ impl RawDestination {
                     )
                 );
                 Self::forbid(self.table_bucket_arn.is_some(), "table_bucket_arn", kind)?;
-                Self::forbid(self.namespace.is_some(), "namespace", kind)?;
                 Self::forbid(self.signing_service.is_some(), "signing_service", kind)?;
                 Self::forbid(self.aws_profile.is_some(), "aws_profile", kind)?;
                 Self::forbid(
@@ -684,14 +829,58 @@ impl RawDestination {
                     "managed_compaction",
                     kind,
                 )?;
-                Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
-                let remote = Remote {
-                    target_ref: self.target_ref,
-                    tables_url: Self::require_non_empty(self.tables_url, "tables_url", kind)?,
-                    table: self.table,
-                    location: Self::require_non_empty(self.location, "location", kind)?,
-                    endpoint: Self::require_non_empty(self.endpoint, "endpoint", kind)?,
-                    region: Self::require_non_empty(self.region, "region", kind)?,
+                let remote = if let Some(uri) = self.uri {
+                    ensure!(
+                        !uri.trim().is_empty(),
+                        CliError::new(
+                            "destination.uri is required for destination.kind = \"rest\""
+                        )
+                    );
+                    ensure!(
+                        self.tables_url.is_none(),
+                        CliError::new(
+                            "conflicting REST destination fields: specify either `tables_url` or `uri`, not both"
+                        )
+                    );
+                    if let Some(ns) = self.namespace.as_deref() {
+                        let _ = postberg_iceberg::encoded_namespace_path(ns).map_err(from_exn)?;
+                    }
+                    Remote {
+                        target_ref: self.target_ref,
+                        tables_url: String::new(),
+                        uri: Some(uri),
+                        warehouse: self.warehouse.filter(|v| !v.trim().is_empty()),
+                        prefix: self.prefix.filter(|v| !v.trim().is_empty()),
+                        namespace: self.namespace,
+                        table: self.table,
+                        location: self.location.unwrap_or_default(),
+                        endpoint: self.endpoint.unwrap_or_default(),
+                        region: self.region.unwrap_or_default(),
+                        s3_url_style: self.s3_url_style.unwrap_or_default(),
+                        sigv4_region: self.sigv4_region,
+                        sigv4_service: self.sigv4_service,
+                    }
+                } else {
+                    Self::forbid(self.namespace.is_some(), "namespace", kind)?;
+                    Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
+                    Self::forbid(self.prefix.is_some(), "prefix", kind)?;
+                    Self::forbid(self.sigv4_region.is_some(), "sigv4_region", kind)?;
+                    Self::forbid(self.sigv4_service.is_some(), "sigv4_service", kind)?;
+                    Remote {
+                        target_ref: self.target_ref,
+                        tables_url: Self::require_non_empty(self.tables_url, "tables_url", kind)?,
+                        uri: None,
+                        warehouse: None,
+                        prefix: None,
+                        namespace: None,
+                        table: self.table,
+                        location: Self::require_non_empty(self.location, "location", kind)?,
+                        endpoint: Self::require_non_empty(self.endpoint, "endpoint", kind)?,
+                        region: Self::require_non_empty(self.region, "region", kind)?,
+                        s3_url_style: self.s3_url_style.unwrap_or_default(),
+                        sigv4_region: None,
+                        sigv4_service: None,
+                    }
                 };
                 Ok(DestinationParts {
                     directory: None,
@@ -714,11 +903,17 @@ impl RawDestination {
                 Self::forbid(self.tables_url.is_some(), "tables_url", kind)?;
                 Self::forbid(self.location.is_some(), "location", kind)?;
                 Self::forbid(self.warehouse.is_some(), "warehouse", kind)?;
+                Self::forbid(self.prefix.is_some(), "prefix", kind)?;
+                Self::forbid(self.s3_url_style.is_some(), "s3_url_style", kind)?;
+                Self::forbid(self.sigv4_region.is_some(), "sigv4_region", kind)?;
+                Self::forbid(self.sigv4_service.is_some(), "sigv4_service", kind)?;
+                let table_bucket_arn =
+                    merge_field("table_bucket_arn", self.table_bucket_arn, "uri", self.uri)?;
                 let s3_tables = S3Tables {
                     managed_compaction: self.managed_compaction,
                     target_ref: self.target_ref,
                     table_bucket_arn: Self::require_non_empty(
-                        self.table_bucket_arn,
+                        table_bucket_arn,
                         "table_bucket_arn",
                         kind,
                     )?,
@@ -752,12 +947,19 @@ impl RawDestination {
                 Self::forbid(self.location.is_some(), "location", kind)?;
                 Self::forbid(self.table_bucket_arn.is_some(), "table_bucket_arn", kind)?;
                 Self::forbid(self.signing_service.is_some(), "signing_service", kind)?;
+                Self::forbid(self.prefix.is_some(), "prefix", kind)?;
+                Self::forbid(self.sigv4_region.is_some(), "sigv4_region", kind)?;
+                Self::forbid(self.sigv4_service.is_some(), "sigv4_service", kind)?;
                 Self::forbid(
                     self.managed_compaction.is_some(),
                     "managed_compaction",
                     kind,
                 )?;
-                let warehouse = Self::require_non_empty(self.warehouse, "warehouse", kind)?;
+                let warehouse = Self::require_non_empty(
+                    merge_field("warehouse", self.warehouse, "uri", self.uri)?,
+                    "warehouse",
+                    kind,
+                )?;
 
                 if let Some(ns) = self.namespace.as_deref() {
                     let _ = postberg_iceberg::encoded_namespace_path(ns).map_err(from_exn)?;
@@ -770,6 +972,7 @@ impl RawDestination {
                     region: self.region,
                     aws_profile: self.aws_profile,
                     target_ref: self.target_ref,
+                    s3_url_style: self.s3_url_style.unwrap_or_default(),
                 };
                 Ok(DestinationParts {
                     directory: None,
@@ -804,7 +1007,10 @@ struct RawAdvanced {
     tx_spool_threshold_bytes: Option<usize>,
     max_wire_frame_bytes: Option<u32>,
     writer_epoch: Option<u64>,
+    auto_bump_epoch: Option<bool>,
     drained_sweep: Option<String>,
+    online_gc: Option<bool>,
+    gc_interval_ms: Option<u64>,
     compaction_file_threshold: Option<usize>,
     compaction_memory_bytes: Option<usize>,
     spool_max_bytes: Option<u64>,
@@ -842,7 +1048,10 @@ struct RawConfig {
     max_wire_frame_bytes: Option<u32>,
     checkpoint_location: Option<String>,
     writer_epoch: Option<u64>,
+    auto_bump_epoch: Option<bool>,
     drained_sweep: Option<String>,
+    online_gc: Option<bool>,
+    gc_interval_ms: Option<u64>,
     iceberg_version: Option<u8>,
     remote: Option<Remote>,
     s3_tables: Option<S3Tables>,
@@ -923,7 +1132,8 @@ fn validate_uri(raw: &str, field: &str) -> Result<String> {
     let trimmed = raw.trim();
     let rest = trimmed
         .strip_prefix("s3://")
-        .ok_or_raise(|| CliError::new(format!("{field} must be an s3:// URI")))?
+        .or_else(|| trimmed.strip_prefix("s3a://"))
+        .ok_or_raise(|| CliError::new(format!("{field} must be an s3:// or s3a:// URI")))?
         .trim_end_matches('/');
     let mut parts = rest.split('/');
     let bucket = parts.next().unwrap_or_default();
@@ -998,23 +1208,12 @@ impl RawConfig {
     ) -> Result<Config> {
         let mut credentials = None;
         let mut rest_profile = None;
+        let mut rest_auth = None;
         if let Some(d) = self.destination.as_mut() {
             credentials = workspace::bind(d, base, workspace, profile)?;
-            match d.resolve_kind()? {
-                DestinationKind::Rest => {
-                    rest_profile = d.aws_profile.take();
-                    d.tables_url =
-                        merge_field("tables_url", d.tables_url.take(), "uri", d.warehouse.take())?;
-                }
-                DestinationKind::S3Tables => {
-                    d.table_bucket_arn = merge_field(
-                        "table_bucket_arn",
-                        d.table_bucket_arn.take(),
-                        "uri",
-                        d.warehouse.take(),
-                    )?
-                }
-                _ => {}
+            rest_auth = d.rest_auth.take();
+            if d.resolve_kind()? == DestinationKind::Rest {
+                rest_profile = d.aws_profile.take();
             }
         }
         if self.destination.is_some() {
@@ -1108,6 +1307,7 @@ impl RawConfig {
         let mut config = Config {
             credentials,
             rest_profile,
+            rest_auth,
             directory,
             spool_dir: merge_field(
                 "spool_dir",
@@ -1139,6 +1339,13 @@ impl RawConfig {
                 self.writer_epoch,
                 "advanced.writer_epoch",
                 adv.writer_epoch,
+            )?,
+            writer_epoch_override: false,
+            auto_bump_epoch: merge_field(
+                "auto_bump_epoch",
+                self.auto_bump_epoch,
+                "advanced.auto_bump_epoch",
+                adv.auto_bump_epoch,
             )?,
             drained_sweep: merge_field(
                 "drained_sweep",
@@ -1186,6 +1393,18 @@ impl RawConfig {
                 self.retention,
                 "destination.retention",
                 dest.retention,
+            )?,
+            online_gc: merge_field(
+                "online_gc",
+                self.online_gc,
+                "advanced.online_gc",
+                adv.online_gc,
+            )?,
+            gc_interval_ms: merge_field(
+                "gc_interval_ms",
+                self.gc_interval_ms,
+                "advanced.gc_interval_ms",
+                adv.gc_interval_ms,
             )?,
             spool_max_bytes: merge_field(
                 "spool_max_bytes",
@@ -1291,6 +1510,7 @@ impl RawConfig {
             ));
         }
         config.validate_destination()?;
+        let _ = config.online_gc_settings()?;
         Ok(config)
     }
 }

@@ -210,6 +210,16 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
         EngineError::new("primary key required")
     );
     let _ = rel.pk_column_indices().map_err(from_exn)?;
+    let existing_field_types: std::collections::BTreeMap<i32, String> = s.schema["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let id = i32::try_from(f["id"].as_i64()?).ok()?;
+            let ty = f["type"].as_str()?.to_owned();
+            Some((id, ty))
+        })
+        .collect();
     let mut seen_names = BTreeSet::new();
     let mut fields = vec![];
     let mut keys = vec![];
@@ -241,16 +251,28 @@ pub(crate) fn evolve(s: &mut State, mut rel: Relation) -> Result<Relation> {
             );
             keys.push(c.id);
         }
+        // Preserve legacy Iceberg v3 `"string"` type for pre-existing JSON/JSONB columns
+        // so upgraded tables never attempt an illegal `"string" -> "variant"` promotion.
+        let field_type = if s.version >= 3
+            && c.is_json()
+            && existing_field_types.get(&c.id).map(String::as_str) == Some("string")
+        {
+            "string".to_owned()
+        } else {
+            c.iceberg_type_for_version(s.version).map_err(from_exn)?
+        };
         let mut field = json!({
             "name": c.name,
             "id": c.id,
             "required": c.key,
-            "type": c.iceberg_type().map_err(from_exn)?,
+            "type": field_type,
         });
         if s.version == 3
             && let Some(default_val) = &c.initial_default
-            && let Some(default_json) =
-                default_val.0.to_iceberg_default_json(c).map_err(from_exn)?
+            && let Some(default_json) = default_val
+                .0
+                .to_iceberg_default_json_for_version(c, if field_type == "variant" { 3 } else { 2 })
+                .map_err(from_exn)?
         {
             field["initial-default"] = default_json.clone();
             field["write-default"] = default_json;

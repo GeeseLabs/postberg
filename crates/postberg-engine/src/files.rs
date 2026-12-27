@@ -539,6 +539,19 @@ pub(crate) fn write_deletes(
     }
     Ok(())
 }
+pub(crate) fn variant_field_ids(schema: &serde_json::Value) -> std::collections::BTreeSet<i32> {
+    schema["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let is_variant = f["type"].as_str() == Some("variant");
+            let id = f["id"].as_i64().and_then(|v| i32::try_from(v).ok())?;
+            is_variant.then_some(id)
+        })
+        .collect()
+}
+
 pub(crate) fn write_data(
     store: &dyn Store,
     rel: &Relation,
@@ -546,12 +559,13 @@ pub(crate) fn write_data(
     keys: &[EncodedPk],
     lineage: Option<&[[i64; 2]]>,
     lease: Option<&str>,
+    variant_fields: &std::collections::BTreeSet<i32>,
 ) -> Result<DataFile> {
     ensure!(
         keys.is_sorted() && keys.len() <= u32::MAX as usize,
         EngineError::new("invalid file order or length")
     );
-    let data = encode_data(rel, rows, keys, lineage)?;
+    let data = encode_data(rel, rows, keys, lineage, variant_fields)?;
     put_data(store, rows.len(), data, lease)
 }
 pub(crate) fn encode_data(
@@ -559,8 +573,11 @@ pub(crate) fn encode_data(
     rows: &[PgTuple],
     keys: &[EncodedPk],
     lineage: Option<&[[i64; 2]]>,
+    variant_fields: &std::collections::BTreeSet<i32>,
 ) -> Result<Vec<u8>> {
-    let mut batch = rel.batch(rows).map_err(from_exn)?;
+    let mut batch = rel
+        .batch_with_variant_fields(rows, variant_fields)
+        .map_err(from_exn)?;
     if let Some(values) = lineage {
         batch = with_lineage(batch, values)?;
     }
@@ -1188,7 +1205,15 @@ fn shared_puffin_get_and_footer_counts() -> Result<()> {
                 vec![PgValue::Text(format!("{i}-b"))],
             ];
             let keys = [key(&rel, &rows[0])?, key(&rel, &rows[1])?];
-            let f = write_data(&store, &rel, &rows, &keys, None, None)?;
+            let f = write_data(
+                &store,
+                &rel,
+                &rows,
+                &keys,
+                None,
+                None,
+                &std::collections::BTreeSet::new(),
+            )?;
             vectors.insert(f.path.clone(), [0].into_iter().collect());
             attach(&mut s, f, 10)?;
         }

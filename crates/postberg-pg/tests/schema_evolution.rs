@@ -175,7 +175,18 @@ fn iceberg_default_json_serialization_and_widening() -> Result<()> {
     );
     assert_eq!(
         V::Uuid([0xab; 16]).to_iceberg_default_json(&mk(2950, -1))?,
-        Some(json!("abababababababababababababababab"))
+        Some(json!("abababab-abab-abab-abab-abababababab"))
+    );
+    assert!(
+        V::Text(r#"{"active":true,"n":1}"#.into())
+            .to_iceberg_default_json(&mk(3802, -1))
+            .is_err()
+    );
+    assert_eq!(V::Null.to_iceberg_default_json(&mk(3802, -1))?, None);
+    assert_eq!(
+        V::Text(r#"{"active":true}"#.into())
+            .to_iceberg_default_json_for_version(&mk(3802, -1), 2)?,
+        Some(json!(r#"{"active":true}"#))
     );
     assert!(
         V::F64(f64::NAN)

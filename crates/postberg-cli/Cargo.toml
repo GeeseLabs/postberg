@@ -28,6 +28,7 @@ workspace = true
 
 [dependencies]
 exn.workspace = true
+goose-iceberg-workspace.workspace = true
 hex = "0.4"
 postberg-engine.workspace = true
 postberg-iceberg.workspace = true
