@@ -42,6 +42,16 @@ fn is_deferrable_online_expire_conflict(err: &exn::Exn<EngineError>) -> bool {
         || msg.contains("snapshot pinned during expiration selection")
 }
 
+fn is_uncertain_delete_error(err: &exn::Exn<postberg_iceberg::IcebergError>) -> bool {
+    matches!(
+        postberg_iceberg::find_error::<postberg_iceberg::AimdError>(err),
+        Some(
+            postberg_iceberg::AimdError::UnknownOutcome { .. }
+                | postberg_iceberg::AimdError::DeadlineExceeded { .. }
+        )
+    )
+}
+
 /// Summary of work performed by a table garbage collection pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
@@ -1187,15 +1197,50 @@ impl Checkpoint {
                 }
             }
         }
+        let uncertain_delete = std::sync::atomic::AtomicBool::new(false);
         let deleted_objects = if cancel.load(Ordering::Acquire) {
             Vec::new()
         } else {
-            self.collect_nonblocking(&initial, b, cat, SWEEP_INVENTORY_LIMIT, cancel)?
+            match self.collect_nonblocking(
+                &initial,
+                b,
+                cat,
+                SWEEP_INVENTORY_LIMIT,
+                cancel,
+                &uncertain_delete,
+            ) {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    if !self.uncertain.load(Ordering::Acquire)
+                        && !uncertain_delete.load(Ordering::Acquire)
+                    {
+                        let _ = self.release_sweep_fence(&initial, false);
+                    }
+                    return Err(err);
+                }
+            }
         };
         let deleted_metadata_files = if cancel.load(Ordering::Acquire) {
             0
         } else {
-            self.sweep_metadata_nonblocking(&initial, b, cat, SWEEP_INVENTORY_LIMIT, cancel)?
+            match self.sweep_metadata_nonblocking(
+                &initial,
+                b,
+                cat,
+                SWEEP_INVENTORY_LIMIT,
+                cancel,
+                &uncertain_delete,
+            ) {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    if !self.uncertain.load(Ordering::Acquire)
+                        && !uncertain_delete.load(Ordering::Acquire)
+                    {
+                        let _ = self.release_sweep_fence(&initial, false);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.release_sweep_fence(&initial, true)?;
         Ok(GcReport {
@@ -1212,6 +1257,7 @@ impl Checkpoint {
         cat: &dyn IcebergCatalog,
         inventory_budget: usize,
         cancel: &std::sync::atomic::AtomicBool,
+        uncertain_delete: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<String>> {
         use std::sync::atomic::Ordering;
 
@@ -1377,7 +1423,12 @@ impl Checkpoint {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            store.delete(&path).map_err(from_exn)?;
+            if let Err(err) = store.delete(&path) {
+                if is_uncertain_delete_error(&err) {
+                    uncertain_delete.store(true, Ordering::Release);
+                }
+                return Err(from_exn(err));
+            }
             deleted.push(path);
         }
         Ok(deleted)
@@ -1390,6 +1441,7 @@ impl Checkpoint {
         cat: &dyn IcebergCatalog,
         inventory_budget: usize,
         cancel: &std::sync::atomic::AtomicBool,
+        uncertain_delete: &std::sync::atomic::AtomicBool,
     ) -> Result<usize> {
         use std::sync::atomic::Ordering;
 
@@ -1514,7 +1566,12 @@ impl Checkpoint {
                         .as_u64()
                         .is_some_and(|ts| ts <= latest_updated);
                 if is_retired_self {
-                    store.delete(&path).map_err(from_exn)?;
+                    if let Err(err) = store.delete(&path) {
+                        if is_uncertain_delete_error(&err) {
+                            uncertain_delete.store(true, Ordering::Release);
+                        }
+                        return Err(from_exn(err));
+                    }
                     *deleted += 1;
                 }
             }

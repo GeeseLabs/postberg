@@ -483,3 +483,122 @@ fn s3_url_style_and_s3a_uri_addressing() -> Result<()> {
     assert_eq!(store.root(), "s3a://lake-bucket/warehouse/raw");
     Ok(())
 }
+
+#[test]
+fn rest_catalog_non_idempotent_401_invalidates_oauth2_without_retrying() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+    let location = format!("file://{}", canonical.display());
+    let location_srv = location.clone();
+
+    let oauth_calls = Arc::new(AtomicUsize::new(0));
+    let oauth_calls_srv = oauth_calls.clone();
+    let submit_calls = Arc::new(AtomicUsize::new(0));
+    let submit_calls_srv = submit_calls.clone();
+
+    let server = MockRestServer::start(move |req| {
+        if req.method == "POST" && req.target == "/v1/oauth/tokens" {
+            let n = oauth_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            return (
+                "200 OK",
+                json!({
+                    "access_token": format!("tok-{n}"),
+                    "token_type": "bearer",
+                    "expires_in": 3600
+                }),
+            );
+        }
+        let auth = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        if req.method == "GET" && req.target == "/v1/config" {
+            assert_eq!(auth, "Bearer tok-1");
+            return ("200 OK", json!({"defaults": {}, "overrides": {}}));
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/public/tables/orders" {
+            submit_calls_srv.fetch_add(1, Ordering::SeqCst);
+            // Simulate early token revocation on a non-idempotent commit POST.
+            return (
+                "401 Unauthorized",
+                json!({"error":{"code":401,"message":"token revoked","type":"NotAuthorizedException"}}),
+            );
+        }
+        if req.method == "GET" && req.target == "/v1/namespaces/public/tables/orders" {
+            // Must arrive with freshly minted tok-2 (not stale cached tok-1!).
+            assert_eq!(auth, "Bearer tok-2");
+            return (
+                "200 OK",
+                json!({
+                    "metadata-location": format!("{location_srv}/metadata/v1.metadata.json"),
+                    "metadata": {
+                        "format-version": 3,
+                        "table-uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                        "location": location_srv,
+                        "last-sequence-number": 0,
+                        "last-updated-ms": 1,
+                        "last-column-id": 1,
+                        "current-schema-id": 0,
+                        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+                        "default-spec-id": 0,
+                        "partition-specs": [{"spec-id": 0, "fields": []}],
+                        "last-partition-id": 999,
+                        "default-sort-order-id": 0,
+                        "sort-orders": [{"order-id": 0, "fields": []}],
+                        "properties": {},
+                        "snapshots": [],
+                        "refs": {}
+                    }
+                }),
+            );
+        }
+        (
+            "404 Not Found",
+            json!({"error":{"code":404,"message":"missing"}}),
+        )
+    });
+
+    let aimd = Arc::new(S3AimdLimiter::new(AimdConfig::default()));
+    let catalog = RestCatalog::from_config(
+        RestCatalogConfig {
+            uri: server.addr.clone(),
+            warehouse: None,
+            prefix: None,
+            namespace: "public".into(),
+            table: "orders".into(),
+            location: Some(location),
+            auth: RestAuth::Oauth2 {
+                token_url: None,
+                client_id: "cid".into(),
+                client_secret: "csec".into(),
+                scope: None,
+                audience: None,
+            },
+            s3_endpoint: None,
+            s3_region: None,
+            s3_url_style: S3UrlStyle::Auto,
+            aws_options: AwsOptions::default(),
+        },
+        aimd,
+    )?;
+    assert_eq!(oauth_calls.load(Ordering::SeqCst), 1);
+
+    // Non-idempotent submit() fails on 401 without retrying, AND invalidates cached tok-1.
+    assert!(
+        catalog
+            .submit(&json!({"requirements": [], "updates": []}))
+            .is_err()
+    );
+    assert_eq!(
+        submit_calls.load(Ordering::SeqCst),
+        1,
+        "non-idempotent commit must NOT be retried on 401"
+    );
+
+    // Next call must immediately fetch a fresh OAuth2 token (tok-2) instead of reusing tok-1.
+    let meta = catalog.metadata()?;
+    assert_eq!(meta["table-uuid"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    assert_eq!(oauth_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}

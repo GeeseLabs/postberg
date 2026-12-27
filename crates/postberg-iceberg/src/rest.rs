@@ -263,6 +263,12 @@ impl AuthState {
         matches!(self, Self::Oauth2 { .. } | Self::SigV4 { .. })
     }
 
+    fn invalidate_oauth_token(&self) {
+        if let Self::Oauth2 { cached, .. } = self {
+            *cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     fn fetch_oauth_token(
         client: &Client,
         token_url: &str,
@@ -596,15 +602,17 @@ impl RestClientInner {
                 }
             };
             let code = response.status().as_u16();
-            if code == 401
-                && !refreshed_auth
-                && self.auth.is_refreshable()
-                && semantics == RequestSemantics::Idempotent
-            {
-                drop(response);
-                permit.release();
-                refreshed_auth = true;
-                continue;
+            if code == 401 {
+                self.auth.invalidate_oauth_token();
+                if !refreshed_auth
+                    && self.auth.is_refreshable()
+                    && semantics == RequestSemantics::Idempotent
+                {
+                    drop(response);
+                    permit.release();
+                    refreshed_auth = true;
+                    continue;
+                }
             }
             if S3AimdLimiter::is_throttle_status(code) {
                 let retry_after = parse_retry_after(&response);

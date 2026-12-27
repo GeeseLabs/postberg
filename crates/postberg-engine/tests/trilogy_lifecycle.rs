@@ -33,12 +33,16 @@ use postberg_engine::checkpoint::Binding;
 use postberg_engine::checkpoint::Checkpoint;
 use postberg_engine::checkpoint::SlotIncarnation;
 use postberg_engine::checkpoint::SourceRelationIncarnation;
+use postberg_iceberg::AimdError;
 use postberg_iceberg::ETag;
 use postberg_iceberg::Exclusion;
 use postberg_iceberg::IcebergCatalog;
+use postberg_iceberg::IcebergError;
 use postberg_iceberg::LocalFsCatalog;
 use postberg_iceberg::LocalStore;
 use postberg_iceberg::MemoryStore;
+use postberg_iceberg::PermitPool;
+use postberg_iceberg::RequestSemantics;
 use postberg_iceberg::Retention;
 use postberg_iceberg::S3CasCatalog;
 use postberg_iceberg::State;
@@ -994,6 +998,231 @@ fn jsonb_v3_variant_rejects_non_null_default_and_preserves_legacy_v3_string() ->
     assert_eq!(
         legacy_fields[1]["type"], "string",
         "pre-existing legacy v3 JSONB column must remain string"
+    );
+    Ok(())
+}
+
+struct FaultingSweepStore {
+    inner: Arc<dyn Store>,
+    fail_next_list: AtomicBool,
+    fail_next_delete_uncertain: AtomicBool,
+}
+
+impl Store for FaultingSweepStore {
+    fn root(&self) -> &str {
+        self.inner.root()
+    }
+    fn get(&self, path: &str) -> postberg_iceberg::Result<Bytes> {
+        self.inner.get(path)
+    }
+    fn get_with_etag(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> postberg_iceberg::Result<Option<(Bytes, ETag)>> {
+        self.inner.get_with_etag(path, limit)
+    }
+    fn put(&self, path: &str, bytes: Vec<u8>) -> postberg_iceberg::Result<()> {
+        self.inner.put(path, bytes)
+    }
+    fn put_if_none_match(&self, path: &str, bytes: Vec<u8>) -> postberg_iceberg::Result<ETag> {
+        self.inner.put_if_none_match(path, bytes)
+    }
+    fn put_if_match(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        etag: &str,
+    ) -> postberg_iceberg::Result<ETag> {
+        self.inner.put_if_match(path, bytes, etag)
+    }
+    fn list_prefix(&self, prefix: &str) -> postberg_iceberg::Result<Vec<String>> {
+        if self.fail_next_list.swap(false, Ordering::AcqRel) {
+            exn::bail!(IcebergError::new("transient S3 list_prefix failure"));
+        }
+        self.inner.list_prefix(prefix)
+    }
+    fn for_each_prefix(
+        &self,
+        prefix: &str,
+        visit: &mut dyn FnMut(String) -> postberg_iceberg::Result<()>,
+    ) -> postberg_iceberg::Result<()> {
+        if self.fail_next_list.swap(false, Ordering::AcqRel) {
+            exn::bail!(IcebergError::new("transient S3 list_prefix failure"));
+        }
+        self.inner.for_each_prefix(prefix, visit)
+    }
+    fn delete(&self, path: &str) -> postberg_iceberg::Result<()> {
+        if self
+            .fail_next_delete_uncertain
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(exn::Exn::new(AimdError::DeadlineExceeded {
+                pool: PermitPool::DataPut,
+                semantics: RequestSemantics::Idempotent,
+                detail: format!("injected timeout deleting {path}"),
+            })
+            .raise(IcebergError::new("uncertain delete timeout")));
+        }
+        self.inner.delete(path)
+    }
+    fn point(
+        &self,
+        path: &str,
+        size: u64,
+        pos: u32,
+        ids: &[i32],
+    ) -> postberg_iceberg::Result<RecordBatch> {
+        self.inner.point(path, size, pos, ids)
+    }
+}
+
+struct FaultingCatalog {
+    inner: Arc<LocalFsCatalog>,
+    store: Arc<FaultingSweepStore>,
+}
+
+impl IcebergCatalog for FaultingCatalog {
+    fn store(&self) -> Arc<dyn Store> {
+        self.store.clone()
+    }
+    fn retention(&self) -> Option<Retention> {
+        self.inner.retention()
+    }
+    fn is_exclusive_local(&self) -> bool {
+        self.inner.is_exclusive_local()
+    }
+    fn metadata(&self) -> postberg_iceberg::Result<Value> {
+        self.inner.metadata()
+    }
+    fn metadata_with_location(&self) -> postberg_iceberg::Result<(Value, Option<String>)> {
+        self.inner.metadata_with_location()
+    }
+    fn prepare(&self, state: &State) -> postberg_iceberg::Result<()> {
+        self.inner.prepare(state)
+    }
+    fn load(&self) -> postberg_iceberg::Result<Option<State>> {
+        self.inner.load()
+    }
+    fn submit(&self, body: &Value) -> postberg_iceberg::Result<()> {
+        self.inner.submit(body)
+    }
+}
+
+#[test]
+fn gc_table_online_releases_sweep_fence_on_transient_list_error_and_pins_on_uncertain_delete()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let table_dir = dir.path().join("table");
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool)?;
+    let policy = Retention::Postberg {
+        exclusion: Exclusion::InceptionExclusion,
+        list_delete_granted: true,
+        min_snapshots_to_keep: Some(2),
+        max_snapshot_age_ms: None,
+        max_snapshot_age_hours: None,
+    };
+    let inner_cat = Arc::new(LocalFsCatalog::new(&table_dir)?.governed(Some(policy)));
+    let fault_store = Arc::new(FaultingSweepStore {
+        inner: inner_cat.store(),
+        fail_next_list: AtomicBool::new(false),
+        fail_next_delete_uncertain: AtomicBool::new(false),
+    });
+    let cat = Arc::new(FaultingCatalog {
+        inner: inner_cat.clone(),
+        store: fault_store.clone(),
+    });
+    let protected = Arc::new(MemoryStore::default());
+    let cp = Checkpoint::acquire_after_drain(protected.clone(), &test_slot("items"), 1)?;
+    let mut c = Coordinator::open_managed(
+        cat.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+        Some(basic_relation()),
+        "slot",
+        3,
+        cp.clone(),
+        test_binding(cat.as_ref())?,
+    )?;
+    c.configure_spill(&spool, 4 << 20)?;
+    c.configure_compaction(CompactionLimits {
+        memory: 16 << 20,
+        l0_trigger: 4,
+        ..Default::default()
+    })?;
+    for i in 1..=6i32 {
+        c.insert(vec![V::I32(i), V::Text(format!("row-{i}"))])?;
+        c.flush(i as u64 * 10, Crash::None)?;
+    }
+    let plan = c.plan()?.execute()?;
+    c.finish(plan, Crash::None)?;
+
+    let binding = cp.table(&c.binding_id()).unwrap().binding;
+    let cancel = AtomicBool::new(false);
+
+    // 1. Inject a transient list_prefix failure inside collect_nonblocking: gc_table_online must
+    //    return Err, release root.sweeping so future GC isn't bricked, succeed on the very next
+    //    pass, and still allow clean_shutdown = true on drain().
+    fault_store.fail_next_list.store(true, Ordering::Release);
+    assert!(
+        cp.gc_table_online(&binding, cat.as_ref(), policy, &cancel)
+            .is_err()
+    );
+    assert!(
+        cp.root().sweeping.is_none(),
+        "transient list_prefix error must release root.sweeping fence"
+    );
+
+    let report = cp.gc_table_online(&binding, cat.as_ref(), policy, &cancel)?;
+    assert!(
+        !report.deleted_objects.is_empty() || report.deleted_metadata_files > 0,
+        "subsequent online GC pass after transient list error must succeed"
+    );
+    assert!(cp.root().sweeping.is_none());
+
+    cp.drain()?;
+    assert_eq!(
+        Checkpoint::inspect_epoch(&*protected)?,
+        Some((1, true)),
+        "drain() must persist clean_shutdown = true after transient list_prefix recovery"
+    );
+
+    // 2. Reopen at epoch 2 after clean shutdown, then inject an uncertain DeadlineExceeded error
+    //    during physical store.delete: root.sweeping MUST remain pinned fail-closed so remote
+    //    handoff requires drained_sweep.
+    drop(c);
+    let cp2 = Checkpoint::acquire_after_drain(protected.clone(), &test_slot("items"), 2)?;
+    let mut c2 = Coordinator::open_managed(
+        cat.clone(),
+        Arc::new(InMemoryPkIndex::default()),
+        None,
+        "slot",
+        3,
+        cp2.clone(),
+        binding.clone(),
+    )?;
+    c2.configure_spill(&spool, 4 << 20)?;
+    c2.configure_compaction(CompactionLimits {
+        memory: 16 << 20,
+        l0_trigger: 4,
+        ..Default::default()
+    })?;
+    for i in 7..=12i32 {
+        c2.insert(vec![V::I32(i), V::Text(format!("row-{i}"))])?;
+        c2.flush(i as u64 * 10, Crash::None)?;
+    }
+    let plan2 = c2.plan()?.execute()?;
+    c2.finish(plan2, Crash::None)?;
+    fault_store
+        .fail_next_delete_uncertain
+        .store(true, Ordering::Release);
+    assert!(
+        cp2.gc_table_online(&binding, cat.as_ref(), policy, &cancel)
+            .is_err()
+    );
+    assert!(
+        cp2.root().sweeping.is_some(),
+        "uncertain store.delete timeout must keep root.sweeping pinned fail-closed"
     );
     Ok(())
 }
