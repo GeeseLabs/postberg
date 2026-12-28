@@ -53,9 +53,9 @@ datasketches = { version = "0.7.1", default-features = false, features = [
   "bloom",
 ] }
 exn = "0.4.0-rc.1"
-goose-iceberg-catalog = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161", default-features = false }
-goose-iceberg-spec = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
-goose-iceberg-workspace = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
+goose-iceberg-catalog = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e", default-features = false }
+goose-iceberg-spec = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
+goose-iceberg-workspace = { version = "0.1.0", git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
 jiff = { version = "1", default-features = false, features = ["std"] }
 postberg-engine = { version = "0.1.0", path = "crates/postberg-engine" }
 postberg-iceberg = { version = "0.1.0", path = "crates/postberg-iceberg" }

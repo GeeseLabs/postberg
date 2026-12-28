@@ -2687,6 +2687,63 @@ catalog="raw"
         cfg.iceberg_s3.unwrap().aws_profile.as_deref(),
         Some("writer")
     );
+
+    // `[catalogs.lake] type = "cas"` (including `[profiles.prod.catalogs.lake] type = "cas"`)
+    // parses and resolves identically to `type = "iceberg"`.
+    std::fs::write(
+        ws.join("Goosefile.toml"),
+        r#"
+version = 1
+
+[defaults]
+catalog = "lake"
+
+[auth.lake_s3]
+type = "s3"
+region = "us-west-2"
+endpoint = "http://127.0.0.1:9000"
+url_style = "path"
+access_key_id = { literal = "cas-id" }
+secret_access_key = { file = "key" }
+
+[catalogs.lake]
+type = "cas"
+uri = "./lake/cas_raw"
+read_only = true
+
+[profiles.prod.catalogs.lake]
+type = "cas"
+uri = "s3://company-lake/raw"
+auth = "lake_s3"
+read_only = true
+"#,
+    )?;
+    std::fs::write(
+        &file,
+        r#"
+[scratch]
+directory = "./work"
+[destination]
+workspace = "project/Goosefile.toml"
+catalog = "lake"
+"#,
+    )?;
+    let cas_local = Config::from_file(&file)?;
+    assert!(!cas_local.is_remote_destination());
+    assert_eq!(
+        cas_local.iceberg_s3.as_ref().unwrap().warehouse,
+        format!("file://{}/lake/cas_raw", ws.canonicalize()?.display())
+    );
+    let cas_prod = Config::from_file_with(&file, None, Some("prod"))?;
+    assert!(cas_prod.is_remote_destination());
+    let cas_s3 = cas_prod.iceberg_s3.as_ref().unwrap();
+    assert_eq!(cas_s3.warehouse, "s3://company-lake/raw");
+    assert_eq!(cas_s3.region.as_deref(), Some("us-west-2"));
+    assert_eq!(cas_s3.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+    assert_eq!(
+        cas_prod.resolved_iceberg_s3_checkpoint_location()?,
+        "s3://company-lake/raw/_postberg_state/default"
+    );
     Ok(())
 }
 
